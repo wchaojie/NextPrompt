@@ -1,0 +1,1544 @@
+import Cocoa
+import Foundation
+
+// MARK: - 悬浮窗内嵌设置视图与配置持久化
+
+/// 可选预测模型列表（与 src/config.mjs 的 AVAILABLE_MODELS 保持一致）
+private let kAvailableModelOptions: [(id: String, label: String)] = [
+    ("gemini-helium-low", "Gemini Helium (Low · 推荐)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low · 极速)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+]
+
+/// 面向界面缩放的刻度滑块：在 AppKit 同步追踪循环结束（鼠标真正松手）后可靠通知控制器应用缩放，
+/// 避免拖动到目标刻度后原地松手未补发 action 导致窗口尺寸未更新
+private final class ScaleTickSlider: NSSlider {
+    /// 鼠标松手（结束拖动或点击轨道）后触发的回调，传入松手瞬间的滑块值
+    var onTrackingEnded: ((Double) -> Void)?
+
+    /// 拦截鼠标按下事件，待系统追踪循环结束（松开鼠标）后再回调应用新缩放比
+    /// - Parameter event: 鼠标按下事件
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onTrackingEnded?(doubleValue)
+    }
+}
+
+/// 配额刷新间隔预设（分钟）
+private let kQuotaRefreshPresets: [Int] = [1, 3, 5, 10, 15, 30]
+
+/// 设置页快捷键录制胶囊按钮：常态展示当前组合键，点击进入蓝框录制态，右键提供「任意 ⌘ / 恢复默认 / 禁用」菜单
+final class ShortcutRecorderButton: NSView {
+    /// 本按钮对应的快捷键动作键
+    let actionKey: ShortcutActionKey
+    /// 当前是否处于录制中
+    private(set) var isRecording: Bool = false
+    /// 当前配置值是否为空（已禁用）
+    private(set) var isDisabledValue: Bool = false
+    /// 当前可否切换为「任意 ⌘」（当当前配置含左/右 Command 时为 true）
+    private var canConvertToAnyCmd: Bool = false
+    /// 当前值是否与默认值不同
+    private var isModifiedFromDefault: Bool = false
+    /// 左键点击回调（开始或取消录制）
+    var onToggleRecord: ((ShortcutActionKey) -> Void)?
+    /// 右键菜单「切换为任意 ⌘」回调
+    var onConvertToAnyCmd: ((ShortcutActionKey) -> Void)?
+    /// 右键菜单「恢复此项默认」回调
+    var onResetDefault: ((ShortcutActionKey) -> Void)?
+    /// 右键菜单「禁用此快捷键」回调
+    var onDisableShortcut: ((ShortcutActionKey) -> Void)?
+
+    private let titleLabel: NSTextField
+    private var tracking: NSTrackingArea?
+    private var isHovered: Bool = false
+    private var hoverTip: String = ""
+
+    /// 初始化单个快捷键录制胶囊按钮
+    /// - Parameter actionKey: 关联的快捷键动作键
+    init(actionKey: ShortcutActionKey) {
+        self.actionKey = actionKey
+        self.titleLabel = NSTextField(labelWithString: "")
+        super.init(frame: .zero)
+        self.translatesAutoresizingMaskIntoConstraints = false
+        self.wantsLayer = true
+        self.layer?.cornerRadius = OverlayScale.s(5)
+        self.layer?.cornerCurve = .continuous
+        self.layer?.borderWidth = 1
+
+        titleLabel.font = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .medium)
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        let minW = OverlayScale.s(actionKey.isModifiersOnly ? 96 : 86)
+        let h = OverlayScale.s(22)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: h),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: minW),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: OverlayScale.s(8)),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -OverlayScale.s(8)),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 视图移出窗口时收起悬停气泡
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            FloatingTooltipPresenter.shared.hide(for: self)
+        }
+    }
+
+    /// 非激活悬浮窗首次点击即可触发录制
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 悬停切换手型光标
+    override func resetCursorRects() {
+        discardCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    /// 维护悬停追踪区域
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = tracking {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    /// 按最新快捷键配置与录制状态刷新胶囊文字、边框与提示文案
+    /// - Parameters:
+    ///   - config: 当前完整快捷键配置
+    ///   - recording: 本项是否正处于录制中
+    func apply(config: OverlayShortcutConfig, recording: Bool) {
+        self.isRecording = recording
+        let raw = config.rawValue(for: actionKey)
+        self.isDisabledValue = raw.isEmpty
+        self.isModifiedFromDefault = (raw != actionKey.defaultValue)
+        if let b = config.binding(for: actionKey) {
+            self.canConvertToAnyCmd = (b.cmd == .left || b.cmd == .right)
+        } else {
+            self.canConvertToAnyCmd = false
+        }
+
+        if recording {
+            titleLabel.stringValue = actionKey.isModifiersOnly ? "按修饰键+1~3…" : "请按组合键…"
+            hoverTip = "按下新快捷键，Esc 取消，⌫ 禁用"
+        } else {
+            titleLabel.stringValue = config.listDisplay(for: actionKey)
+            hoverTip = actionKey.isModifiersOnly
+                ? "点击录制修饰键（按修饰键+1~3），右键可切换任意 ⌘ 或恢复默认"
+                : "点击录制快捷键，右键可切换任意 ⌘ / 恢复默认 / 禁用"
+        }
+        updateStyle()
+    }
+
+    /// 鼠标移入时轻亮底色并弹出操作提示
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateStyle()
+        if !hoverTip.isEmpty {
+            FloatingTooltipPresenter.shared.scheduleShow(text: hoverTip, anchor: self)
+        }
+    }
+
+    /// 鼠标移出时恢复常态并收起提示
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateStyle()
+        FloatingTooltipPresenter.shared.hide(for: self)
+    }
+
+    /// 左键点击切换当前项的录制状态
+    override func mouseDown(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide(for: self)
+        onToggleRecord?(actionKey)
+    }
+
+    /// 右键弹出快捷操作菜单（切换任意 ⌘、恢复默认、禁用）
+    override func rightMouseDown(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide(for: self)
+        let menu = NSMenu()
+        if canConvertToAnyCmd {
+            let anyCmdItem = NSMenuItem(
+                title: "切换为任意 ⌘（不限左右）",
+                action: #selector(handleMenuAnyCmd),
+                keyEquivalent: ""
+            )
+            anyCmdItem.target = self
+            menu.addItem(anyCmdItem)
+        }
+        if isModifiedFromDefault {
+            let resetItem = NSMenuItem(
+                title: "恢复此项默认",
+                action: #selector(handleMenuResetDefault),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            menu.addItem(resetItem)
+        }
+        if !isDisabledValue {
+            let disableItem = NSMenuItem(
+                title: "禁用此快捷键",
+                action: #selector(handleMenuDisable),
+                keyEquivalent: ""
+            )
+            disableItem.target = self
+            menu.addItem(disableItem)
+        }
+        guard !menu.items.isEmpty else { return }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    /// 响应右键菜单「切换为任意 ⌘」
+    @objc private func handleMenuAnyCmd() {
+        onConvertToAnyCmd?(actionKey)
+    }
+
+    /// 响应右键菜单「恢复此项默认」
+    @objc private func handleMenuResetDefault() {
+        onResetDefault?(actionKey)
+    }
+
+    /// 响应右键菜单「禁用此快捷键」
+    @objc private func handleMenuDisable() {
+        onDisableShortcut?(actionKey)
+    }
+
+    /// 外观切换时同步更新边框与文字配色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    /// 根据录制态、悬停态与禁用态刷新视觉样式
+    private func updateStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = OverviewTheme.isDark(effectiveAppearance)
+            let accent = OverviewTheme.accent(effectiveAppearance)
+            if isRecording {
+                layer?.backgroundColor = accent.withAlphaComponent(dark ? 0.24 : 0.14).cgColor
+                layer?.borderColor = accent.cgColor
+                titleLabel.textColor = accent
+            } else if isHovered {
+                layer?.backgroundColor = OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
+                layer?.borderColor = OverviewTheme.cardBorder(effectiveAppearance).cgColor
+                titleLabel.textColor = isDisabledValue
+                    ? OverviewTheme.secondaryText(effectiveAppearance)
+                    : OverviewTheme.primaryText(effectiveAppearance)
+            } else {
+                layer?.backgroundColor = (dark
+                    ? NSColor.white.withAlphaComponent(0.06)
+                    : NSColor.black.withAlphaComponent(0.045)).cgColor
+                layer?.borderColor = (dark
+                    ? NSColor.white.withAlphaComponent(0.11)
+                    : NSColor.black.withAlphaComponent(0.10)).cgColor
+                titleLabel.textColor = isDisabledValue
+                    ? OverviewTheme.secondaryText(effectiveAppearance).withAlphaComponent(0.65)
+                    : OverviewTheme.primaryText(effectiveAppearance)
+            }
+        }
+    }
+}
+
+/// 设置页读取的 config.json 快照（仅包含悬浮窗内嵌设置页展示的字段）
+private struct OverlaySettingsSnapshot {
+    var model: String
+    var suggestionCount: Int
+    var quotaRefreshMinutes: Int
+    var overlayGlassEnabled: Bool
+    var overlaySyncFocusedConversation: Bool
+    var overlayOpacity: Double
+    var overlayScale: Double
+    var overlayShortcuts: OverlayShortcutConfig
+}
+
+extension OverlayController {
+    /// 切换设置页与建议列表页；若当前处于折叠或精简态，先展开到完整窗口再进入设置
+    @objc func handleToggleSettings() {
+        stopShortcutRecording()
+        ConfirmBubblePresenter.shared.hide()
+        FloatingTooltipPresenter.shared.hide()
+        let entering = !showingSettings
+        if entering {
+            if windowState.compactMode {
+                windowState.compactMode = false
+                saveWindowState()
+            }
+            if windowState.collapsed {
+                windowState.collapsed = false
+                saveWindowState()
+            }
+            showingSettings = true
+        } else {
+            showingSettings = false
+        }
+        lastDataSignature = ""
+        animateExpandedResize(to: NSSize(
+            width: activeExpandedWidth + shadowInset * 2,
+            height: activeExpandedHeight + shadowInset * 2
+        ))
+    }
+
+    /// 原子合并写入 config.json 中的一个或多个字段（保留其他未涉及配置项并同步 mtime）
+    /// - Parameter patch: 需要更新的键值字典
+    func updateConfigValues(_ patch: [String: Any]) {
+        guard !patch.isEmpty else { return }
+        let cfgURL = dataDir.appendingPathComponent("config.json")
+        var dict: [String: Any] = [:]
+        if let data = try? Data(contentsOf: cfgURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            dict = obj
+        }
+        for (key, value) in patch {
+            dict[key] = value
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else {
+            return
+        }
+        let tmpURL = dataDir.appendingPathComponent(".config.overlay.\(ProcessInfo.processInfo.processIdentifier).tmp")
+        do {
+            try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            try out.write(to: tmpURL, options: .atomic)
+            if FileManager.default.fileExists(atPath: cfgURL.path) {
+                _ = try FileManager.default.replaceItemAt(cfgURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: cfgURL)
+            }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: cfgURL.path),
+               let mtime = attrs[.modificationDate] as? Date {
+                lastConfigMtime = mtime
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            showToast("保存配置失败", showPermissionAction: false)
+        }
+    }
+
+    /// 从 config.json 读取最新设置快照（缺失字段按 src/config.mjs 默认值兜底）
+    /// - Returns: 设置页展示用快照
+    private func loadSettingsSnapshot() -> OverlaySettingsSnapshot {
+        let cfgURL = dataDir.appendingPathComponent("config.json")
+        var raw: [String: Any] = [:]
+        if let data = try? Data(contentsOf: cfgURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            raw = obj
+        }
+        let model = ((raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? currentModel
+        let rawCount = (raw["suggestionCount"] as? Int) ?? 3
+        let suggestionCount = max(1, min(3, rawCount))
+        let rawMinutes = (raw["quotaRefreshMinutes"] as? Int) ?? quotaRefreshMinutes
+        let quotaMinutes = max(1, min(60, rawMinutes))
+        let glass = (raw["overlayGlassEnabled"] as? Bool) ?? overlayGlassEnabled
+        let syncFocused = (raw["overlaySyncFocusedConversation"] as? Bool) ?? overlaySyncFocusedConversation
+        let rawOpacity = (raw["overlayOpacity"] as? Double)
+            ?? (raw["overlayOpacity"] as? Int).map { Double($0) }
+            ?? Double(overlayOpacity)
+        let opacity = max(0.3, min(1.0, rawOpacity))
+        let rawScale = (raw["overlayScale"] as? Double)
+            ?? (raw["overlayScale"] as? Int).map { Double($0) }
+            ?? Double(overlayScale)
+        let scale = OverlayScale.normalized(rawScale)
+        let shortcuts = OverlayShortcutConfig.from(rawMap: raw["overlayShortcuts"] as? [String: String])
+        return OverlaySettingsSnapshot(
+            model: model,
+            suggestionCount: suggestionCount,
+            quotaRefreshMinutes: quotaMinutes,
+            overlayGlassEnabled: glass,
+            overlaySyncFocusedConversation: syncFocused,
+            overlayOpacity: opacity,
+            overlayScale: scale,
+            overlayShortcuts: shortcuts
+        )
+    }
+
+    /// 应用新的整体缩放比例（同步更新圆角、阴影、宠物窗口与主悬浮窗尺寸并可选落盘 config.json）
+    /// - Parameters:
+    ///   - rawScale: 目标缩放比例（自动夹紧并吸附到 0.8～1.2 的 0.1 刻度）
+    ///   - persist: 是否将结果写入 config.json
+    func applyOverlayScale(_ rawScale: Double, persist: Bool) {
+        let normalized = OverlayScale.normalized(rawScale)
+        let next = CGFloat(normalized)
+        overlayScale = next
+        OverlayScale.current = next
+        if persist {
+            updateConfigValues(["overlayScale": normalized])
+        }
+        applyCornerRadius(OverlayScale.s(OverviewTheme.panelCornerRadius))
+        shadowCardView?.updateShadowStyle()
+        syncPetPanelScale()
+        lastDataSignature = ""
+
+        let targetHeight = windowState.compactMode ? compactExpandedHeight : activeExpandedHeight
+        animateExpandedResize(to: NSSize(
+            width: activeExpandedWidth + shadowInset * 2,
+            height: targetHeight + shadowInset * 2
+        ))
+    }
+
+    /// 在主悬浮窗内渲染原生毛玻璃设置页（竖向单列、横向双列，直接实时预览不透明度、磨砂与整体缩放）
+    func buildSettingsUI() {
+        clearGeminiUsageRefs()
+        clearClaudeUsageRefs()
+        shortcutRecorderButtons.removeAll()
+        shortcutClearButtons.removeAll()
+        shortcutResetAllButton = nil
+        settingsCollapseButton = nil
+        settingsToastLabel = nil
+
+        let isHorizontal = windowState.horizontalLayout
+        let snapshot = loadSettingsSnapshot()
+        overlayShortcuts = snapshot.overlayShortcuts
+        OverlayShortcutConfig.current = snapshot.overlayShortcuts
+
+        let padH = OverlayScale.s(12)
+        let topPad = OverlayScale.s(isHorizontal ? 10 : 12)
+        let headerGap = OverlayScale.s(isHorizontal ? 6 : 6)
+
+        // 1. 固定可拖拽顶部栏（左侧「返回 + 设置」，右侧「打开目录 / 高亮设置按钮 | 隐藏 / 关闭」）
+        let headerBar = DraggableHeaderView()
+        headerBar.isDragEnabled = !windowState.positionLocked
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.onDragBegan = { [weak self] in
+            self?.beginPanelEdgeDrag()
+        }
+        headerBar.dragOriginFilter = { [weak self] proposed, startOrigin, dx, dy in
+            self?.filterPanelDragOrigin(proposed: proposed, startOrigin: startOrigin, dx: dx, dy: dy) ?? proposed
+        }
+        headerBar.onDragged = { [weak self] in
+            self?.syncDockedPetPosition(animated: false, persist: false)
+        }
+        headerBar.onDragFinished = { [weak self] in
+            self?.persistExpandedOrigin()
+        }
+        rootContainer.addSubview(headerBar)
+
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = OverlayScale.s(6)
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.addSubview(headerRow)
+
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: rootContainer.topAnchor, constant: topPad),
+            headerBar.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: padH),
+            headerBar.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor, constant: -padH),
+            headerBar.heightAnchor.constraint(equalToConstant: OverlayScale.s(24)),
+
+            headerRow.topAnchor.constraint(equalTo: headerBar.topAnchor),
+            headerRow.bottomAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            headerRow.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
+            headerRow.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
+        ])
+
+        let btnSize = OverlayScale.s(22)
+        let iconPt = OverlayScale.f(11)
+
+        let backBtn = HoverIconButton(
+            symbolName: "chevron.left",
+            tooltip: "返回建议列表",
+            tint: OverviewTheme.secondaryText(),
+            width: btnSize,
+            height: btnSize,
+            symbolPointSize: OverlayScale.f(11.5)
+        )
+        backBtn.target = self
+        backBtn.action = #selector(handleToggleSettings)
+
+        let titleLabel = NSTextField(labelWithString: "设置")
+        titleLabel.font = OverlayScale.font(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = OverviewTheme.headerTitle()
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let openDirBtn = HoverIconButton(
+            symbolName: "folder",
+            tooltip: "打开数据目录",
+            tint: OverviewTheme.secondaryText(),
+            width: btnSize,
+            height: btnSize,
+            symbolPointSize: iconPt
+        )
+        openDirBtn.target = self
+        openDirBtn.action = #selector(handleOpenDataDirectory)
+
+        let activeGearBtn = makeSettingsButton(width: btnSize, symbolPointSize: iconPt)
+
+        let actionDivider = NSView()
+        actionDivider.wantsLayer = true
+        actionDivider.layer?.backgroundColor = OverviewTheme.secondaryText().withAlphaComponent(0.28).cgColor
+        actionDivider.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            actionDivider.widthAnchor.constraint(equalToConstant: 1),
+            actionDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(12)),
+        ])
+
+        let collapseBtn = HoverIconButton(
+            symbolName: "minus",
+            tooltip: ShortcutBinding.tooltip("隐藏", shortcut: overlayShortcuts.display(for: .toggleCollapsed)),
+            tint: OverviewTheme.secondaryText(),
+            width: btnSize,
+            height: btnSize,
+            symbolPointSize: iconPt
+        )
+        collapseBtn.target = self
+        collapseBtn.action = #selector(handleCollapseTap)
+        self.settingsCollapseButton = collapseBtn
+
+        let closeBtn = HoverIconButton(
+            symbolName: "xmark",
+            tooltip: "退出程序",
+            tint: OverviewTheme.secondaryText(),
+            width: btnSize,
+            height: btnSize,
+            symbolPointSize: iconPt
+        )
+        closeBtn.target = self
+        closeBtn.action = #selector(handleCloseTap(_:))
+
+        headerRow.addArrangedSubview(backBtn)
+        headerRow.addArrangedSubview(titleLabel)
+        let inlineToastLabel = NSTextField(labelWithString: toastMessage ?? "")
+        inlineToastLabel.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
+        inlineToastLabel.textColor = toastShowPermissionAction ? NSColor.systemOrange : NSColor.systemGreen
+        inlineToastLabel.lineBreakMode = .byTruncatingTail
+        inlineToastLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        inlineToastLabel.isHidden = (toastMessage ?? "").isEmpty
+        self.settingsToastLabel = inlineToastLabel
+        headerRow.addArrangedSubview(inlineToastLabel)
+        headerRow.addArrangedSubview(headerSpacer)
+        headerRow.addArrangedSubview(openDirBtn)
+        headerRow.addArrangedSubview(activeGearBtn)
+        headerRow.addArrangedSubview(actionDivider)
+        headerRow.setCustomSpacing(OverlayScale.s(4), after: activeGearBtn)
+        headerRow.setCustomSpacing(OverlayScale.s(4), after: actionDivider)
+        headerRow.addArrangedSubview(collapseBtn)
+        headerRow.addArrangedSubview(closeBtn)
+
+        let headerDivider = NSView()
+        headerDivider.wantsLayer = true
+        headerDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+        headerDivider.translatesAutoresizingMaskIntoConstraints = false
+        rootContainer.addSubview(headerDivider)
+        NSLayoutConstraint.activate([
+            headerDivider.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: headerGap),
+            headerDivider.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: padH),
+            headerDivider.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor, constant: -padH),
+            headerDivider.heightAnchor.constraint(equalToConstant: 1),
+        ])
+
+        // 2. 可滚动设置内容区（顶栏固定，滚动条平时隐藏、悬停或滚动时淡入显示）
+        let scrollView = HoverScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        rootContainer.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: OverlayScale.s(isHorizontal ? 4 : 6)),
+            scrollView.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: -OverlayScale.s(isHorizontal ? 6 : 8)),
+            scrollView.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor),
+        ])
+
+        let docView = FlippedDocumentView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.documentView = docView
+        // 仅约束顶部与宽度，让文档视图高度由内部设置项自然撑开以触发纵向滚动
+        NSLayoutConstraint.activate([
+            docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+        ])
+
+        let contentStack = NSStackView()
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = OverlayScale.s(isHorizontal ? 8 : 6)
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(contentStack)
+
+        NSLayoutConstraint.activate([
+            contentStack.topAnchor.constraint(equalTo: docView.topAnchor, constant: OverlayScale.s(2)),
+            contentStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -OverlayScale.s(4)),
+            contentStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: padH),
+            contentStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -padH),
+        ])
+
+        // 3. 构建配置行（建议条数在前、预测模型在后 + 显示与外观含界面缩放 + 数据管理）
+        // 注：「自动预测」「合并维护会话标题」「启用 CLI 预测」统一在 Antigravity 插件管理中设置
+        let countRow = makeSettingsCountRow(selectedCount: snapshot.suggestionCount)
+        let modelRow = makeSettingsModelRow(selectedModel: snapshot.model)
+        let refreshRow = makeSettingsQuotaRefreshRow(selectedMinutes: snapshot.quotaRefreshMinutes)
+        let syncConvRow = makeSettingsSwitchRow(
+            title: "同步聚焦 APP 会话",
+            isOn: snapshot.overlaySyncFocusedConversation,
+            action: #selector(handleSettingSyncConversationChanged(_:))
+        )
+        let glassRow = makeSettingsSwitchRow(
+            title: "实时磨砂玻璃",
+            isOn: snapshot.overlayGlassEnabled,
+            action: #selector(handleSettingGlassChanged(_:))
+        )
+        let opacityRow = makeSettingsOpacityRow(currentOpacity: snapshot.overlayOpacity)
+        let scaleRow = makeSettingsScaleRow(currentScale: snapshot.overlayScale)
+        let pluginStatusRow = makeSettingsPluginStatusRow()
+        let clearAllRow = makeSettingsClearAllDataRow()
+
+        if isHorizontal {
+            // 横向模式下采用左右双列均衡排布（左列条数/模型/刷新，右列同步会话/磨砂/透明度/缩放），底部追加数据管理整行
+            let leftCol = NSStackView(views: [countRow, modelRow, refreshRow])
+            leftCol.orientation = .vertical
+            leftCol.alignment = .leading
+            leftCol.spacing = OverlayScale.s(8)
+            leftCol.translatesAutoresizingMaskIntoConstraints = false
+            for row in leftCol.arrangedSubviews {
+                row.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
+            }
+
+            let colDivider = NSView()
+            colDivider.wantsLayer = true
+            colDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            colDivider.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                colDivider.widthAnchor.constraint(equalToConstant: 1),
+                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(112)),
+            ])
+
+            let rightCol = NSStackView(views: [syncConvRow, glassRow, opacityRow, scaleRow])
+            rightCol.orientation = .vertical
+            rightCol.alignment = .leading
+            rightCol.spacing = OverlayScale.s(8)
+            rightCol.translatesAutoresizingMaskIntoConstraints = false
+            for row in rightCol.arrangedSubviews {
+                row.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+            }
+
+            let columns = NSStackView(views: [leftCol, colDivider, rightCol])
+            columns.orientation = .horizontal
+            columns.distribution = .fill
+            columns.alignment = .centerY
+            columns.spacing = OverlayScale.s(20)
+            columns.translatesAutoresizingMaskIntoConstraints = false
+            leftCol.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+
+            let bottomDivider = NSView()
+            bottomDivider.wantsLayer = true
+            bottomDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+            contentStack.addArrangedSubview(columns)
+            columns.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.addArrangedSubview(bottomDivider)
+            bottomDivider.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.addArrangedSubview(pluginStatusRow)
+            pluginStatusRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.addArrangedSubview(clearAllRow)
+            clearAllRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+
+            // 横向模式下在「清空全部数据」下方追加「快捷键」双列分组，随 HoverScrollView 向下滚动查看
+            let shortcutDivider = NSView()
+            shortcutDivider.wantsLayer = true
+            shortcutDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            shortcutDivider.translatesAutoresizingMaskIntoConstraints = false
+            shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+            let shortcutHeader = makeSettingsShortcutSectionHeader()
+            let shortcutGrid = makeHorizontalShortcutGrid()
+
+            contentStack.addArrangedSubview(shortcutDivider)
+            shortcutDivider.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.addArrangedSubview(shortcutHeader)
+            shortcutHeader.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.addArrangedSubview(shortcutGrid)
+            shortcutGrid.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+
+            let versionFooter = makeSettingsVersionFooter()
+            contentStack.addArrangedSubview(versionFooter)
+            versionFooter.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        } else {
+            // 竖向模式下按「预测 / 悬浮窗与额度 / 数据管理 / 快捷键」分四组单列排布
+            let groupPredictLabel = makeSettingsSectionLabel("预测设置")
+            let groupOverlayLabel = makeSettingsSectionLabel("悬浮窗与额度")
+            let groupDataLabel = makeSettingsSectionLabel("数据管理")
+            let shortcutHeader = makeSettingsShortcutSectionHeader()
+
+            let midDivider = NSView()
+            midDivider.wantsLayer = true
+            midDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            midDivider.translatesAutoresizingMaskIntoConstraints = false
+            midDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+            let dataDivider = NSView()
+            dataDivider.wantsLayer = true
+            dataDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            dataDivider.translatesAutoresizingMaskIntoConstraints = false
+            dataDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+            let shortcutDivider = NSView()
+            shortcutDivider.wantsLayer = true
+            shortcutDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+            shortcutDivider.translatesAutoresizingMaskIntoConstraints = false
+            shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+
+            var rows: [NSView] = [
+                groupPredictLabel,
+                countRow,
+                modelRow,
+                midDivider,
+                groupOverlayLabel,
+                refreshRow,
+                syncConvRow,
+                glassRow,
+                opacityRow,
+                scaleRow,
+                dataDivider,
+                groupDataLabel,
+                pluginStatusRow,
+                clearAllRow,
+                shortcutDivider,
+                shortcutHeader,
+            ]
+            for key in ShortcutActionKey.allCases {
+                rows.append(makeSettingsShortcutRow(for: key))
+            }
+            rows.append(makeSettingsVersionFooter())
+            for view in rows {
+                contentStack.addArrangedSubview(view)
+                view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            }
+            let groupGap = OverlayScale.s(4)
+            contentStack.setCustomSpacing(groupGap, after: groupPredictLabel)
+            contentStack.setCustomSpacing(groupGap, after: groupOverlayLabel)
+            contentStack.setCustomSpacing(groupGap, after: groupDataLabel)
+            contentStack.setCustomSpacing(groupGap, after: shortcutHeader)
+        }
+    }
+
+    /// 创建配置页面最底部的居中版本号页脚（形如 `~ v0.2.0 ~`，动态读取当前应用版本）
+    /// - Returns: 居中版本号容器视图
+    private func makeSettingsVersionFooter() -> NSView {
+        let rawVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (rawVersion?.isEmpty == false) ? rawVersion! : "0.2.0"
+
+        let wrap = NSView()
+        wrap.translatesAutoresizingMaskIntoConstraints = false
+        wrap.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        let label = NSTextField(labelWithString: "~ v\(version) ~")
+        label.font = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .regular)
+        label.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.62)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: wrap.topAnchor, constant: OverlayScale.s(8)),
+            label.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -OverlayScale.s(4)),
+            label.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+        ])
+        return wrap
+    }
+
+    /// 创建设置分组小标题标签（固定高度并防垂直压缩，避免被上方分隔线裁切）
+    /// - Parameter text: 分组文案
+    /// - Returns: 配置完成的次级小标题标签
+    private func makeSettingsSectionLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = OverlayScale.font(ofSize: 10, weight: .semibold)
+        label.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.75)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+        label.heightAnchor.constraint(equalToConstant: OverlayScale.s(15)).isActive = true
+        return label
+    }
+
+    /// 创建带标题的通用设置行容器（左标题 + 弹性留白 + 右控件）
+    /// - Parameters:
+    ///   - title: 设置项中文名称
+    ///   - control: 右侧交互控件
+    ///   - rowHeight: 基准行高（默认 24pt，随缩放等比调整）
+    /// - Returns: 水平容器视图
+    private func makeSettingsRow(title: String, control: NSView, rowHeight: CGFloat = 24) -> NSStackView {
+        let label = NSTextField(labelWithString: title)
+        label.font = OverlayScale.font(ofSize: 12, weight: .regular)
+        label.textColor = OverviewTheme.primaryText()
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [label, spacer, control])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = OverlayScale.s(8)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: OverlayScale.s(rowHeight)).isActive = true
+        return row
+    }
+
+    /// 创建开关类设置行（随缩放匹配原生控件尺寸档位）
+    /// - Parameters:
+    ///   - title: 设置项名称
+    ///   - isOn: 初始开关状态
+    ///   - action: 值变化时的控制器方法
+    /// - Returns: 完整设置行
+    private func makeSettingsSwitchRow(title: String, isOn: Bool, action: Selector) -> NSStackView {
+        let toggle = NSSwitch()
+        toggle.controlSize = OverlayScale.controlSize()
+        toggle.state = isOn ? .on : .off
+        toggle.target = self
+        toggle.action = action
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: title, control: toggle)
+    }
+
+    /// 创建预测模型下拉选择行（若 config.json 含自定义模型 ID，自动保留该项避免覆盖）
+    /// - Parameter selectedModel: 当前生效的模型标识符
+    /// - Returns: 完整设置行
+    private func makeSettingsModelRow(selectedModel: String) -> NSStackView {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = OverlayScale.controlSize()
+        popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(196)).isActive = true
+
+        var found = false
+        for item in kAvailableModelOptions {
+            popup.addItem(withTitle: item.label)
+            popup.lastItem?.representedObject = item.id
+            if item.id == selectedModel {
+                popup.select(popup.lastItem)
+                found = true
+            }
+        }
+        if !found {
+            popup.addItem(withTitle: selectedModel)
+            popup.lastItem?.representedObject = selectedModel
+            popup.select(popup.lastItem)
+        }
+        popup.target = self
+        popup.action = #selector(handleSettingModelChanged(_:))
+        return makeSettingsRow(title: "预测模型", control: popup)
+    }
+
+    /// 创建建议条数分段选择行（1 / 2 / 3 条）
+    /// - Parameter selectedCount: 当前条数（1..3）
+    /// - Returns: 完整设置行
+    private func makeSettingsCountRow(selectedCount: Int) -> NSStackView {
+        let seg = NSSegmentedControl(
+            labels: ["1", "2", "3"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(handleSettingCountChanged(_:))
+        )
+        seg.controlSize = OverlayScale.controlSize()
+        seg.font = OverlayScale.font(ofSize: 11, weight: .medium)
+        seg.selectedSegment = max(0, min(2, selectedCount - 1))
+        let segWidth = OverlayScale.s(34)
+        seg.setWidth(segWidth, forSegment: 0)
+        seg.setWidth(segWidth, forSegment: 1)
+        seg.setWidth(segWidth, forSegment: 2)
+        seg.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: "建议条数", control: seg)
+    }
+
+    /// 创建配额刷新间隔下拉选择行（保留非预设自定义分钟值）
+    /// - Parameter selectedMinutes: 当前刷新间隔（分钟）
+    /// - Returns: 完整设置行
+    private func makeSettingsQuotaRefreshRow(selectedMinutes: Int) -> NSStackView {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = OverlayScale.controlSize()
+        popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(96)).isActive = true
+
+        var values = kQuotaRefreshPresets
+        if !values.contains(selectedMinutes) {
+            values.append(selectedMinutes)
+            values.sort()
+        }
+        for minutes in values {
+            popup.addItem(withTitle: "每 \(minutes) 分钟")
+            popup.lastItem?.tag = minutes
+            if minutes == selectedMinutes {
+                popup.select(popup.lastItem)
+            }
+        }
+        popup.target = self
+        popup.action = #selector(handleSettingQuotaRefreshChanged(_:))
+        return makeSettingsRow(title: "配额刷新", control: popup)
+    }
+
+    /// 创建背景不透明度滑块设置行（实时预览百分比并防抖写盘）
+    /// - Parameter currentOpacity: 当前不透明度（0.3..1.0）
+    /// - Returns: 完整设置行
+    private func makeSettingsOpacityRow(currentOpacity: Double) -> NSStackView {
+        let pctLabel = NSTextField(labelWithString: "\(Int(round(currentOpacity * 100)))%")
+        pctLabel.font = OverlayScale.monoDigitFont(ofSize: 11, weight: .medium)
+        pctLabel.textColor = OverviewTheme.secondaryText()
+        pctLabel.alignment = .right
+        pctLabel.translatesAutoresizingMaskIntoConstraints = false
+        pctLabel.widthAnchor.constraint(equalToConstant: OverlayScale.s(38)).isActive = true
+        self.settingsOpacityValueLabel = pctLabel
+
+        let slider = NSSlider(
+            value: currentOpacity,
+            minValue: 0.3,
+            maxValue: 1.0,
+            target: self,
+            action: #selector(handleSettingOpacityChanged(_:))
+        )
+        slider.controlSize = OverlayScale.controlSize()
+        slider.isContinuous = true
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: OverlayScale.s(120)).isActive = true
+
+        let rightWrap = NSStackView(views: [slider, pctLabel])
+        rightWrap.orientation = .horizontal
+        rightWrap.alignment = .centerY
+        rightWrap.spacing = OverlayScale.s(6)
+        rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: "背景不透明度", control: rightWrap)
+    }
+
+    /// 创建「界面缩放」5 档刻度吸附滑块行（80%～120%，步进 10%，松手立即生效并支持双击百分比复位为 100%）
+    /// - Parameter currentScale: 当前缩放比例（0.8～1.2）
+    /// - Returns: 完整设置行
+    private func makeSettingsScaleRow(currentScale: Double) -> NSStackView {
+        let normalized = OverlayScale.normalized(currentScale)
+        let pctLabel = NSTextField(labelWithString: "\(Int(round(normalized * 100)))%")
+        pctLabel.font = OverlayScale.monoDigitFont(ofSize: 11, weight: .medium)
+        pctLabel.textColor = OverviewTheme.secondaryText()
+        pctLabel.alignment = .right
+        pctLabel.toolTip = "双击恢复 100%"
+        pctLabel.translatesAutoresizingMaskIntoConstraints = false
+        pctLabel.widthAnchor.constraint(equalToConstant: OverlayScale.s(38)).isActive = true
+        let resetGesture = NSClickGestureRecognizer(target: self, action: #selector(handleResetOverlayScale))
+        resetGesture.numberOfClicksRequired = 2
+        pctLabel.addGestureRecognizer(resetGesture)
+        self.settingsScaleValueLabel = pctLabel
+
+        let slider = ScaleTickSlider(
+            value: normalized,
+            minValue: OverlayScale.minValue,
+            maxValue: OverlayScale.maxValue,
+            target: self,
+            action: #selector(handleSettingScaleChanged(_:))
+        )
+        slider.controlSize = OverlayScale.controlSize()
+        slider.numberOfTickMarks = OverlayScale.tickCount
+        slider.allowsTickMarkValuesOnly = true
+        slider.tickMarkPosition = .below
+        slider.isContinuous = true
+        slider.toolTip = "拖动刻度调整整体缩放（80%～120%），松手生效；双击右侧百分比恢复 100%"
+        slider.onTrackingEnded = { [weak self] rawValue in
+            guard let self = self else { return }
+            let snapped = OverlayScale.normalized(rawValue)
+            self.settingsScaleValueLabel?.stringValue = "\(Int(round(snapped * 100)))%"
+            guard abs(CGFloat(snapped) - self.overlayScale) > 0.001 else { return }
+            self.applyOverlayScale(snapped, persist: true)
+        }
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: OverlayScale.s(120)).isActive = true
+        self.settingsScaleSlider = slider
+
+        let rightWrap = NSStackView(views: [slider, pctLabel])
+        rightWrap.orientation = .horizontal
+        rightWrap.alignment = .centerY
+        rightWrap.spacing = OverlayScale.s(6)
+        rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: "界面缩放", control: rightWrap, rowHeight: 28)
+    }
+
+    /// 创建「Antigravity 插件」安装状态行（已安装展示版本，未安装提供一键离线安装按钮）
+    /// - Returns: 完整设置行
+    private func makeSettingsPluginStatusRow() -> NSStackView {
+        switch pluginInstallStatus {
+        case .installed(_, let version, let isSymlink):
+            let verText = version.map { "v\($0)" } ?? "已就绪"
+            let desc = isSymlink ? "已安装 \(verText) · 软链接" : "已安装 \(verText)"
+            let badge = NSTextField(labelWithString: desc)
+            badge.font = OverlayScale.font(ofSize: 11.0, weight: .medium)
+            badge.textColor = NSColor.systemGreen
+            badge.setContentHuggingPriority(.required, for: .horizontal)
+            return makeSettingsRow(title: "Antigravity 插件", control: badge)
+        case .notInstalled(_, let bundleAvailable):
+            let btn = NSButton(
+                title: isInstallingPlugin ? "安装中…" : "一键安装",
+                target: self,
+                action: #selector(handleInstallPluginTap)
+            )
+            btn.bezelStyle = .rounded
+            btn.controlSize = OverlayScale.controlSize()
+            btn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
+            btn.isEnabled = bundleAvailable && !isInstallingPlugin
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+            return makeSettingsRow(title: "Antigravity 插件（未安装）", control: btn)
+        }
+    }
+
+    /// 创建「清空全部数据」设置行（保留 config.json 与窗口位置偏好，仅清理索引与会话建议缓存）
+    /// - Returns: 完整设置行
+    private func makeSettingsClearAllDataRow() -> NSStackView {
+        let count = countClearableThreadFiles()
+        let countLabel = NSTextField(labelWithString: count > 0 ? "共 \(count) 条历史（保留配置）" : "暂无历史数据")
+        countLabel.font = OverlayScale.font(ofSize: 10.5, weight: .regular)
+        countLabel.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.78)
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let clearBtn = BubbleActionButton(title: "清空", isDestructive: true, width: 52, height: 22)
+        clearBtn.isEnabled = count > 0
+        clearBtn.target = self
+        clearBtn.action = #selector(handleClearAllDataTap(_:))
+        clearBtn.setContentHuggingPriority(.required, for: .horizontal)
+
+        let rightWrap = NSStackView(views: [countLabel, clearBtn])
+        rightWrap.orientation = .horizontal
+        rightWrap.alignment = .centerY
+        rightWrap.spacing = OverlayScale.s(8)
+        rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: "清空全部数据", control: rightWrap)
+    }
+
+    /// 枚举 threads 目录下可清理的合法会话建议缓存文件（不触碰子目录与隐藏文件）
+    /// - Returns: 可删除的 .json 文件 URL 列表
+    private func listClearableThreadFiles() -> [URL] {
+        let threadsDir = dataDir.appendingPathComponent("threads")
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: threadsDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+        ) else {
+            return []
+        }
+        return entries.filter { url in
+            guard url.pathExtension.lowercased() == "json",
+                  isSafeConversationId(url.deletingPathExtension().lastPathComponent) else {
+                return false
+            }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            return values?.isRegularFile == true
+        }
+    }
+
+    /// 统计当前可清理的历史数据条数（取索引记录数与 threads 实际文件数的最大值）
+    /// - Returns: 待清理条数
+    private func countClearableThreadFiles() -> Int {
+        max(allHistorySummaries.count, listClearableThreadFiles().count)
+    }
+
+    /// 点击「清空全部数据」按钮时弹出二次确认气泡，防止误操作
+    /// - Parameter sender: 触发事件的清空按钮
+    @objc private func handleClearAllDataTap(_ sender: Any?) {
+        let count = countClearableThreadFiles()
+        guard count > 0 else { return }
+        guard let anchor = sender as? NSView else {
+            performClearAllData()
+            return
+        }
+        if ConfirmBubblePresenter.shared.isVisible(for: anchor) {
+            ConfirmBubblePresenter.shared.hide()
+            return
+        }
+        ConfirmBubblePresenter.shared.show(
+            message: "清空全部 \(count) 条历史？（保留配置）",
+            anchor: anchor,
+            onConfirm: { [weak self] in
+                self?.performClearAllData()
+            }
+        )
+    }
+
+    /// 执行清空全部历史建议数据：原子重置 index.json 并逐个移除 threads/*.json，完整保留 config.json 与窗口状态
+    private func performClearAllData() {
+        let files = listClearableThreadFiles()
+        let removedCount = max(allHistorySummaries.count, files.count)
+
+        // 1. 原子重置 index.json 为空索引
+        let indexURL = dataDir.appendingPathComponent("index.json")
+        let emptyIndex: [String: Any] = [
+            "latestConversationId": NSNull(),
+            "conversations": [String: Any](),
+        ]
+        if let out = try? JSONSerialization.data(withJSONObject: emptyIndex, options: [.prettyPrinted]) {
+            let tmpURL = dataDir.appendingPathComponent(".index.overlay.\(ProcessInfo.processInfo.processIdentifier).tmp")
+            do {
+                try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+                try out.write(to: tmpURL, options: .atomic)
+                if FileManager.default.fileExists(atPath: indexURL.path) {
+                    _ = try FileManager.default.replaceItemAt(indexURL, withItemAt: tmpURL)
+                } else {
+                    try FileManager.default.moveItem(at: tmpURL, to: indexURL)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+                showToast("清空全部数据失败", showPermissionAction: false)
+                return
+            }
+        }
+
+        // 2. 逐个移除 threads 目录下的会话建议缓存文件
+        var deleteFailed = false
+        for fileURL in files {
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                deleteFailed = true
+            }
+        }
+
+        // 3. 同步清空内存状态与观察基线，防止后续轮询误亮红点
+        allHistorySummaries = []
+        recentConversationIds = []
+        unreadTabs.removeAll()
+        selectedConversationId = nil
+        currentThread = nil
+        latestThread = nil
+        lastObservedTabKeys = [:]
+        lastObservedGlobalLatestKey = "none|idle|0|0"
+        lastObservedStatusKey = "none|idle|0|0"
+
+        if deleteFailed {
+            showToast("索引已清空，部分缓存移除失败", showPermissionAction: true)
+        } else {
+            showToast("已清空全部 \(removedCount) 条历史", showPermissionAction: false)
+        }
+    }
+
+    /// 在 Finder 中打开插件数据目录（含 config.json 与历史缓存）
+    @objc func handleOpenDataDirectory() {
+        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dataDir)
+    }
+
+    /// 响应「预测模型」下拉选择变更
+    /// - Parameter sender: 下拉框控件
+    @objc private func handleSettingModelChanged(_ sender: NSPopUpButton) {
+        guard let modelId = sender.selectedItem?.representedObject as? String, !modelId.isEmpty else {
+            return
+        }
+        currentModel = modelId
+        updateConfigValues(["model": modelId])
+    }
+
+    /// 响应「建议条数」分段选择变更
+    /// - Parameter sender: 分段控件
+    @objc private func handleSettingCountChanged(_ sender: NSSegmentedControl) {
+        let count = max(1, min(3, sender.selectedSegment + 1))
+        updateConfigValues(["suggestionCount": count])
+    }
+
+    /// 响应「配额刷新」间隔变更并重建自动刷新定时器
+    /// - Parameter sender: 下拉框控件
+    @objc private func handleSettingQuotaRefreshChanged(_ sender: NSPopUpButton) {
+        guard let minutes = sender.selectedItem?.tag, (1...60).contains(minutes) else {
+            return
+        }
+        quotaRefreshMinutes = minutes
+        updateConfigValues(["quotaRefreshMinutes": minutes])
+        rescheduleUsageTimer()
+    }
+
+    /// 响应「同步聚焦 APP 会话」开关切换，开启时重置标题基线以在下一次回到主界面后立即对齐
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingSyncConversationChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        overlaySyncFocusedConversation = enabled
+        if enabled {
+            lastObservedAppWindowTitle = nil
+        }
+        updateConfigValues(["overlaySyncFocusedConversation": enabled])
+    }
+
+    /// 响应「实时磨砂玻璃」开关切换并立即刷新玻璃底层显隐
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingGlassChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        overlayGlassEnabled = enabled
+        effectView?.isHidden = !enabled
+        updateConfigValues(["overlayGlassEnabled": enabled])
+    }
+
+    /// 响应「背景不透明度」滑块拖动：立即更新玻璃表面透明度，防抖 0.18s 后落盘 config.json
+    /// - Parameter sender: 滑块控件
+    @objc private func handleSettingOpacityChanged(_ sender: NSSlider) {
+        let clamped = max(0.3, min(1.0, sender.doubleValue))
+        let rounded = (clamped * 100.0).rounded() / 100.0
+        overlayOpacity = CGFloat(rounded)
+        surfaceTintView?.surfaceOpacity = overlayOpacity
+        settingsOpacityValueLabel?.stringValue = "\(Int(round(rounded * 100)))%"
+
+        settingsSaveTimer?.invalidate()
+        settingsSaveTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.settingsSaveTimer = nil
+            self.updateConfigValues(["overlayOpacity": Double(self.overlayOpacity)])
+        }
+    }
+
+    /// 响应「界面缩放」刻度滑块：拖动中仅实时预览百分比避免窗口缩放中断拖拽，松手或键盘步进时立即重排并落盘
+    /// - Parameter sender: 刻度滑块控件
+    @objc private func handleSettingScaleChanged(_ sender: NSSlider) {
+        let snapped = OverlayScale.normalized(sender.doubleValue)
+        sender.doubleValue = snapped
+        settingsScaleValueLabel?.stringValue = "\(Int(round(snapped * 100)))%"
+
+        // 左键仍处于按住状态（拖动滑块或按住轨道）时暂不重建 UI，防止滑块被销毁或随窗口漂移
+        let eventType = NSApp.currentEvent?.type
+        let leftButtonHeld = (NSEvent.pressedMouseButtons & 1) != 0
+        if eventType != .leftMouseUp && (eventType == .leftMouseDown || eventType == .leftMouseDragged || leftButtonHeld) {
+            return
+        }
+        guard abs(CGFloat(snapped) - overlayScale) > 0.001 else { return }
+        applyOverlayScale(snapped, persist: true)
+    }
+
+    /// 双击缩放百分比标签时一键恢复 100% 默认比例
+    @objc private func handleResetOverlayScale() {
+        settingsScaleSlider?.doubleValue = 1.0
+        settingsScaleValueLabel?.stringValue = "100%"
+        guard abs(overlayScale - 1.0) > 0.001 else { return }
+        applyOverlayScale(1.0, persist: true)
+    }
+
+    // MARK: - 快捷键设置分组与录制交互
+
+    /// 构建「快捷键」分组头部（左侧分组标题 + 右侧「恢复默认」按钮）
+    /// - Returns: 分组头部容器
+    private func makeSettingsShortcutSectionHeader() -> NSStackView {
+        let title = makeSettingsSectionLabel("快捷键")
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let resetBtn = NSButton(title: "恢复默认", target: self, action: #selector(handleResetAllShortcuts))
+        resetBtn.isBordered = false
+        resetBtn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
+        resetBtn.contentTintColor = OverviewTheme.accent()
+        resetBtn.isEnabled = !overlayShortcuts.isAllDefault
+        resetBtn.alphaValue = overlayShortcuts.isAllDefault ? 0.45 : 1.0
+        resetBtn.toolTip = "将全部 15 项快捷键恢复为默认配置"
+        resetBtn.setContentHuggingPriority(.required, for: .horizontal)
+        self.shortcutResetAllButton = resetBtn
+
+        let row = NSStackView(views: [title, spacer, resetBtn])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = OverlayScale.s(6)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: OverlayScale.s(18)).isActive = true
+        return row
+    }
+
+    /// 构建横向模式下的双列快捷键网格（左列 8 项，右列 7 项，均衡排布）
+    /// - Returns: 双列水平容器
+    private func makeHorizontalShortcutGrid() -> NSStackView {
+        let allKeys = ShortcutActionKey.allCases
+        let splitIdx = (allKeys.count + 1) / 2
+        let leftKeys = Array(allKeys[..<splitIdx])
+        let rightKeys = Array(allKeys[splitIdx...])
+
+        let leftCol = NSStackView(views: leftKeys.map { makeSettingsShortcutRow(for: $0) })
+        leftCol.orientation = .vertical
+        leftCol.alignment = .leading
+        leftCol.spacing = OverlayScale.s(6)
+        leftCol.translatesAutoresizingMaskIntoConstraints = false
+        for row in leftCol.arrangedSubviews {
+            row.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
+        }
+
+        let rightCol = NSStackView(views: rightKeys.map { makeSettingsShortcutRow(for: $0) })
+        rightCol.orientation = .vertical
+        rightCol.alignment = .leading
+        rightCol.spacing = OverlayScale.s(6)
+        rightCol.translatesAutoresizingMaskIntoConstraints = false
+        for row in rightCol.arrangedSubviews {
+            row.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+        }
+
+        let grid = NSStackView(views: [leftCol, rightCol])
+        grid.orientation = .horizontal
+        grid.distribution = .fillEqually
+        grid.alignment = .top
+        grid.spacing = OverlayScale.s(20)
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        return grid
+    }
+
+    /// 构建单条快捷键设置行（左侧中文动作名 + 右侧快捷键录制按钮与清除按钮）
+    /// - Parameter key: 快捷键动作键
+    /// - Returns: 完整设置行
+    private func makeSettingsShortcutRow(for key: ShortcutActionKey) -> NSStackView {
+        let recorder = ShortcutRecorderButton(actionKey: key)
+        recorder.apply(config: overlayShortcuts, recording: recordingShortcutKey == key)
+        recorder.onToggleRecord = { [weak self] targetKey in
+            self?.toggleShortcutRecording(for: targetKey)
+        }
+        recorder.onConvertToAnyCmd = { [weak self] targetKey in
+            self?.convertShortcutToAnyCommand(for: targetKey)
+        }
+        recorder.onResetDefault = { [weak self] targetKey in
+            self?.applyShortcutChange(for: targetKey, canonical: targetKey.defaultValue)
+        }
+        recorder.onDisableShortcut = { [weak self] targetKey in
+            self?.applyShortcutChange(for: targetKey, canonical: "")
+        }
+        shortcutRecorderButtons[key] = recorder
+
+        let clearBtn = HoverIconButton(
+            symbolName: "xmark.circle.fill",
+            tooltip: "清除并禁用此快捷键",
+            tint: OverviewTheme.secondaryText().withAlphaComponent(0.75),
+            width: OverlayScale.s(18),
+            height: OverlayScale.s(18),
+            symbolPointSize: OverlayScale.f(11)
+        )
+        clearBtn.identifier = NSUserInterfaceItemIdentifier(key.rawValue)
+        clearBtn.target = self
+        clearBtn.action = #selector(handleClearShortcutButton(_:))
+        let isEmpty = overlayShortcuts.rawValue(for: key).isEmpty
+        clearBtn.isHidden = isEmpty
+        shortcutClearButtons[key] = clearBtn
+
+        let rightWrap = NSStackView(views: [recorder, clearBtn])
+        rightWrap.orientation = .horizontal
+        rightWrap.alignment = .centerY
+        rightWrap.spacing = OverlayScale.s(4)
+        rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+        return makeSettingsRow(title: key.title, control: rightWrap, rowHeight: 24)
+    }
+
+    /// 切换指定动作的快捷键录制态（再次点击同一项取消录制）
+    /// - Parameter key: 目标动作键
+    private func toggleShortcutRecording(for key: ShortcutActionKey) {
+        if recordingShortcutKey == key {
+            stopShortcutRecording()
+            return
+        }
+        startShortcutRecording(for: key)
+    }
+
+    /// 进入快捷键录制模式：挂起正常热键并通过 CGEventTap 首层拦截（无权限时回退本地按键监听）
+    /// - Parameter key: 目标动作键
+    private func startShortcutRecording(for key: ShortcutActionKey) {
+        stopShortcutRecording()
+        recordingShortcutKey = key
+        hotkeyManager?.isSuspended = true
+        hotkeyManager?.onRecordKeyDown = { [weak self] keyCode, rawFlags in
+            self?.handleRecordedKeyDown(keyCode: keyCode, rawFlags: rawFlags)
+        }
+
+        // 若未授权辅助功能导致 CGEventTap 不可用，则兜底激活面板并使用本地按键监听器完成录制
+        if hotkeyManager?.isRegistered != true {
+            panel?.makeKey()
+            shortcutRecordMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self = self, self.recordingShortcutKey != nil else { return event }
+                let rawFlags = event.cgEvent?.flags.rawValue ?? UInt64(event.modifierFlags.rawValue)
+                self.handleRecordedKeyDown(keyCode: Int64(event.keyCode), rawFlags: rawFlags)
+                return nil
+            }
+        }
+
+        shortcutRecordTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in
+            guard let self = self, self.recordingShortcutKey != nil else { return }
+            self.stopShortcutRecording()
+            self.showSettingsInlineToast("录制已超时取消", isWarning: true)
+        }
+
+        refreshShortcutSettingsUI()
+        showSettingsInlineToast(
+            key.isModifiersOnly ? "请按修饰键+1~3（Esc 取消）" : "请按新组合键（Esc 取消）",
+            isWarning: false
+        )
+    }
+
+    /// 退出快捷键录制模式并恢复正常全局热键监听
+    func stopShortcutRecording() {
+        let wasRecording = (recordingShortcutKey != nil)
+        recordingShortcutKey = nil
+        shortcutRecordTimeoutTimer?.invalidate()
+        shortcutRecordTimeoutTimer = nil
+        hotkeyManager?.onRecordKeyDown = nil
+        hotkeyManager?.isSuspended = false
+        if let monitor = shortcutRecordMonitor {
+            NSEvent.removeMonitor(monitor)
+            shortcutRecordMonitor = nil
+        }
+        if wasRecording {
+            refreshShortcutSettingsUI()
+        }
+    }
+
+    /// 处理录制期间捕获到的单次按键事件（Esc 取消、无修饰 ⌫ 禁用、合法组合键冲突校验后生效落盘）
+    /// - Parameters:
+    ///   - keyCode: HIToolbox 虚拟键码
+    ///   - rawFlags: CGEvent 原始修饰键位掩码
+    private func handleRecordedKeyDown(keyCode: Int64, rawFlags: UInt64) {
+        guard let targetKey = recordingShortcutKey else { return }
+        let cgFlags = CGEventFlags(rawValue: rawFlags)
+        let activeMods: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        let hasMods = !cgFlags.intersection(activeMods).isEmpty
+
+        // Esc（53）取消录制
+        if keyCode == 53 {
+            stopShortcutRecording()
+            showSettingsInlineToast("已取消录制", isWarning: false)
+            return
+        }
+
+        // 不带修饰键的 Backspace（51）直接清除禁用当前快捷键
+        if keyCode == 51 && !hasMods {
+            stopShortcutRecording()
+            applyShortcutChange(for: targetKey, canonical: "")
+            return
+        }
+
+        guard let parsed = ShortcutBinding.fromRecordedEvent(
+            keyCode: keyCode,
+            rawFlags: rawFlags,
+            modifiersOnly: targetKey.isModifiersOnly
+        ) else {
+            showSettingsInlineToast(
+                targetKey.isModifiersOnly ? "需按住修饰键再按 1~3" : "需搭配至少一个修饰键（或 F1~F12）",
+                isWarning: true
+            )
+            return
+        }
+
+        let canonical = parsed.canonicalString
+        if let conflictKey = overlayShortcuts.findConflict(for: targetKey, candidate: canonical) {
+            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            return
+        }
+
+        stopShortcutRecording()
+        applyShortcutChange(for: targetKey, canonical: canonical)
+    }
+
+    /// 将指定快捷键中的左/右 Command 切换为不限左右的任意 ⌘
+    /// - Parameter key: 目标动作键
+    private func convertShortcutToAnyCommand(for key: ShortcutActionKey) {
+        guard let binding = overlayShortcuts.binding(for: key) else { return }
+        let updated = binding.withAnyCommand()
+        let canonical = updated.canonicalString
+        if let conflictKey = overlayShortcuts.findConflict(for: key, candidate: canonical) {
+            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            return
+        }
+        applyShortcutChange(for: key, canonical: canonical)
+    }
+
+    /// 响应行尾清除小按钮，禁用对应快捷键
+    /// - Parameter sender: 清除按钮（identifier 为动作键 rawValue）
+    @objc private func handleClearShortcutButton(_ sender: Any?) {
+        guard let view = sender as? NSView,
+              let rawKey = view.identifier?.rawValue,
+              let key = ShortcutActionKey(rawValue: rawKey) else {
+            return
+        }
+        if recordingShortcutKey == key {
+            stopShortcutRecording()
+        }
+        applyShortcutChange(for: key, canonical: "")
+    }
+
+    /// 响应分组右侧「恢复默认」按钮，重置全部 15 项快捷键并落盘
+    @objc private func handleResetAllShortcuts() {
+        stopShortcutRecording()
+        guard !overlayShortcuts.isAllDefault else { return }
+        overlayShortcuts = .defaults
+        OverlayShortcutConfig.current = .defaults
+        hotkeyManager?.updateShortcuts(.defaults)
+        updateConfigValues(["overlayShortcuts": overlayShortcuts.toDictionary()])
+        lastDataSignature = ""
+        refreshShortcutSettingsUI()
+        showSettingsInlineToast("已恢复默认快捷键", isWarning: false)
+    }
+
+    /// 应用单条快捷键变更、热更新事件监听、同步写入 config.json 并原地刷新设置页展示
+    /// - Parameters:
+    ///   - key: 目标动作键
+    ///   - canonical: 规范化后的快捷键字符串（"" 表示禁用）
+    private func applyShortcutChange(for key: ShortcutActionKey, canonical: String) {
+        if let conflictKey = overlayShortcuts.findConflict(for: key, candidate: canonical) {
+            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            return
+        }
+        var next = overlayShortcuts
+        next.values[key] = canonical
+        guard next != overlayShortcuts else {
+            refreshShortcutSettingsUI()
+            return
+        }
+        overlayShortcuts = next
+        OverlayShortcutConfig.current = next
+        hotkeyManager?.updateShortcuts(next)
+        updateConfigValues(["overlayShortcuts": next.toDictionary()])
+        lastDataSignature = ""
+        refreshShortcutSettingsUI()
+        let desc = canonical.isEmpty ? "已禁用「\(key.title)」" : "已更新：\(next.listDisplay(for: key))"
+        showSettingsInlineToast(desc, isWarning: false)
+    }
+
+    /// 原地刷新设置页内全部快捷键按钮、清除图标、「恢复默认」按钮及顶栏折叠按钮 Hover 提示（保持滚动位置不变）
+    private func refreshShortcutSettingsUI() {
+        for key in ShortcutActionKey.allCases {
+            if let btn = shortcutRecorderButtons[key] as? ShortcutRecorderButton {
+                btn.apply(config: overlayShortcuts, recording: recordingShortcutKey == key)
+            }
+            if let clearBtn = shortcutClearButtons[key] {
+                clearBtn.isHidden = overlayShortcuts.rawValue(for: key).isEmpty
+            }
+        }
+        if let resetBtn = shortcutResetAllButton {
+            resetBtn.isEnabled = !overlayShortcuts.isAllDefault
+            resetBtn.alphaValue = overlayShortcuts.isAllDefault ? 0.45 : 1.0
+        }
+        if let collapseBtn = settingsCollapseButton {
+            collapseBtn.hoverTooltipText = ShortcutBinding.tooltip(
+                "隐藏",
+                shortcut: overlayShortcuts.display(for: .toggleCollapsed)
+            )
+        }
+    }
+
+    /// 在设置页顶栏原地展示短暂反馈提示，不重建设置页、不重置滚动位置
+    /// - Parameters:
+    ///   - message: 提示文本
+    ///   - isWarning: 是否以橙色警示展示
+    func showSettingsInlineToast(_ message: String, isWarning: Bool) {
+        settingsToastTimer?.invalidate()
+        settingsToastTimer = nil
+        guard let label = settingsToastLabel else { return }
+        label.stringValue = message
+        label.textColor = isWarning ? NSColor.systemOrange : NSColor.systemGreen
+        label.isHidden = message.isEmpty
+        settingsToastTimer = Timer.scheduledTimer(withTimeInterval: 2.4, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.settingsToastTimer = nil
+            self.settingsToastLabel?.stringValue = ""
+            self.settingsToastLabel?.isHidden = true
+        }
+    }
+}

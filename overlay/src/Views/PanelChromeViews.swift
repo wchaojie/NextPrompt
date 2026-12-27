@@ -1,0 +1,908 @@
+import Cocoa
+
+// MARK: - 自定义无焦点悬浮窗与视图组件
+
+/// 永不抢占主应用焦点的无边框悬浮面板
+final class NonActivatingPanel: NSPanel {
+    /// 初始化无边框、不激活前台应用的浮动面板
+    /// 显式关闭系统窗口级阴影（hasShadow = false），由内部圆角容器自绘圆角阴影，
+    /// 彻底避免 macOS 深色模式在无边框窗口最外圈绘制 1px 直角 Window Rim。
+    /// - Parameter contentRect: 初始窗口矩形
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.isFloatingPanel = true
+        self.level = .floating
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        self.backgroundColor = .clear
+        self.isOpaque = false
+        self.hasShadow = false
+        self.hidesOnDeactivate = false
+        self.isMovableByWindowBackground = false
+        self.becomesKeyOnlyIfNeeded = true
+    }
+
+    /// 允许面板不抢夺其他应用的主窗口焦点
+    override var canBecomeKey: Bool { false }
+
+    /// 禁止成为主窗口，防止打断 Antigravity 聊天输入框光标
+    override var canBecomeMain: Bool { false }
+}
+
+/// 负责承载柔和双层圆角阴影与连续圆角裁剪的卡片外容器，随亮暗外观自适应阴影浓度与漫射半径
+final class RoundedShadowCardView: NSView {
+    /// 近距贴边微影层（与主环境漫射影叠加形成自然过渡，避免单层重阴影生硬发灰）
+    private let contactShadowLayer = CALayer()
+
+    /// 当前圆角半径
+    var cornerRadius: CGFloat = OverviewTheme.panelCornerRadius {
+        didSet {
+            needsLayout = true
+            updateShadowPath()
+        }
+    }
+
+    /// 初始化圆角阴影宿主视图
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.wantsLayer = true
+        self.layer?.backgroundColor = NSColor.clear.cgColor
+        self.layer?.masksToBounds = false
+
+        contactShadowLayer.backgroundColor = nil
+        contactShadowLayer.masksToBounds = false
+        contactShadowLayer.zPosition = -1
+        self.layer?.insertSublayer(contactShadowLayer, at: 0)
+
+        updateShadowStyle()
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 系统亮暗模式变化时同步更新双层柔和阴影参数
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateShadowStyle()
+    }
+
+    /// 按当前亮暗外观刷新双层柔和阴影参数（半径受限于 shadowInset = 28pt，确保四周自然衰减无裁切硬边）
+    func updateShadowStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = OverviewTheme.isDark(effectiveAppearance)
+            // 浅色模式使用微冷深灰蓝低透明漫射影避免发脏；深色模式适度加深保留层次
+            let shadowColor = dark
+                ? NSColor.black.cgColor
+                : NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 1.0).cgColor
+
+            // 1. 远距大半径环境漫射影（2.1 * radius + offsetY <= 28pt，在窗口外缘前自然消散至透明）
+            self.layer?.shadowColor = shadowColor
+            self.layer?.shadowOpacity = dark ? 0.28 : 0.11
+            self.layer?.shadowRadius = dark ? 11.5 : 10.5
+            self.layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+            // 2. 近距极轻贴边接触微影，收紧轮廓层次
+            contactShadowLayer.shadowColor = shadowColor
+            contactShadowLayer.shadowOpacity = dark ? 0.12 : 0.04
+            contactShadowLayer.shadowRadius = 2.5
+            contactShadowLayer.shadowOffset = CGSize(width: 0, height: -1)
+        }
+    }
+
+    /// 布局更新时同步最新圆角阴影路径
+    override func layout() {
+        super.layout()
+        updateShadowPath()
+    }
+
+    /// 刷新与当前圆角严格贴合的双层阴影轮廓路径
+    private func updateShadowPath() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contactShadowLayer.frame = bounds
+        let path = CGPath(
+            roundedRect: bounds,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+        layer?.shadowPath = path
+        contactShadowLayer.shadowPath = path
+        CATransaction.commit()
+    }
+}
+
+/// 绘制与 Antigravity Overview 卡片一致的半透明靛灰表面底色，随亮暗外观自动切换
+final class OverviewSurfaceTintView: NSView {
+    /// 可选自定义表面不透明度（对应 config.json 的 overlayOpacity，变化时立即重刷背景色）
+    var surfaceOpacity: CGFloat? = nil {
+        didSet {
+            if oldValue != surfaceOpacity {
+                updateFill()
+            }
+        }
+    }
+
+    /// 初始化表面着色视图
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.wantsLayer = true
+        updateFill()
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 系统亮暗模式变化时同步更新卡片表面底色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateFill()
+    }
+
+    /// 应用当前外观对应的 Overview 卡片表面底色
+    private func updateFill() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = OverviewTheme.cardSurface(effectiveAppearance, opacity: surfaceOpacity).cgColor
+        }
+    }
+}
+
+/// 顶部原点翻转视图，供 NSScrollView 内容区实现少内容时严格顶部对齐
+final class FlippedDocumentView: NSView {
+    /// 启用翻转坐标系使子视图从左上角开始排列
+    override var isFlipped: Bool { true }
+}
+
+/// 轻量透明滚动容器：滚动条平时隐藏，仅在内容可滚动且鼠标移入或滚动时淡入，离开/静止后自动隐藏
+final class HoverScrollView: NSScrollView {
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isPointerInside: Bool = false
+    private var isRecentlyScrolling: Bool = false
+    private var hideAfterScrollTimer: Timer?
+
+    /// 初始化透明无边框覆盖式滚动视图，默认隐藏纵向滚动条
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.drawsBackground = false
+        self.borderType = .noBorder
+        self.hasVerticalScroller = true
+        self.hasHorizontalScroller = false
+        self.autohidesScrollers = true
+        self.scrollerStyle = .overlay
+        self.verticalScroller?.alphaValue = 0.0
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 销毁前清理滚动静止定时器
+    deinit {
+        hideAfterScrollTimer?.invalidate()
+    }
+
+    /// 移出窗口时清理定时器并重置状态
+    /// - Parameter newWindow: 目标父窗口（销毁时为 nil）
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            hideAfterScrollTimer?.invalidate()
+            hideAfterScrollTimer = nil
+            isPointerInside = false
+            isRecentlyScrolling = false
+        }
+    }
+
+    /// 注册鼠标悬停追踪区域（使用 activeAlways 以兼容非激活悬浮窗）
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = hoverTrackingArea {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    /// 布局或滚动内容变化后同步滚动条可见态，避免 AppKit 内部策略在未悬停时常驻显示
+    override func layout() {
+        super.layout()
+        syncScrollerVisibility(animated: false)
+    }
+
+    /// 滚动裁剪视图刷新时维持当前显隐策略
+    /// - Parameter clipView: 内部裁剪视图
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        if !canScrollVertically || (!isPointerInside && !isRecentlyScrolling) {
+            verticalScroller?.alphaValue = 0.0
+        }
+    }
+
+    /// 鼠标移入列表区域时淡入显示滚动条
+    override func mouseEntered(with event: NSEvent) {
+        isPointerInside = true
+        syncScrollerVisibility(animated: true)
+    }
+
+    /// 鼠标移出列表区域后淡出隐藏滚动条
+    override func mouseExited(with event: NSEvent) {
+        isPointerInside = false
+        syncScrollerVisibility(animated: true)
+    }
+
+    /// 滚轮滚动期间保持滚动条可见，静止 0.8s 且未悬停时自动淡出
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        guard canScrollVertically else { return }
+        isRecentlyScrolling = true
+        syncScrollerVisibility(animated: true)
+        hideAfterScrollTimer?.invalidate()
+        hideAfterScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.isRecentlyScrolling = false
+            self.syncScrollerVisibility(animated: true)
+        }
+    }
+
+    /// 判断当前文档高度是否超过可视区域（不可滚动时不显示滚动条）
+    private var canScrollVertically: Bool {
+        guard let doc = documentView else { return false }
+        return doc.frame.height > contentView.bounds.height + 1.0
+    }
+
+    /// 按悬停与滚动状态更新纵向滚动条透明度
+    /// - Parameter animated: 是否使用短促淡入淡出动画
+    private func syncScrollerVisibility(animated: Bool) {
+        guard let scroller = verticalScroller else { return }
+        let shouldShow = canScrollVertically && (isPointerInside || isRecentlyScrolling)
+        let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
+        if shouldShow && scroller.alphaValue < 0.05 {
+            scroller.isHidden = false
+            flashScrollers()
+        }
+        guard abs(scroller.alphaValue - targetAlpha) > 0.01 else { return }
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = shouldShow ? 0.14 : 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                scroller.animator().alphaValue = targetAlpha
+            }
+        } else {
+            scroller.alphaValue = targetAlpha
+        }
+    }
+}
+
+/// 顶层穿透式抗锯齿圆角描边视图，采用与 Overview 一致的柔和细边框（支持最小化状态色覆盖）
+final class RoundedBorderOverlayView: NSView {
+    /// 当前圆角半径
+    var cornerRadius: CGFloat = OverviewTheme.panelCornerRadius {
+        didSet { needsDisplay = true }
+    }
+    /// 可选自定义状态描边色（为 nil 时使用默认 Overview 边框色）
+    var customStrokeColor: NSColor? = nil {
+        didSet { needsDisplay = true }
+    }
+
+    /// 忽略所有鼠标命中测试，确保不阻挡下方按钮与拖拽事件
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 使用抗锯齿 1px 描边绘制圆角玻璃高光边框（顶部柔和泛光、底部微收；传入自定义状态色时回退为单色）
+    /// - Parameter dirtyRect: 需要重绘的区域
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        guard insetRect.width > 0, insetRect.height > 0 else { return }
+
+        if let strokeColor = customStrokeColor {
+            let path = NSBezierPath(roundedRect: insetRect, xRadius: cornerRadius, yRadius: cornerRadius)
+            path.lineWidth = 1.0
+            strokeColor.setStroke()
+            path.stroke()
+            return
+        }
+
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let isDark = OverviewTheme.isDark(effectiveAppearance)
+        let colors: [CGColor]
+        if isDark {
+            colors = [
+                NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.28).cgColor,
+                NSColor(srgbRed: 0.85, green: 0.88, blue: 1.0, alpha: 0.14).cgColor,
+                NSColor(srgbRed: 0.78, green: 0.82, blue: 0.96, alpha: 0.08).cgColor,
+            ]
+        } else {
+            colors = [
+                NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.78).cgColor,
+                NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.10).cgColor,
+                NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.14).cgColor,
+            ]
+        }
+        let locations: [CGFloat] = [0.0, 0.45, 1.0]
+        guard let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: colors as CFArray,
+            locations: locations
+        ) else {
+            let path = NSBezierPath(roundedRect: insetRect, xRadius: cornerRadius, yRadius: cornerRadius)
+            path.lineWidth = 1.0
+            OverviewTheme.cardBorder(effectiveAppearance).setStroke()
+            path.stroke()
+            return
+        }
+
+        let r = min(cornerRadius, insetRect.width / 2.0, insetRect.height / 2.0)
+        let cgPath = CGPath(roundedRect: insetRect, cornerWidth: r, cornerHeight: r, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(cgPath)
+        ctx.setLineWidth(1.0)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        // 从顶边（maxY）向底边（minY）绘制垂直线性高光渐变
+        ctx.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: bounds.midX, y: bounds.maxY),
+            end: CGPoint(x: bounds.midX, y: bounds.minY),
+            options: []
+        )
+        ctx.restoreGState()
+    }
+
+    /// 跟随系统亮暗主题自动重绘描边颜色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+/// 支持鼠标拖拽整窗的头部或最小化图标容器，同时区分点击与拖拽，并可选支持悬停高亮与气泡提示
+final class DraggableHeaderView: NSView {
+    /// 单击回调（仅在未发生拖拽时触发）
+    var onClick: (() -> Void)?
+    /// 开始拖拽回调（仅在位移超过阈值时触发一次）
+    var onDragBegan: (() -> Void)?
+    /// 拖拽移动过程中每帧回调（用于让已吸附的像素宠物实时跟随悬浮窗）
+    var onDragged: (() -> Void)?
+    /// 可选拖动坐标过滤器（用于实现边缘滑轨锁定与脱离阈值）
+    var dragOriginFilter: ((_ proposedOrigin: NSPoint, _ startOrigin: NSPoint, _ dx: CGFloat, _ dy: CGFloat) -> NSPoint)?
+    /// 拖拽结束后回调，用于持久化窗口坐标
+    var onDragFinished: (() -> Void)?
+    /// 可选精准命中热区回调（返回 nil 时整视图可点；返回矩形时透明外框穿透给下方应用）
+    var hitTestRectProvider: ((NSRect) -> NSRect?)?
+    /// 可选右键菜单构建回调
+    var contextMenuProvider: (() -> NSMenu?)?
+    /// 可选悬停提示文案（用于最小化图标悬停说明）
+    var hoverTooltipText: String? = nil
+    /// 可选悬停提示顶部内缩计算回调（扣除画布顶部透明留白，随缩放实时计算）
+    var tooltipTopInsetProvider: (() -> CGFloat)? = nil
+    /// 是否在悬停时轻亮背景（用于最小化图标）
+    var enableHoverHighlight: Bool = false
+    /// 是否拦截内部非按钮子视图的命中测试，使文本/圆点/进度条区域均可直接拖拽整窗
+    var interceptNonButtonHits: Bool = false
+    /// 是否允许通过拖拽此区域移动窗口（锁定位置时置为 false）
+    var isDragEnabled: Bool = true
+
+    private var dragStartScreenPoint: NSPoint = .zero
+    private var windowStartOrigin: NSPoint = .zero
+    private var didDrag: Bool = false
+    private var tracking: NSTrackingArea?
+    private var isHovered: Bool = false
+
+    /// 接受首次鼠标按下，避免首次点击只激活窗口而不触发事件
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 按可选精准热区裁剪命中测试，使头顶道具留白区域可穿透点击下方窗口
+    /// - Parameter point: 父视图坐标系命中点
+    /// - Returns: 命中自身或 nil（穿透）
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let provider = hitTestRectProvider else {
+            guard let hit = super.hitTest(point) else { return nil }
+            guard interceptNonButtonHits else { return hit }
+            var cursor: NSView? = hit
+            while let current = cursor, current !== self {
+                if current is NSButton || current is HoverTooltipLabelView {
+                    return current
+                }
+                cursor = current.superview
+            }
+            return self
+        }
+        let local = superview != nil ? convert(point, from: superview) : point
+        guard let activeRect = provider(bounds) else {
+            return super.hitTest(point)
+        }
+        return activeRect.contains(local) ? self : nil
+    }
+
+    /// 提供可选右键菜单（如 Clawd 全量姿态预览）
+    /// - Parameter event: 右键事件
+    /// - Returns: 原生 NSMenu 或 nil
+    override func menu(for event: NSEvent) -> NSMenu? {
+        FloatingTooltipPresenter.shared.hide()
+        return contextMenuProvider?()
+    }
+
+    /// 从窗口移除时清理关联的悬停提示
+    /// - Parameter newWindow: 目标父窗口
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            FloatingTooltipPresenter.shared.hide(for: self)
+        }
+    }
+
+    /// 当启用悬停高亮或提示文案时注册鼠标追踪区域
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = tracking {
+            removeTrackingArea(old)
+            tracking = nil
+        }
+        guard enableHoverHighlight || (hoverTooltipText != nil && !hoverTooltipText!.isEmpty) else {
+            return
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    /// 鼠标移入时轻亮底色并调度显示悬停提示
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateHoverHighlight()
+        if let tip = hoverTooltipText, !tip.isEmpty {
+            let inset = tooltipTopInsetProvider?() ?? 0
+            FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self, topInset: inset)
+        }
+    }
+
+    /// 鼠标移出时恢复底色并收起悬停提示
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateHoverHighlight()
+        FloatingTooltipPresenter.shared.hide(for: self)
+    }
+
+    /// 更新悬停微亮背景
+    private func updateHoverHighlight() {
+        guard enableHoverHighlight else { return }
+        wantsLayer = true
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isHovered
+                ? OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+
+    /// 记录按下时的屏幕坐标与窗口原点，并收起当前悬停提示与状态气泡
+    /// - Parameter event: 鼠标按下事件
+    override func mouseDown(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide()
+        StatusBubblePresenter.shared.hide(animated: false)
+        guard let win = self.window else { return }
+        dragStartScreenPoint = NSEvent.mouseLocation
+        windowStartOrigin = win.frame.origin
+        didDrag = false
+    }
+
+    /// 跟随鼠标位移平滑移动悬浮窗
+    /// - Parameter event: 鼠标拖拽事件
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragEnabled, let win = self.window else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - dragStartScreenPoint.x
+        let dy = current.y - dragStartScreenPoint.y
+        if abs(dx) > 3 || abs(dy) > 3 {
+            if !didDrag {
+                didDrag = true
+                onDragBegan?()
+            }
+        }
+        if didDrag {
+            let proposed = NSPoint(x: windowStartOrigin.x + dx, y: windowStartOrigin.y + dy)
+            let nextOrigin = dragOriginFilter?(proposed, windowStartOrigin, dx, dy) ?? proposed
+            win.setFrameOrigin(nextOrigin)
+            onDragged?()
+        }
+    }
+
+    /// 鼠标抬起时区分点击回调与拖拽落盘回调
+    /// - Parameter event: 鼠标抬起事件
+    override func mouseUp(with event: NSEvent) {
+        if didDrag {
+            onDragFinished?()
+        } else {
+            onClick?()
+        }
+    }
+}
+
+/// 支持首次点击直响、悬停微亮圆角底色、手型光标与悬浮提示的可点击横条容器（用于复制会话链接）
+final class ClickableBannerView: NSView {
+    /// 左键单击回调
+    var onClick: (() -> Void)?
+    /// 悬停提示文案
+    var hoverTooltipText: String = ""
+    /// 鼠标悬停状态变化回调（不受 isInteractive 限制，用于控制行内操作按钮显隐）
+    var onHoverChanged: ((Bool) -> Void)?
+    /// 未悬停时的默认底色（如选中标题行的柔和强调背景）；为 nil 时保持透明
+    var defaultBackgroundColor: NSColor? = nil {
+        didSet { updateHoverBackground() }
+    }
+    /// 是否启用点击与悬停高亮
+    var isInteractive: Bool = true {
+        didSet {
+            if !isInteractive {
+                isHovered = false
+            }
+            updateHoverBackground()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    private var tracking: NSTrackingArea?
+    private var isHovered: Bool = false
+
+    /// 初始化可点击横条容器
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.wantsLayer = true
+        self.layer?.cornerRadius = OverlayScale.s(5)
+        self.layer?.cornerCurve = .continuous
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 保证非激活悬浮窗中首次点击即可直接触发复制
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 启用交互时接管非按钮子视图的命中测试，确保点击文字任意位置都可触发复制
+    /// - Parameter point: 父坐标系命中点
+    /// - Returns: 实际响应事件的视图
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        if isInteractive && !(hit is NSButton) {
+            return self
+        }
+        return hit
+    }
+
+    /// 系统亮暗模式切换时刷新悬停背景色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateHoverBackground()
+    }
+
+    /// 可点击时将光标切换为手型，直观提示可交互
+    override func resetCursorRects() {
+        discardCursorRects()
+        if isInteractive {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    /// 视图移出窗口时收起关联的悬停气泡
+    /// - Parameter newWindow: 目标窗口（销毁时为 nil）
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            FloatingTooltipPresenter.shared.hide(for: self)
+        }
+    }
+
+    /// 更新鼠标悬停追踪区域
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = tracking {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    /// 鼠标移入时触发悬停回调，并在允许交互时轻亮底色、调度提示文案
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+        guard isInteractive else { return }
+        isHovered = true
+        updateHoverBackground()
+        if !hoverTooltipText.isEmpty {
+            FloatingTooltipPresenter.shared.scheduleShow(text: hoverTooltipText, anchor: self)
+        }
+    }
+
+    /// 鼠标移出时触发悬停回调、恢复透明背景并收起提示
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+        isHovered = false
+        updateHoverBackground()
+        FloatingTooltipPresenter.shared.hide(for: self)
+    }
+
+    /// 按下时收起提示并仅在允许交互时触发回调
+    override func mouseDown(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide(for: self)
+        guard isInteractive else {
+            super.mouseDown(with: event)
+            return
+        }
+        onClick?()
+    }
+
+    /// 刷新悬停微亮背景色（未悬停时保留可选 defaultBackgroundColor）
+    private func updateHoverBackground() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (isInteractive && isHovered)
+                ? OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
+                : (defaultBackgroundColor ?? NSColor.clear).cgColor
+        }
+    }
+}
+
+/// 支持自定义悬停气泡且不阻塞父级拖拽条的轻量文本视图（用于底部配额重置倒计时）
+final class HoverTooltipLabelView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var tracking: NSTrackingArea?
+
+    /// 悬停时展示的完整提示文案（为空时不触发气泡）
+    var tooltipText: String = "" {
+        didSet {
+            if tooltipText.isEmpty {
+                FloatingTooltipPresenter.shared.hide(for: self)
+            }
+        }
+    }
+
+    /// 文本显示内容
+    var stringValue: String {
+        get { label.stringValue }
+        set { label.stringValue = newValue }
+    }
+
+    /// 文本字体
+    var font: NSFont? {
+        get { label.font }
+        set { label.font = newValue }
+    }
+
+    /// 文本颜色
+    var textColor: NSColor? {
+        get { label.textColor }
+        set { label.textColor = newValue }
+    }
+
+    /// 文本对齐方式
+    var alignment: NSTextAlignment {
+        get { label.alignment }
+        set { label.alignment = newValue }
+    }
+
+    /// 初始化支持悬停提示的文本视图
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        label.isEditable = false
+        label.isSelectable = false
+        label.lineBreakMode = .byClipping
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 从窗口移除时清理关联的悬停提示
+    /// - Parameter newWindow: 目标父窗口（销毁时为 nil）
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            FloatingTooltipPresenter.shared.hide(for: self)
+        }
+    }
+
+    /// 更新悬停追踪区域
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = tracking {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    /// 鼠标移入时调度显示完整重置时间气泡
+    override func mouseEntered(with event: NSEvent) {
+        let tip = tooltipText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tip.isEmpty else { return }
+        FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self)
+    }
+
+    /// 鼠标移出时隐藏气泡
+    override func mouseExited(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide(for: self)
+    }
+
+    /// 按下时收起气泡并透传事件给父级拖拽条，避免影响在时间文字区域拖动整窗
+    override func mouseDown(with event: NSEvent) {
+        FloatingTooltipPresenter.shared.hide(for: self)
+        super.mouseDown(with: event)
+    }
+}
+
+/// 轻量圆形弧线旋转加载图标（用于状态提示栏预测中态，纯 CoreAnimation 驱动且鼠标穿透）
+final class GeneratingSpinnerView: NSView {
+    private let trackLayer = CAShapeLayer()
+    private let arcLayer = CAShapeLayer()
+    private let spinnerColor: NSColor
+    private let spinnerSize: CGFloat
+    private let lineWidth: CGFloat
+
+    /// 初始化圆形加载旋转指示器
+    /// - Parameters:
+    ///   - size: 图标外接正方形边长（pt）
+    ///   - color: 弧线主色（轨道自动使用同色低透明度）
+    ///   - lineWidth: 圆环描边宽度（pt）
+    init(size: CGFloat = 12, color: NSColor = NSColor.systemOrange, lineWidth: CGFloat = 1.6) {
+        self.spinnerSize = size
+        self.spinnerColor = color
+        self.lineWidth = lineWidth
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        self.wantsLayer = true
+        self.translatesAutoresizingMaskIntoConstraints = false
+
+        NSLayoutConstraint.activate([
+            self.widthAnchor.constraint(equalToConstant: size),
+            self.heightAnchor.constraint(equalToConstant: size),
+        ])
+
+        trackLayer.fillColor = NSColor.clear.cgColor
+        trackLayer.lineWidth = lineWidth
+        trackLayer.lineCap = .round
+
+        arcLayer.fillColor = NSColor.clear.cgColor
+        arcLayer.lineWidth = lineWidth
+        arcLayer.lineCap = .round
+        arcLayer.strokeStart = 0.0
+        arcLayer.strokeEnd = 0.28
+
+        self.layer?.addSublayer(trackLayer)
+        self.layer?.addSublayer(arcLayer)
+        updateStrokeColors()
+        updateCircleGeometry()
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 鼠标穿透，避免阻挡下方状态横条点击聚焦
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 布局变化时同步圆环中心与旋转锚点
+    override func layout() {
+        super.layout()
+        updateCircleGeometry()
+    }
+
+    /// 挂载到窗口时同步 Retina 缩放比并启动顺时针旋转动画，移除时自动清理
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            updateContentsScale()
+            startSpinning()
+        } else {
+            arcLayer.removeAnimation(forKey: "spin")
+        }
+    }
+
+    /// 跨不同缩放比显示器拖移窗口时同步更新图层缩放比，防止圆环发虚
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateContentsScale()
+    }
+
+    /// 系统外观变化时刷新轨道与弧线颜色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStrokeColors()
+    }
+
+    /// 同步轨道与弧线图层的 Retina 渲染倍率
+    private func updateContentsScale() {
+        guard let scale = window?.backingScaleFactor, scale > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.contentsScale = scale
+        arcLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    /// 按当前尺寸重算圆环路径与居中锚点（禁用隐式动画防止重建时跳变）
+    private func updateCircleGeometry() {
+        let side = min(bounds.width, bounds.height) > 0 ? min(bounds.width, bounds.height) : spinnerSize
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        let inset = lineWidth / 2.0 + 0.5
+        let ovalRect = rect.insetBy(dx: inset, dy: inset)
+        let circlePath = CGPath(ellipseIn: ovalRect, transform: nil)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.frame = rect
+        trackLayer.path = circlePath
+
+        arcLayer.frame = rect
+        arcLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        arcLayer.position = CGPoint(x: rect.midX, y: rect.midY)
+        arcLayer.path = circlePath
+        CATransaction.commit()
+    }
+
+    /// 刷新轨道与前景旋转弧线颜色
+    private func updateStrokeColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            trackLayer.strokeColor = spinnerColor.withAlphaComponent(0.22).cgColor
+            arcLayer.strokeColor = spinnerColor.cgColor
+        }
+    }
+
+    /// 启动无限顺时针旋转动画（macOS 默认非翻转坐标下负角速度为顺时针）
+    private func startSpinning() {
+        guard arcLayer.animation(forKey: "spin") == nil else { return }
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = 0.0
+        anim.toValue = -Double.pi * 2.0
+        anim.duration = 0.85
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        anim.isRemovedOnCompletion = false
+        arcLayer.add(anim, forKey: "spin")
+    }
+}

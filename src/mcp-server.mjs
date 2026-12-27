@@ -1,0 +1,513 @@
+#!/usr/bin/env node
+/**
+ * Antigravity 下一步提示词插件 MCP Server：
+ * - 提供 `ui://next-prompt/panel.html` MCP App 资源；
+ * - 注册公开入口工具 `open_next_prompt`（绑定右侧 aux_pane）；
+ * - 注册 App-only 工具：`get_suggestions`、`regenerate_suggestions`、`update_settings`、`dismiss_suggestions`。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { loadConfig, resolveDataDir, saveConfigPatch } from './config.mjs';
+import {
+  buildPanelPayload,
+  dismissThreadSuggestions,
+  readIndex,
+  readThreadState,
+  saveThreadState,
+  validateConversationId,
+} from './storage.mjs';
+import { detectClientKind, resolveConversationAppDataDir, resolveTranscriptPath } from './transcript.mjs';
+import { spawnWorkerDetached } from './hook.mjs';
+import { resolveTitleDataDir, setTitleLockState } from './title-sync.mjs';
+import { inspectLegacyPlugins, migrateLegacyDataIfNeeded } from './migration.mjs';
+import { ensureOverlayRunning, syncOverlayWithConfig } from './overlay.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+/** 插件根目录绝对路径 */
+export const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+/** MCP App 面板资源 URI */
+export const PANEL_RESOURCE_URI = 'ui://next-prompt/panel.html';
+
+/** MCP App HTML MIME 类型 */
+export const PANEL_MIME_TYPE = 'text/html;profile=mcp-app';
+
+/**
+ * 从命令行参数中解析 `--data-dir=...` 或 `--data-dir <path>`。
+ * @param {string[]} argv 命令行参数切片
+ * @returns {string | undefined} 解析出的数据目录参数或 undefined
+ */
+export function parseDataDirArg(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--data-dir=')) {
+      return arg.slice('--data-dir='.length);
+    }
+    if (arg === '--data-dir' && argv[i + 1]) {
+      return argv[i + 1];
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 读取面板 HTML 资源；若构建产物尚不存在，返回友好降级 HTML 而不抛出未捕获异常。
+ * @param {string} pluginRoot 插件根目录
+ * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
+ * @returns {string} HTML 文本内容
+ */
+export function loadPanelHtml(pluginRoot, env = process.env) {
+  const targetPath = (typeof env?.AGY_NEXT_PROMPT_PANEL_HTML === 'string' && env.AGY_NEXT_PROMPT_PANEL_HTML.trim())
+    ? env.AGY_NEXT_PROMPT_PANEL_HTML.trim()
+    : path.join(pluginRoot, 'dist', 'panel.html');
+  try {
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
+      return fs.readFileSync(targetPath, 'utf8');
+    }
+  } catch {
+    // 读取异常时走降级提示 HTML
+  }
+  return [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head><meta charset="utf-8"><title>Next Prompt</title></head>',
+    '<body style="font-family:system-ui,sans-serif;padding:16px;color:#333;">',
+    '<h3>Next Prompt 面板尚未构建</h3>',
+    '<p>请先在插件目录运行 <code>npm run build:ui</code> 生成 <code>dist/panel.html</code>。</p>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+/**
+ * 根据当前 PanelPayload 生成简明中文摘要文本，用于工具返回中的 text 内容块。
+ * @param {Record<string, unknown>} payload 面板数据结构
+ * @returns {string} 简明中文摘要
+ */
+function formatPanelSummary(payload) {
+  const active = payload?.active;
+  if (!active) {
+    return '已打开 Next Prompt 面板，当前暂无已追踪的会话建议。';
+  }
+  const titlePart = active.title ? `「${active.title}」` : `会话 ${active.conversationId.slice(0, 8)}`;
+  if (active.status === 'ready' && Array.isArray(active.suggestions) && active.suggestions.length > 0) {
+    return `${titlePart} 已有 ${active.suggestions.length} 条下一步提示词建议（模型：${active.model}）。`;
+  }
+  if (active.status === 'generating') {
+    return `${titlePart} 正在后台生成下一步提示词建议（模型：${active.model}）。`;
+  }
+  if (active.status === 'error') {
+    return `${titlePart} 生成失败：${active.error || '未知错误'}`;
+  }
+  if (active.status === 'skipped') {
+    return `${titlePart} 本轮已跳过预测（原因：${active.skipReason || 'unspecified'}）。`;
+  }
+  return `${titlePart} 当前暂无待展示建议。`;
+}
+
+/**
+ * 创建并配置完整的 Next Prompt MCP Server 实例。
+ * @param {{ dataDir: string, pluginRoot?: string, env?: NodeJS.ProcessEnv, spawnWorker?: typeof spawnWorkerDetached }} options 服务端配置选项
+ * @returns {McpServer} 已注册资源与全部工具的 McpServer 实例
+ */
+export function createNextPromptServer(options) {
+  const dataDir = options.dataDir;
+  const pluginRoot = options.pluginRoot || PLUGIN_ROOT;
+  const env = options.env || process.env;
+  const spawner = options.spawnWorker || spawnWorkerDetached;
+  const overlaySync = options.syncOverlay || syncOverlayWithConfig;
+
+  const server = new McpServer({
+    name: 'next-prompt',
+    version: '0.2.0',
+  });
+
+  /**
+   * 构造包含旧插件冲突提醒的统一 PanelPayload。
+   * @param {string} [conversationId] 可选会话 UUID
+   * @returns {Record<string, unknown>} 面板载荷
+   */
+  const buildPayloadWithWarnings = (conversationId) => {
+    const legacy = inspectLegacyPlugins({ env });
+    return buildPanelPayload(dataDir, {
+      conversationId,
+      legacyPluginWarning: legacy.warning,
+    });
+  };
+
+  server.registerResource(
+    'next-prompt-panel',
+    PANEL_RESOURCE_URI,
+    {
+      title: 'Next Prompt',
+      description: 'Antigravity 下一步提示词推荐右侧辅助栏 UI',
+      mimeType: PANEL_MIME_TYPE,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    /**
+     * 读取并返回面板 HTML 资源内容。
+     * @param {URL} uri 请求的资源 URI
+     * @returns {Promise<{ contents: Array<Record<string, unknown>> }>} 资源响应结构
+     */
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.toString(),
+          mimeType: PANEL_MIME_TYPE,
+          text: loadPanelHtml(pluginRoot, env),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerTool(
+    'open_next_prompt',
+    {
+      title: '打开 Next Prompt 面板',
+      description: '打开右侧辅助栏展示当前或指定会话的下一步提示词预测结果与快捷操作。',
+      inputSchema: {
+        conversationId: z.string().optional(),
+      },
+      _meta: {
+        ui: {
+          resourceUri: PANEL_RESOURCE_URI,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Next Prompt' },
+          ],
+        },
+      },
+    },
+    /**
+     * 返回最新或指定会话的面板数据并触发宿主渲染辅助栏视图。
+     * @param {{ conversationId?: string }} args 工具入参
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const payload = buildPayloadWithWarnings(args?.conversationId);
+      return {
+        content: [{ type: 'text', text: formatPanelSummary(payload) }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'get_suggestions',
+    {
+      title: '获取下一步提示词状态',
+      description: '供面板轮询或切换会话时读取最新的建议列表与设置。',
+      inputSchema: {
+        conversationId: z.string().optional(),
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    /**
+     * 读取指定或最新会话的完整 PanelPayload。
+     * @param {{ conversationId?: string }} args 工具入参
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const payload = buildPayloadWithWarnings(args?.conversationId);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'regenerate_suggestions',
+    {
+      title: '重新生成下一步提示词',
+      description: '强制为目标会话异步触发一次后台重新预测，并立即返回 generating 状态。',
+      inputSchema: {
+        conversationId: z.string().optional(),
+        force: z.boolean().optional(),
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    /**
+     * 标记目标会话为 generating 并以 detached 方式派生后台 worker 执行重算。
+     * @param {{ conversationId?: string, force?: boolean }} args 工具入参
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const index = readIndex(dataDir);
+      const rawTarget = (typeof args?.conversationId === 'string' && args.conversationId.trim())
+        ? args.conversationId.trim()
+        : (index.latestConversationId || '');
+      if (!rawTarget) {
+        const payload = buildPayloadWithWarnings();
+        return {
+          content: [{ type: 'text', text: '当前暂无可重新生成的会话。' }],
+          structuredContent: payload,
+        };
+      }
+
+      const cid = validateConversationId(rawTarget);
+      const config = loadConfig(dataDir);
+      const existing = readThreadState(dataDir, cid);
+      const appDataDir = existing?.appDataDir || resolveConversationAppDataDir(cid, { enableCli: true, env });
+      const client = existing?.client || detectClientKind(appDataDir);
+      const transcriptPath = existing?.transcriptPath || resolveTranscriptPath(cid, appDataDir);
+      const cwd = existing?.cwd || '';
+
+      saveThreadState(
+        dataDir,
+        cid,
+        {
+          client,
+          status: 'generating',
+          model: config.model,
+          error: '',
+          skipReason: '',
+          transcriptPath,
+          appDataDir,
+          cwd,
+          updatedAt: Date.now(),
+        },
+        { updateLatest: true, defaultModel: config.model },
+      );
+
+      const workerPayload = {
+        conversationId: cid,
+        dataDir,
+        appDataDir,
+        transcriptPath,
+        cwd,
+        client,
+        force: args?.force ?? true,
+        fromHook: false,
+        skipDelay: true,
+      };
+      spawner(workerPayload, { env });
+
+      const payload = buildPayloadWithWarnings(cid);
+      return {
+        content: [{ type: 'text', text: '已触发后台重新生成下一步提示词。' }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'update_settings',
+    {
+      title: '更新插件配置',
+      description: '更新开关、自动命名配置、CLI 支持、预测模型或建议条数配置，并返回最新面板数据。',
+      inputSchema: {
+        enabled: z.boolean().optional(),
+        enableCli: z.boolean().optional(),
+        overlayEnabled: z.boolean().optional(),
+        overlayGlassEnabled: z.boolean().optional(),
+        enableCombinedTitle: z.boolean().optional(),
+        titleEnabled: z.boolean().optional(),
+        titleEnableCli: z.boolean().optional(),
+        titleModel: z.string().optional(),
+        titleAllowPbtxtFallback: z.boolean().optional(),
+        model: z.string().optional(),
+        suggestionCount: z.number().int().min(1).max(3).optional(),
+        quotaRefreshMinutes: z.number().int().min(1).max(60).optional(),
+        overlayShortcuts: z.record(z.string(), z.string()).optional(),
+        conversationId: z.string().optional(),
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    /**
+     * 校验并保存配置补丁，随后同步桌面悬浮窗状态并返回更新后的 PanelPayload。
+     * @param {{ enabled?: boolean, enableCli?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const updated = saveConfigPatch(dataDir, {
+        enabled: args?.enabled,
+        enableCli: args?.enableCli,
+        overlayEnabled: args?.overlayEnabled,
+        overlayGlassEnabled: args?.overlayGlassEnabled,
+        enableCombinedTitle: args?.enableCombinedTitle,
+        titleEnabled: args?.titleEnabled,
+        titleEnableCli: args?.titleEnableCli,
+        titleModel: args?.titleModel,
+        titleAllowPbtxtFallback: args?.titleAllowPbtxtFallback,
+        model: args?.model,
+        suggestionCount: args?.suggestionCount,
+        quotaRefreshMinutes: args?.quotaRefreshMinutes,
+        overlayShortcuts: args?.overlayShortcuts,
+      });
+      if (typeof args?.overlayEnabled === 'boolean') {
+        try {
+          overlaySync(dataDir, pluginRoot, updated, { env });
+        } catch {
+          // 悬浮窗启停异常不影响设置保存返回
+        }
+      }
+      const payload = buildPayloadWithWarnings(args?.conversationId);
+      return {
+        content: [{ type: 'text', text: '配置已更新。' }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'toggle_title_lock',
+    {
+      title: '锁定或解锁会话标题',
+      description: '在会话互斥锁保护下切换指定会话的标题锁定状态，防止自动命名覆盖手动标题。',
+      inputSchema: {
+        conversationId: z.string(),
+        locked: z.boolean(),
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    /**
+     * 在会话锁内更新 title_states/<cid>.json 的锁定状态并返回最新 PanelPayload。
+     * @param {{ conversationId: string, locked: boolean }} args 工具入参
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const cid = validateConversationId(args.conversationId);
+      const existing = readThreadState(dataDir, cid);
+      const appDataDir = existing?.appDataDir || resolveConversationAppDataDir(cid, { enableCli: true, env });
+      const titleDataDir = resolveTitleDataDir(env, dataDir);
+      await setTitleLockState(titleDataDir, cid, Boolean(args.locked), {
+        lockDataDir: dataDir,
+        appDataDir,
+        env,
+        reason: '面板设置',
+      });
+      const payload = buildPayloadWithWarnings(cid);
+      return {
+        content: [{ type: 'text', text: args.locked ? '已锁定该会话标题。' : '已解锁该会话标题。' }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'dismiss_suggestions',
+    {
+      title: '清空当前会话建议',
+      description: '清空指定会话的推荐列表并将状态重置为 idle。',
+      inputSchema: {
+        conversationId: z.string(),
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    /**
+     * 清空指定会话的建议列表并返回最新 PanelPayload。
+     * @param {{ conversationId: string }} args 工具入参
+     * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
+     */
+    async (args) => {
+      const cid = validateConversationId(args.conversationId);
+      dismissThreadSuggestions(dataDir, cid);
+      const payload = buildPayloadWithWarnings(cid);
+      return {
+        content: [{ type: 'text', text: '已清空该会话的建议。' }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  return server;
+}
+
+/**
+ * 作为独立进程启动 MCP Server 并接入 stdio 传输层。
+ * @returns {Promise<void>} 服务连接启动完成
+ */
+async function startStdioServer() {
+  const cliDataDir = parseDataDirArg(process.argv.slice(2));
+  const dataDir = resolveDataDir(cliDataDir);
+  try {
+    await migrateLegacyDataIfNeeded(dataDir);
+  } catch {
+    // 忽略懒迁移异常，保证 MCP Server 稳定启动
+  }
+  try {
+    const cfg = loadConfig(dataDir);
+    if (cfg.overlayEnabled) {
+      ensureOverlayRunning(dataDir, PLUGIN_ROOT);
+    }
+  } catch {
+    // 忽略悬浮窗启动异常，保证 MCP Server 稳定接入宿主
+  }
+  const server = createNextPromptServer({ dataDir, pluginRoot: PLUGIN_ROOT });
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+/**
+ * 判断当前模块是否作为 MCP Server 主入口直接执行（兼容通过符号链接目录启动）。
+ * @param {string} modulePath 当前模块文件路径
+ * @returns {boolean} 作为主入口执行时返回 true
+ */
+function isDirectCliEntry(modulePath) {
+  if (!process.argv[1]) {
+    return false;
+  }
+  /**
+   * 规范化路径为真实物理路径，失败时退回绝对路径解析。
+   * @param {string} targetPath 待规范化路径
+   * @returns {string} 规范化后的路径
+   */
+  const normalizePath = (targetPath) => {
+    try {
+      return fs.realpathSync(targetPath);
+    } catch {
+      return path.resolve(targetPath);
+    }
+  };
+  return normalizePath(process.argv[1]) === normalizePath(modulePath);
+}
+
+if (isDirectCliEntry(__filename)) {
+  startStdioServer().catch(
+    /**
+     * 捕获 MCP 服务启动异常并输出到 stderr（不污染 stdio 协议流）。
+     * @param {Error} err 启动异常
+     */
+    (err) => {
+      process.stderr.write(`[next-prompt] MCP server failed: ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+      process.exitCode = 1;
+    },
+  );
+}

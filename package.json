@@ -1,0 +1,28 @@
+{
+  "name": "next-prompt",
+  "version": "0.2.0",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wchaojie/NextPrompt.git"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "description": "Antigravity unified assistant plugin: next-prompt suggestion + auto conversation title (Stop hook + MCP App + Skill)",
+  "scripts": {
+    "build:ui": "node ui/build.mjs",
+    "build:overlay": "node overlay/build.mjs",
+    "test": "AGY_NEXT_PROMPT_DISABLE_OVERLAY=1 node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

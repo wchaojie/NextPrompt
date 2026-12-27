@@ -1,0 +1,1548 @@
+import Cocoa
+import Foundation
+
+// MARK: - 用户交互、历史切换、状态反馈与展开动画
+
+extension OverlayController {
+    /// 点击垃圾桶按钮时弹出二次确认气泡，防止误清空历史记录；再次点击垃圾桶可收起气泡
+    /// - Parameter sender: 触发事件的垃圾桶按钮
+    @objc func handleClearHistory(_ sender: Any?) {
+        let targetTab = activeClientTab
+        let idsSnapshot = recentConversationIds
+        guard !idsSnapshot.isEmpty else { return }
+        guard let anchor = sender as? NSView else {
+            performClearHistory(targetTab: targetTab, idsToRemove: idsSnapshot)
+            return
+        }
+        if ConfirmBubblePresenter.shared.isVisible(for: anchor) {
+            ConfirmBubblePresenter.shared.hide()
+            return
+        }
+        ConfirmBubblePresenter.shared.show(
+            message: "清空 \(targetTab.label) 的 \(idsSnapshot.count) 条历史？",
+            anchor: anchor,
+            onConfirm: { [weak self] in
+                self?.performClearHistory(targetTab: targetTab, idsToRemove: idsSnapshot)
+            }
+        )
+    }
+
+    /// 实际执行清空指定分类的历史建议索引与对应缓存文件，不影响其他分类及原始聊天记录
+    /// - Parameters:
+    ///   - targetTab: 发起确认时锁定的目标分类（避免确认期间切 Tab 造成跨端误删）
+    ///   - idsToRemove: 发起确认时锁定的待删除会话 ID 列表
+    func performClearHistory(targetTab: ClientFilterTab? = nil, idsToRemove: [String]? = nil) {
+        let resolvedTab = targetTab ?? activeClientTab
+        let tabLabel = resolvedTab.label
+        let resolvedIds = idsToRemove ?? recentConversationIds
+        guard !resolvedIds.isEmpty else { return }
+        let removeSet = Set(resolvedIds)
+
+        // 1. 仅从 index.json 中移除目标分类对应的条目，完整保留其他分类记录
+        let indexURL = dataDir.appendingPathComponent("index.json")
+        var remainingConversations: [String: Any] = [:]
+        var nextLatestCid: String? = nil
+        var nextLatestTime: Double = -1
+
+        if let data = try? Data(contentsOf: indexURL),
+           let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let rawConvs = rawObj["conversations"] as? [String: Any] {
+            for (cid, val) in rawConvs {
+                if removeSet.contains(cid) {
+                    continue
+                }
+                if let entry = val as? [String: Any] {
+                    // 按最新时间选举新的全局 latestConversationId
+                    let entryTab = ClientFilterTab.fromClient(entry["client"] as? String)
+                    if entryTab == resolvedTab {
+                        continue
+                    }
+                    remainingConversations[cid] = entry
+                    let ts = (entry["updatedAt"] as? Double) ?? Double((entry["updatedAt"] as? Int) ?? 0)
+                    if ts >= nextLatestTime {
+                        nextLatestTime = ts
+                        nextLatestCid = cid
+                    }
+                }
+            }
+            if let oldLatest = rawObj["latestConversationId"] as? String,
+               remainingConversations[oldLatest] != nil {
+                nextLatestCid = oldLatest
+            }
+        }
+
+        let updatedIndexPayload: [String: Any] = [
+            "latestConversationId": nextLatestCid ?? NSNull(),
+            "conversations": remainingConversations,
+        ]
+        if let out = try? JSONSerialization.data(withJSONObject: updatedIndexPayload, options: [.prettyPrinted]) {
+            let tmpURL = dataDir.appendingPathComponent(".index.overlay.\(ProcessInfo.processInfo.processIdentifier).tmp")
+            do {
+                try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+                try out.write(to: tmpURL, options: .atomic)
+                if FileManager.default.fileExists(atPath: indexURL.path) {
+                    _ = try FileManager.default.replaceItemAt(indexURL, withItemAt: tmpURL)
+                } else {
+                    try FileManager.default.moveItem(at: tmpURL, to: indexURL)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+                showToast("清空 \(tabLabel) 历史记录失败", showPermissionAction: false)
+                return
+            }
+        }
+
+        // 2. 仅清理本次目标分类对应的会话建议缓存文件
+        let threadsDir = dataDir.appendingPathComponent("threads")
+        for cid in resolvedIds where isSafeConversationId(cid) {
+            let threadURL = threadsDir.appendingPathComponent("\(cid).json")
+            try? FileManager.default.removeItem(at: threadURL)
+        }
+
+        // 3. 同步更新内存状态与全局基线；若当前仍停留在目标分类则切为空态
+        allHistorySummaries.removeAll { removeSet.contains($0.conversationId) || ClientFilterTab.fromClient($0.client) == resolvedTab }
+        unreadTabs.remove(resolvedTab)
+        if activeClientTab == resolvedTab {
+            recentConversationIds = []
+            selectedConversationId = nil
+            currentThread = nil
+        }
+        let remainingLatest = nextLatestCid.flatMap { loadThreadState(conversationId: $0) }
+            ?? allHistorySummaries.first.flatMap { loadThreadState(conversationId: $0.conversationId) }
+        latestThread = remainingLatest
+        let nextVisual = OverlayVisualStatus.resolve(from: remainingLatest)
+        let nextCount = remainingLatest?.suggestions?.count ?? 0
+        lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
+        lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
+        showToast("已清空 \(tabLabel) 的 \(resolvedIds.count) 条历史", showPermissionAction: false)
+    }
+
+    /// 点击某条会话标题右侧的删除按钮，弹出二次确认气泡
+    /// - Parameter sender: 携带目标 conversationId（identifier）的删除按钮
+    @objc func handleDeleteSingleHistoryTap(_ sender: NSButton) {
+        guard let cid = sender.identifier?.rawValue, isSafeConversationId(cid) else {
+            return
+        }
+        if ConfirmBubblePresenter.shared.isVisible(for: sender) {
+            ConfirmBubblePresenter.shared.hide()
+            return
+        }
+        let rawTitle = allHistorySummaries.first(where: { $0.conversationId == cid })?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let shortTitle: String
+        if rawTitle.isEmpty {
+            shortTitle = "该会话"
+        } else if rawTitle.count > 12 {
+            shortTitle = "「\(rawTitle.prefix(12))…」"
+        } else {
+            shortTitle = "「\(rawTitle)」"
+        }
+        ConfirmBubblePresenter.shared.show(
+            message: "删除\(shortTitle)的历史？",
+            anchor: sender,
+            onConfirm: { [weak self] in
+                self?.performDeleteSingleHistory(conversationId: cid)
+            }
+        )
+    }
+
+    /// 删除单条指定会话的历史建议索引与对应缓存文件，同步刷新基线避免误亮红点
+    /// - Parameter conversationId: 待删除的会话 ID
+    func performDeleteSingleHistory(conversationId: String) {
+        guard isSafeConversationId(conversationId) else { return }
+
+        let indexURL = dataDir.appendingPathComponent("index.json")
+        var remainingConversations: [String: Any] = [:]
+        var nextLatestCid: String? = nil
+        var nextLatestTime: Double = -1
+
+        if let data = try? Data(contentsOf: indexURL),
+           let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let rawConvs = rawObj["conversations"] as? [String: Any] {
+            for (cid, val) in rawConvs {
+                if cid == conversationId { continue }
+                guard let entry = val as? [String: Any] else { continue }
+                remainingConversations[cid] = entry
+                let ts = (entry["updatedAt"] as? Double) ?? Double((entry["updatedAt"] as? Int) ?? 0)
+                if ts >= nextLatestTime {
+                    nextLatestTime = ts
+                    nextLatestCid = cid
+                }
+            }
+            if let oldLatest = rawObj["latestConversationId"] as? String,
+               remainingConversations[oldLatest] != nil {
+                nextLatestCid = oldLatest
+            }
+        }
+
+        let updatedIndexPayload: [String: Any] = [
+            "latestConversationId": nextLatestCid ?? NSNull(),
+            "conversations": remainingConversations,
+        ]
+        if let out = try? JSONSerialization.data(withJSONObject: updatedIndexPayload, options: [.prettyPrinted]) {
+            let tmpURL = dataDir.appendingPathComponent(".index.overlay.\(ProcessInfo.processInfo.processIdentifier).tmp")
+            do {
+                try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+                try out.write(to: tmpURL, options: .atomic)
+                if FileManager.default.fileExists(atPath: indexURL.path) {
+                    _ = try FileManager.default.replaceItemAt(indexURL, withItemAt: tmpURL)
+                } else {
+                    try FileManager.default.moveItem(at: tmpURL, to: indexURL)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+                showToast("删除该条历史失败", showPermissionAction: false)
+                return
+            }
+        }
+
+        let threadURL = dataDir.appendingPathComponent("threads").appendingPathComponent("\(conversationId).json")
+        try? FileManager.default.removeItem(at: threadURL)
+
+        let wasViewingDeleted = (currentThread?.conversationId == conversationId || selectedConversationId == conversationId)
+        allHistorySummaries.removeAll { $0.conversationId == conversationId }
+        recentConversationIds = historyIds(for: activeClientTab)
+        if wasViewingDeleted {
+            selectedConversationId = nil
+            currentThread = recentConversationIds.first.flatMap { loadThreadState(conversationId: $0) }
+        }
+
+        // 重建各端指纹基线，防止删除最新一条后后续轮询误报新建议红点
+        var refreshedTabKeys: [ClientFilterTab: String] = [:]
+        for tab in ClientFilterTab.allCases {
+            if let newest = allHistorySummaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }) {
+                refreshedTabKeys[tab] = "\(newest.conversationId)|\(newest.status)|\(Int(newest.updatedAt))|\(newest.suggestionCount)"
+            } else {
+                refreshedTabKeys[tab] = "none"
+            }
+        }
+        lastObservedTabKeys = refreshedTabKeys
+
+        let remainingLatest = nextLatestCid.flatMap { loadThreadState(conversationId: $0) }
+            ?? allHistorySummaries.first.flatMap { loadThreadState(conversationId: $0.conversationId) }
+        latestThread = remainingLatest
+        let nextVisual = OverlayVisualStatus.resolve(from: remainingLatest)
+        let nextCount = remainingLatest?.suggestions?.count ?? 0
+        lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
+        lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
+        showToast("已删除该条历史", showPermissionAction: false)
+    }
+
+    /// 后退一步：切换到更早的一条历史会话记录
+    @objc func handleHistoryBack() {
+        navigateHistory(delta: 1)
+    }
+
+    /// 前进一步：切换到更新的一条历史会话记录（回到第 1 条时自动恢复跟随最新会话）
+    @objc func handleHistoryForward() {
+        navigateHistory(delta: -1)
+    }
+
+    /// 按步长在最近历史会话之间切换展示内容
+    /// - Parameter delta: 索引偏移量（+1 查看更早历史，-1 查看更新历史）
+    func navigateHistory(delta: Int) {
+        ConfirmBubblePresenter.shared.hide()
+        guard !recentConversationIds.isEmpty else { return }
+        let targetIndex = currentHistoryIndex + delta
+        guard targetIndex >= 0 && targetIndex < recentConversationIds.count else { return }
+
+        // 切换历史会话时清掉旧会话的临时轻提示，确保立刻显示目标会话标题
+        toastTimer?.invalidate()
+        toastTimer = nil
+        toastMessage = nil
+        toastTargetItemId = nil
+        toastShowPermissionAction = false
+
+        selectedConversationId = (targetIndex == 0) ? nil : recentConversationIds[targetIndex]
+        lastDataSignature = ""
+        refreshData(forceRender: true)
+    }
+
+    /// 点击多条标题列表中的某一条会话：APP 端立即同时切换浮窗并激活 APP 内对应会话；其他端未选中切换、已选中聚焦来源应用
+    /// - Parameter conversationId: 被点击的会话 ID
+    func handleSelectHistoryConversation(_ conversationId: String) {
+        ConfirmBubblePresenter.shared.hide()
+        guard let targetIndex = recentConversationIds.firstIndex(of: conversationId) else {
+            return
+        }
+        let wasAlreadySelected = (targetIndex == currentHistoryIndex)
+        let targetTitle = allHistorySummaries.first(where: { $0.conversationId == conversationId })?.title
+        let isAppTab = (activeClientTab == .app)
+
+        if !wasAlreadySelected {
+            toastTimer?.invalidate()
+            toastTimer = nil
+            toastMessage = nil
+            toastTargetItemId = nil
+            toastShowPermissionAction = false
+
+            selectedConversationId = (targetIndex == 0) ? nil : conversationId
+            if isAppTab {
+                suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
+                lastObservedAppWindowTitle = nil
+            }
+            lastDataSignature = ""
+            refreshData(forceRender: true)
+        }
+
+        if isAppTab {
+            suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
+            lastObservedAppWindowTitle = nil
+            activateAntigravityConversation(conversationId: conversationId, title: targetTitle)
+        } else if wasAlreadySelected {
+            performFocusAntigravity()
+        }
+    }
+
+    /// 激活 Antigravity 桌面端并尝试通过辅助功能（AXLink 的 AXURL / conversationId）切换到指定会话
+    /// - Parameters:
+    ///   - conversationId: 目标会话 UUID
+    ///   - title: 目标会话标题（AXURL 缺失时用于精确匹配兜底）
+    private func activateAntigravityConversation(conversationId: String, title: String?) {
+        let focusRes = focusAntigravityDesktop()
+        guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
+            showToast("未找到运行中的 Antigravity 桌面端", showPermissionAction: false)
+            return
+        }
+        guard InputInjector.isAccessibilityTrusted(prompt: false) else {
+            showToast("已聚焦 Antigravity（开启辅助功能可自动切会话）", showPermissionAction: true)
+            return
+        }
+
+        let targetCid = conversationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let delay: TimeInterval = focusRes.switchedFromOtherApp ? 0.14 : 0.02
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
+            let pressed = Self.pressConversationLinkInAntigravity(
+                pid: desktopPid,
+                conversationId: targetCid,
+                title: targetTitle
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if !pressed {
+                    self.showToast("已聚焦 APP（未在侧栏找到该会话，可能已折叠）", showPermissionAction: false)
+                }
+            }
+        }
+    }
+
+    /// 在 Antigravity 主窗口 AX 树中查找并按下目标会话对应的 AXLink（优先匹配 AXURL 中 /c/<id>，兜底精确匹配标题）
+    /// - Parameters:
+    ///   - pid: Antigravity 主进程 PID
+    ///   - conversationId: 小写规范化后的会话 UUID
+    ///   - title: 会话纯标题
+    /// - Returns: 成功找到并执行 AXPress 返回 true
+    private static func pressConversationLinkInAntigravity(
+        pid: pid_t,
+        conversationId: String,
+        title: String
+    ) -> Bool {
+        let axApp = AXUIElementCreateApplication(pid)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement],
+              !wins.isEmpty else {
+            return false
+        }
+
+        let urlSuffix = "/c/\(conversationId)"
+        var exactUrlMatch: AXUIElement? = nil
+        var exactTitleMatch: AXUIElement? = nil
+        var visited = 0
+        let maxNodes = 4000
+        let maxDepth = 40
+
+        /// 递归遍历 AX 树寻找匹配的会话链接节点
+        func walk(_ element: AXUIElement, depth: Int) {
+            if exactUrlMatch != nil || visited >= maxNodes || depth > maxDepth {
+                return
+            }
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+               (roleRef as? String) == "AXLink" {
+                var urlRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success,
+                   let rawUrl = urlRef {
+                    let urlStr: String
+                    if let nsUrl = rawUrl as? URL {
+                        urlStr = nsUrl.absoluteString.lowercased()
+                    } else if let str = rawUrl as? String {
+                        urlStr = str.lowercased()
+                    } else {
+                        urlStr = ""
+                    }
+                    if !urlStr.isEmpty && (urlStr.hasSuffix(urlSuffix)
+                        || urlStr.contains("\(urlSuffix)?")
+                        || urlStr.contains("\(urlSuffix)#")) {
+                        exactUrlMatch = element
+                        return
+                    }
+                }
+                if exactTitleMatch == nil && !title.isEmpty {
+                    var descRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descRef) == .success,
+                       let desc = (descRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       desc == title {
+                        exactTitleMatch = element
+                    }
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    if exactUrlMatch != nil || visited >= maxNodes {
+                        return
+                    }
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+
+        for win in wins {
+            walk(win, depth: 0)
+            if exactUrlMatch != nil {
+                break
+            }
+        }
+
+        guard let targetLink = exactUrlMatch ?? exactTitleMatch else {
+            return false
+        }
+        _ = AXUIElementPerformAction(targetLink, "AXScrollToVisible" as CFString)
+        return AXUIElementPerformAction(targetLink, kAXPressAction as CFString) == .success
+    }
+
+    /// 通用跨屏聚焦辅助方法：取消隐藏、激活指定运行应用，并在有辅助功能权限时恢复最小化窗口并抬升到最前
+    /// - Parameter target: 目标运行应用实例
+    /// - Returns: switchedFromOtherApp 表示是否从其他应用切换过来
+    private func activateRunningApp(_ target: NSRunningApplication) -> Bool {
+        let wasAlreadyFrontmost = (NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier)
+        if target.isHidden {
+            target.unhide()
+        }
+        if #available(macOS 14.0, *) {
+            target.activate()
+        } else {
+            target.activate(options: [.activateIgnoringOtherApps])
+        }
+
+        if InputInjector.isAccessibilityTrusted(prompt: false) {
+            let axApp = AXUIElementCreateApplication(target.processIdentifier)
+            var value: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
+            if err == .success, let windows = value as? [AXUIElement], !windows.isEmpty {
+                var visibleWin: AXUIElement? = nil
+                var firstMinimized: AXUIElement? = nil
+                for win in windows {
+                    var minRef: CFTypeRef?
+                    let isMinimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success)
+                        && ((minRef as? Bool) == true)
+                    if isMinimized {
+                        if firstMinimized == nil { firstMinimized = win }
+                    } else if visibleWin == nil {
+                        visibleWin = win
+                    }
+                }
+                let targetWin = visibleWin ?? firstMinimized
+                if let win = targetWin {
+                    if visibleWin == nil {
+                        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    }
+                    AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                }
+            }
+        }
+
+        return !wasAlreadyFrontmost
+    }
+
+    /// 跨显示器将 Antigravity 桌面端拉到前台并聚焦（必要时取消隐藏或恢复唯一最小化窗口）
+    /// - Returns: activated 表示是否找到并执行激活；switchedFromOtherApp 表示是否从其他应用切换过来
+    @discardableResult
+    func focusAntigravityDesktop() -> (activated: Bool, switchedFromOtherApp: Bool) {
+        guard let target = findRunningAntigravityApp() else {
+            return (false, false)
+        }
+        isAntigravityActive = true
+        let switched = activateRunningApp(target)
+        return (true, switched)
+    }
+
+    /// 根据记录的来源终端 Bundle ID 或名称查找正在运行的终端应用
+    /// - Parameters:
+    ///   - bundleId: 来源终端 Bundle ID
+    ///   - appName: 来源终端展示名（兜底精确匹配）
+    /// - Returns: 匹配到的运行应用实例或 nil
+    func findRunningTerminalApp(bundleId: String?, appName: String?) -> NSRunningApplication? {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let running = NSWorkspace.shared.runningApplications.filter {
+            $0.processIdentifier != selfPid && $0.activationPolicy == .regular
+        }
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !bid.isEmpty {
+            if let exact = running.first(where: { ($0.bundleIdentifier ?? "").lowercased() == bid }) {
+                return exact
+            }
+        }
+        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !name.isEmpty {
+            if let exact = running.first(where: { ($0.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == name }) {
+                return exact
+            }
+        }
+        return nil
+    }
+
+    /// 响应全局快捷键（自定义修饰键 + 1/2/3 填入或直接发送），
+    /// 等待所有物理修饰键均松开后执行粘贴，避免干扰后续 Cmd+A / Cmd+V
+    /// - Parameters:
+    ///   - index: 0 起始建议序号（0 / 1 / 2）
+    ///   - autoSend: 是否在粘贴后自动发送回车
+    func performFillByHotkey(index: Int, autoSend: Bool = false) {
+        let suggestions = currentThread?.suggestions ?? []
+        guard index >= 0, index < suggestions.count else { return }
+        let selected = suggestions[index]
+
+        let deadline = Date().addingTimeInterval(autoSend ? 0.35 : 0.25)
+        /// 轮询等待物理修饰键松开，避免目标应用将后续 Cmd+V 误识别为组合键
+        func waitAndFill() {
+            let flags = CGEventSource.flagsState(.hidSystemState)
+            let activeModifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            let holdingModifier = !flags.intersection(activeModifiers).isEmpty
+            if holdingModifier && Date() < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                    guard self != nil else { return }
+                    waitAndFill()
+                }
+                return
+            }
+            self.performFill(selected, autoSend: autoSend)
+        }
+        waitAndFill()
+    }
+
+    /// 执行一键填充或填充并直接发送：先自动聚焦 Antigravity 桌面端，跨屏切换后短等焦点稳定再粘贴
+    /// - Parameters:
+    ///   - item: 目标建议条目
+    ///   - autoSend: 是否自动发送回车
+    func performFill(_ item: SuggestionItem, autoSend: Bool) {
+        let trimmed = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if unreadTabs.remove(activeClientTab) != nil {
+            lastDataSignature = ""
+        }
+
+        // 若未授权辅助功能，直接交由 InputInjector 降级复制到剪贴板，不强行切换焦点
+        guard InputInjector.isAccessibilityTrusted(prompt: false) else {
+            lastAccessibilityTrusted = false
+            InputInjector.copyToPasteboard(trimmed)
+            showToast("已复制（需开启辅助功能权限）", targetItemId: item.id, showPermissionAction: true)
+            return
+        }
+
+        let isCliSession = (currentThread?.client?.lowercased() == "cli")
+        /// 执行实际粘贴并按结果更新提示（发送后保持悬浮窗展开常驻，不自动折叠隐藏）
+        let executePaste: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let res = InputInjector.fillPrompt(
+                item.prompt,
+                autoSend: autoSend,
+                clearBeforePaste: !isCliSession
+            )
+            switch res {
+            case .filled:
+                self.showToast("已填充到输入框", targetItemId: item.id, showPermissionAction: false)
+            case .filledAndSent:
+                self.showToast("已填充并发送", targetItemId: item.id, showPermissionAction: false)
+            case .copiedFallback:
+                self.lastAccessibilityTrusted = false
+                self.showToast("已复制（需开启辅助功能权限）", targetItemId: item.id, showPermissionAction: true)
+            case .empty:
+                break
+            }
+        }
+
+        // CLI 会话不抢回桌面端焦点，直接向当前活跃终端窗口粘贴/发送
+        if isCliSession {
+            executePaste()
+            return
+        }
+
+        let focusRes = focusAntigravityDesktop()
+        guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
+            InputInjector.copyToPasteboard(trimmed)
+            showToast("已复制（未找到运行中的 Antigravity）", targetItemId: item.id, showPermissionAction: false)
+            return
+        }
+
+        /// 在桌面端窗口激活后先确保焦点落入真实输入框，再清空并粘贴，避免 Cmd+A 误选上方聊天记录
+        let focusInputAndPaste: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            guard InputInjector.focusPromptInput(pid: desktopPid) else {
+                InputInjector.copyToPasteboard(trimmed)
+                self.showToast("已复制（未定位到输入框，请先点击输入框）", targetItemId: item.id, showPermissionAction: false)
+                return
+            }
+            // 等待 Electron 渲染进程完成焦点切换后再派发 Cmd+A / Cmd+V
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: executePaste)
+        }
+
+        if focusRes.switchedFromOtherApp {
+            // 从其他屏幕的应用切回时留出 180ms，确保窗口激活稳定后再定位输入框
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: focusInputAndPaste)
+        } else {
+            focusInputAndPaste()
+        }
+    }
+
+    /// 仅将建议文本复制到剪贴板并展示反馈，保持悬浮窗展开不自动收起
+    /// - Parameter item: 目标建议条目
+    func performCopy(_ item: SuggestionItem) {
+        unreadTabs.remove(activeClientTab)
+        InputInjector.copyToPasteboard(item.prompt)
+        showToast("已复制到剪贴板", targetItemId: item.id, showPermissionAction: false)
+    }
+
+    /// 点击标题行时聚焦对应来源应用：桌面端聚焦 Antigravity，CLI 会话聚焦记录的来源终端
+    func performFocusAntigravity() {
+        if currentThread?.client?.lowercased() == "cli" {
+            let bid = currentThread?.sourceAppBundleId
+            let name = currentThread?.sourceAppName
+            let displayName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "来源终端"
+            guard let target = findRunningTerminalApp(bundleId: bid, appName: name) else {
+                showToast("未找到运行中的 \(displayName)", showPermissionAction: false)
+                return
+            }
+            _ = activateRunningApp(target)
+            showToast("已聚焦 \(displayName)", showPermissionAction: false)
+            return
+        }
+        let res = focusAntigravityDesktop()
+        if res.activated {
+            showToast("已聚焦 Antigravity 桌面端", showPermissionAction: false)
+        } else {
+            showToast("未找到运行中的 Antigravity 桌面端", showPermissionAction: false)
+        }
+    }
+
+    /// 构建桌面小怪兽右键菜单：包含「切换桌宠」子菜单、按当前物种过滤的全量姿态预览与退出入口
+    /// - Returns: 分组清晰的原生 NSMenu
+    func buildPetContextMenu() -> NSMenu {
+        let currentKind = MascotKind.from(windowState.mascotKind)
+        let menu = NSMenu(title: "桌宠菜单")
+
+        // 1. 切换桌宠子菜单（火蟹 / 小紫猫 / 小白龙 / 小蓝鲸）
+        let switchItem = NSMenuItem(title: "切换桌宠（\(currentKind.shortName)）", action: nil, keyEquivalent: "")
+        let switchSubmenu = NSMenu(title: "切换桌宠")
+        for kind in MascotKind.allCases {
+            let item = NSMenuItem(
+                title: kind.displayName,
+                action: #selector(handleSelectMascot(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = kind.rawValue
+            item.state = (kind == currentKind) ? .on : .off
+            switchSubmenu.addItem(item)
+        }
+        switchItem.submenu = switchSubmenu
+        menu.addItem(switchItem)
+        menu.addItem(NSMenuItem.separator())
+
+        // 2. 跟随实时状态开关
+        let autoItem = NSMenuItem(
+            title: "跟随实时状态（自动）",
+            action: #selector(handleSelectPetPose(_:)),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.representedObject = nil
+        autoItem.state = (manualPetPose == nil) ? .on : .off
+        menu.addItem(autoItem)
+        menu.addItem(NSMenuItem.separator())
+
+        // 3. 按当前桌宠过滤后的全量姿态预览分组
+        var grouped: [String: [ClawdPoseEntry]] = [:]
+        var groupOrder: [String] = []
+        for entry in ClawdPoseCatalog.entries(for: currentKind) {
+            if grouped[entry.group] == nil {
+                grouped[entry.group] = []
+                groupOrder.append(entry.group)
+            }
+            grouped[entry.group]?.append(entry)
+        }
+
+        for group in groupOrder {
+            let groupItem = NSMenuItem(title: group, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: group)
+            for entry in grouped[group] ?? [] {
+                let item = NSMenuItem(
+                    title: entry.label,
+                    action: #selector(handleSelectPetPose(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = entry.key
+                item.state = (manualPetPose == entry.key) ? .on : .off
+                submenu.addItem(item)
+            }
+            groupItem.submenu = submenu
+            menu.addItem(groupItem)
+        }
+
+        // 4. 外观模式子菜单（跟随系统 / 明亮 / 暗黑）
+        menu.addItem(NSMenuItem.separator())
+        let currentAppearance = OverlayAppearanceMode.from(windowState.appearanceMode)
+        let appearanceItem = NSMenuItem(title: "外观模式", action: nil, keyEquivalent: "")
+        let appearanceSubmenu = NSMenu(title: "外观模式")
+        for mode in OverlayAppearanceMode.allCases {
+            let item = NSMenuItem(
+                title: mode.displayName,
+                action: #selector(handleSelectAppearanceMode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == currentAppearance) ? .on : .off
+            appearanceSubmenu.addItem(item)
+        }
+        appearanceItem.submenu = appearanceSubmenu
+        menu.addItem(appearanceItem)
+
+        // 5. 精简模式与横向布局快捷开关（避免在隐藏顶栏的精简态下无法用鼠标切换，动态同步快捷键文案）
+        let compactItem = NSMenuItem(
+            title: ShortcutBinding.tooltip("精简模式", shortcut: overlayShortcuts.display(for: .toggleCompactMode)),
+            action: #selector(handleToggleCompactMode),
+            keyEquivalent: ""
+        )
+        compactItem.target = self
+        compactItem.state = windowState.compactMode ? .on : .off
+        menu.addItem(compactItem)
+
+        let horizontalItem = NSMenuItem(
+            title: ShortcutBinding.tooltip("横向布局", shortcut: overlayShortcuts.display(for: .toggleHorizontalLayout)),
+            action: #selector(handleToggleHorizontalLayout),
+            keyEquivalent: ""
+        )
+        horizontalItem.target = self
+        horizontalItem.state = windowState.horizontalLayout ? .on : .off
+        menu.addItem(horizontalItem)
+
+        let settingsItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(handleToggleSettings),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        settingsItem.state = showingSettings ? .on : .off
+        menu.addItem(settingsItem)
+
+        // 6. 重启与退出悬浮窗及像素宠物（重启直接拉起新实例，退出保留确认气泡）
+        let restartItem = NSMenuItem(
+            title: "重启",
+            action: #selector(handlePetRestartTap),
+            keyEquivalent: ""
+        )
+        restartItem.target = self
+        menu.addItem(restartItem)
+
+        let quitItem = NSMenuItem(
+            title: "退出",
+            action: #selector(handlePetQuitTap),
+            keyEquivalent: ""
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
+    /// 响应像素宠物右键菜单「重启」：先保存未落盘状态，再以相同参数启动磁盘上的最新可执行文件并退出当前进程
+    @objc func handlePetRestartTap() {
+        ConfirmBubblePresenter.shared.hide()
+        FloatingTooltipPresenter.shared.hide()
+        StatusBubblePresenter.shared.hide(animated: false)
+
+        // 确保待保存的不透明度与当前窗口状态在新进程启动前已落盘
+        if settingsSaveTimer != nil {
+            settingsSaveTimer?.invalidate()
+            settingsSaveTimer = nil
+            updateConfigValues(["overlayOpacity": Double(overlayOpacity)])
+        }
+        saveWindowState()
+
+        let executableURL = Bundle.main.executableURL
+            ?? CommandLine.arguments.first.map { URL(fileURLWithPath: $0) }
+        guard let targetURL = executableURL,
+              FileManager.default.isExecutableFile(atPath: targetURL.path) else {
+            showToast("重启失败：未找到可执行文件", showPermissionAction: false)
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = targetURL
+        proc.arguments = [
+            "--data-dir", dataDir.path,
+            "--plugin-root", pluginRoot.path,
+            "--node-bin", nodeBin,
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+            // 释放全局快捷键并退出旧实例；新进程会在 writePidFile() 中写入新 PID，旧进程仅清理自身 PID 文件
+            hotkeyManager?.unregisterAll()
+            NSApp.terminate(nil)
+        } catch {
+            showToast("重启失败：\(error.localizedDescription)", showPermissionAction: false)
+        }
+    }
+
+    /// 响应像素宠物右键菜单「退出」：等菜单关闭后在宠物上方弹出确认气泡，确认后写入 overlayEnabled = false 并退出
+    @objc func handlePetQuitTap() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard let anchor = self.activePetButton, anchor.window?.isVisible == true else {
+                self.performCloseOverlay()
+                return
+            }
+            ConfirmBubblePresenter.shared.show(
+                message: "确定退出悬浮窗？",
+                anchor: anchor,
+                topInset: anchor.tooltipTopInsetProvider?() ?? OverlayScale.s(30.0),
+                onConfirm: { [weak self] in
+                    self?.performCloseOverlay()
+                }
+            )
+        }
+    }
+
+    /// 响应右键菜单切换桌宠物种，持久化保存并自动清理不兼容的手动预览姿态
+    /// - Parameter sender: 被点击的物种菜单项
+    @objc func handleSelectMascot(_ sender: NSMenuItem) {
+        guard let rawKind = sender.representedObject as? String,
+              let nextKind = MascotKind(rawValue: rawKind) else {
+            return
+        }
+        windowState.mascotKind = nextKind.rawValue
+        if let preview = manualPetPose, !ClawdPoseCatalog.supports(poseKey: preview, for: nextKind) {
+            manualPetPose = nil
+        }
+        saveWindowState()
+        lastDataSignature = ""
+        rebuildUI()
+    }
+
+    /// 响应顶部胶囊 Tab 切换（APP / CLI / IDE），自动展示所选端最新一条会话
+    /// - Parameter tab: 目标客户端 Tab
+    func handleSelectClientTab(_ tab: ClientFilterTab) {
+        ConfirmBubblePresenter.shared.hide()
+        let clearedUnread = (unreadTabs.remove(tab) != nil)
+        if activeClientTab == tab && selectedConversationId == nil {
+            if clearedUnread {
+                lastDataSignature = ""
+                refreshData(forceRender: true)
+            }
+            return
+        }
+        activeClientTab = tab
+        selectedConversationId = nil
+        lastDataSignature = ""
+        refreshData(forceRender: true)
+    }
+
+    /// 响应右键菜单切换或清除手动预览姿态
+    /// - Parameter sender: 被点击的菜单项
+    @objc func handleSelectPetPose(_ sender: NSMenuItem) {
+        if let poseKey = sender.representedObject as? String, !poseKey.isEmpty {
+            manualPetPose = poseKey
+        } else {
+            manualPetPose = nil
+        }
+        rebuildPetUI()
+    }
+
+    /// 在顶部常驻状态提示栏展示临时反馈文案，超时后恢复常驻状态提示（行本身始终常驻不消失）
+    /// - Parameters:
+    ///   - message: 提示文案
+    ///   - targetItemId: 保留兼容参数（统一展示在顶部常驻提示栏）
+    ///   - showPermissionAction: 是否附带「去授权」按钮
+    func showToast(_ message: String, targetItemId: String? = nil, showPermissionAction: Bool) {
+        toastTimer?.invalidate()
+        toastMessage = message
+        toastTargetItemId = targetItemId
+        toastShowPermissionAction = showPermissionAction
+        lastDataSignature = ""
+        rebuildUI()
+
+        let duration: TimeInterval = showPermissionAction ? 5.0 : 2.2
+        toastTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.toastMessage = nil
+            self.toastTargetItemId = nil
+            self.toastShowPermissionAction = false
+            self.lastDataSignature = ""
+            self.rebuildUI()
+        }
+    }
+
+    /// 触发系统辅助功能权限引导并打开系统设置，同时在 Finder 中定位当前运行的悬浮窗应用便于勾选
+    @objc func handleOpenAccessibilityGuide() {
+        _ = InputInjector.isAccessibilityTrusted(prompt: true)
+        InputInjector.openAccessibilitySettings()
+        let appBundleURL = Bundle.main.bundleURL
+        if FileManager.default.fileExists(atPath: appBundleURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
+        }
+        showToast("请在「辅助功能」勾选 NextPrompt 后即可一键填充", showPermissionAction: false)
+    }
+
+    /// 异步将 .app 内置离线插件包一键安装到 Antigravity 全局插件目录（~/.gemini/config/plugins/next-prompt）
+    @objc func handleInstallPluginTap() {
+        guard !isInstallingPlugin else { return }
+        ConfirmBubblePresenter.shared.hide()
+        isInstallingPlugin = true
+        lastDataSignature = ""
+        refreshData(forceRender: true)
+
+        let targetDataDir = dataDir
+        let preferredNode = nodeBin
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = PluginInstaller.installEmbeddedPlugin(
+                preferredNodeBin: preferredNode,
+                dataDir: targetDataDir
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isInstallingPlugin = false
+                self.pluginInstallStatus = PluginInstaller.inspect()
+                self.lastDataSignature = ""
+                self.refreshData(forceRender: true)
+
+                switch result {
+                case .success(let info):
+                    if let firstWarn = info.warnings.first {
+                        self.showToast("插件 v\(info.version) 已安装（\(firstWarn)）", showPermissionAction: false)
+                        if self.showingSettings {
+                            self.showSettingsInlineToast("插件已安装；\(firstWarn)", isWarning: true)
+                        }
+                    } else {
+                        self.showToast("插件 v\(info.version) 已安装，重启或刷新 Antigravity 后生效", showPermissionAction: false)
+                        if self.showingSettings {
+                            self.showSettingsInlineToast("插件 v\(info.version) 已安装，刷新 Antigravity 后生效", isWarning: false)
+                        }
+                    }
+                case .failure(let err):
+                    let msg = err.localizedDescription
+                    self.showToast(msg, showPermissionAction: false)
+                    if self.showingSettings {
+                        self.showSettingsInlineToast(msg, isWarning: true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 异步调用插件后台脚本强制重新生成当前会话建议
+    @objc func handleRegenerateTap() {
+        triggerRegenerate(conversationId: currentThread?.conversationId ?? "")
+    }
+
+    /// 点击失败会话标题行右侧的刷新按钮，强制重新生成该行对应会话的建议
+    /// - Parameter sender: 携带目标 conversationId 的按钮
+    @objc func handleRegenerateHistoryTap(_ sender: NSButton) {
+        let cid = sender.identifier?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetCid = cid.isEmpty ? (currentThread?.conversationId ?? "") : cid
+        guard !targetCid.isEmpty else {
+            showToast("当前暂无可重新生成的会话", showPermissionAction: false)
+            return
+        }
+        if targetCid != currentThread?.conversationId {
+            selectedConversationId = targetCid
+        }
+        triggerRegenerate(conversationId: targetCid)
+    }
+
+    /// 对指定会话 ID 派生后台脚本强制重新预测下一步建议
+    /// - Parameter cid: 目标会话 UUID
+    private func triggerRegenerate(conversationId cid: String) {
+        ConfirmBubblePresenter.shared.hide()
+        let cliScript = pluginRoot.appendingPathComponent("src").appendingPathComponent("cli.mjs")
+        let fallbackHookScript = pluginRoot.appendingPathComponent("src").appendingPathComponent("hook.mjs")
+        let targetScript = FileManager.default.fileExists(atPath: cliScript.path) ? cliScript : fallbackHookScript
+        guard FileManager.default.fileExists(atPath: targetScript.path) else {
+            showToast("未找到后台预测脚本", showPermissionAction: false)
+            return
+        }
+        guard !cid.isEmpty else {
+            showToast("当前暂无可重新生成的会话", showPermissionAction: false)
+            return
+        }
+
+        // 先在界面上给出即时反馈
+        showToast("已触发后台重新预测…", showPermissionAction: false)
+
+        DispatchQueue.global(qos: .utility).async { [nodeBin, targetScript, dataDir, cid] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: nodeBin)
+            proc.arguments = [targetScript.path, "suggest", cid, "--force", "--data-dir", dataDir.path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showToast("触发重新生成失败", showPermissionAction: false)
+                }
+            }
+        }
+    }
+
+    /// 一键暂停或恢复后台自动预测，并原子写回 config.json 与右侧辅助栏保持同步
+    @objc func handleTogglePause() {
+        ConfirmBubblePresenter.shared.hide()
+        autoPredictEnabled.toggle()
+        updateConfigFlag(key: "enabled", value: autoPredictEnabled)
+        showToast(
+            autoPredictEnabled ? "已恢复自动预测" : "自动预测已暂停",
+            showPermissionAction: false
+        )
+    }
+
+    /// 切换精简模式（仅显示 1 条卡片）与完整模式（完整工具栏 + 最多 3 条）并持久化，附带平滑缩放淡入淡出过渡动画
+    @objc func handleToggleCompactMode() {
+        ConfirmBubblePresenter.shared.hide()
+        FloatingTooltipPresenter.shared.hide()
+        if showingSettings {
+            showingSettings = false
+        }
+        windowState.compactMode.toggle()
+        saveWindowState()
+        lastDataSignature = ""
+        let targetHeight = windowState.compactMode ? compactExpandedHeight : activeExpandedHeight
+        animateExpandedResize(to: NSSize(
+            width: activeExpandedWidth + shadowInset * 2,
+            height: targetHeight + shadowInset * 2
+        ))
+    }
+
+    /// 切换横向布局（左侧竖向 Tab + 横排卡片 + 底部单行双池额度）与竖向布局并持久化
+    /// 若当前处于精简模式，自动退出精简模式以立即呈现目标布局
+    @objc func handleToggleHorizontalLayout() {
+        ConfirmBubblePresenter.shared.hide()
+        FloatingTooltipPresenter.shared.hide()
+        windowState.horizontalLayout.toggle()
+        if windowState.compactMode {
+            windowState.compactMode = false
+        }
+        saveWindowState()
+        lastDataSignature = ""
+        animateExpandedResize(to: NSSize(
+            width: activeExpandedWidth + shadowInset * 2,
+            height: activeExpandedHeight + shadowInset * 2
+        ))
+    }
+
+    /// 锚定右下角执行展开悬浮窗尺寸切换的两阶段淡出-重建-缩放淡入动画（已吸附宠物同步跟随）
+    /// - Parameter targetSize: 目标窗口总尺寸（含四周透明阴影边距）
+    func animateExpandedResize(to targetSize: NSSize) {
+        transitionGeneration += 1
+        let gen = transitionGeneration
+
+        // 不可见、已折叠或系统开启「减少动态效果」时直接无动画切换，确保内容透明度归位
+        guard !windowState.collapsed,
+              shouldShowOverlay,
+              panel.isVisible,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            rootContainer.alphaValue = 1.0
+            rebuildUI()
+            return
+        }
+
+        var nextFrame = panel.frame
+        let oldRight = nextFrame.maxX
+        let oldBottom = nextFrame.minY
+        nextFrame.size = targetSize
+        nextFrame.origin.x = oldRight - targetSize.width
+        nextFrame.origin.y = oldBottom
+        let targetFrame = clampFrameToVisibleScreen(nextFrame)
+
+        rootContainer.wantsLayer = true
+        // 阶段一：快速淡出旧布局，避免宽高变化瞬间文字被挤压闪烁
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.08
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.allowsImplicitAnimation = true
+            rootContainer.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            guard let self = self, self.transitionGeneration == gen else { return }
+            self.rebuildPetUI()
+            self.rebuildExpandedWindowUI(resizeFrame: false)
+            self.rootContainer.alphaValue = 0.0
+
+            // 阶段二：平滑缩放卡片尺寸（锚定右下角）、淡入新布局，若宠物已吸附则同步平滑贴合新上沿
+            let dockedTargetOrigin: NSPoint? = self.windowState.petDockedToTop
+                ? self.computeDockedPetOrigin(for: targetFrame)
+                : nil
+            if let docked = dockedTargetOrigin {
+                self.windowState.collapsedX = Double(docked.x)
+                self.windowState.collapsedY = Double(docked.y)
+                self.saveWindowState()
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.allowsImplicitAnimation = true
+                self.panel.animator().setFrame(targetFrame, display: true)
+                self.rootContainer.animator().alphaValue = 1.0
+                if let docked = dockedTargetOrigin {
+                    self.petPanel.animator().setFrameOrigin(docked)
+                }
+            }, completionHandler: { [weak self] in
+                guard let self = self, self.transitionGeneration == gen else { return }
+                self.rootContainer.alphaValue = 1.0
+                self.rootContainer.layoutSubtreeIfNeeded()
+                self.shadowCardView.needsLayout = true
+                self.borderOverlayView.needsDisplay = true
+                if dockedTargetOrigin != nil && self.shouldShowOverlay {
+                    self.petPanel.orderFrontRegardless()
+                }
+            })
+        })
+    }
+
+    /// 手动刷新底部 Gemini 用量信息
+    @objc func handleRefreshUsage() {
+        refreshUsageQuota()
+    }
+
+    /// 异步拉取 usage-monitor 配额并在就地刷新底部用量栏（避免重绘整张卡片）
+    func refreshUsageQuota() {
+        guard UsageQuotaLoader.isAvailable, !isRefreshingUsage else { return }
+        isRefreshingUsage = true
+        applyUsageFooterState()
+
+        UsageQuotaLoader.fetch(nodeBin: nodeBin) { [weak self] snapshot in
+            guard let self = self else { return }
+            self.isRefreshingUsage = false
+            if let snapshot = snapshot {
+                self.usageQuota = snapshot
+            }
+            self.applyUsageFooterState()
+        }
+    }
+
+    /// 根据剩余百分比返回适配当前明暗主题的状态颜色（>=50% 绿 / 20–49% 橙 / <20% 红）
+    /// - Parameters:
+    ///   - pct: 剩余百分比（0..100）
+    ///   - isDark: 是否为深色外观
+    /// - Returns: 对应状态色
+    private func quotaLevelColor(pct: Int, isDark: Bool) -> NSColor {
+        if pct < 20 {
+            return isDark
+                ? NSColor(srgbRed: 248.0 / 255.0, green: 113.0 / 255.0, blue: 113.0 / 255.0, alpha: 1.0)
+                : NSColor(srgbRed: 220.0 / 255.0, green: 38.0 / 255.0, blue: 38.0 / 255.0, alpha: 1.0)
+        }
+        if pct < 50 {
+            return isDark
+                ? NSColor(srgbRed: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0, alpha: 1.0)
+                : NSColor(srgbRed: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0, alpha: 1.0)
+        }
+        return isDark
+            ? NSColor(srgbRed: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 5.0 / 255.0, green: 150.0 / 255.0, blue: 105.0 / 255.0, alpha: 1.0)
+    }
+
+    /// 渲染底部单行配额（状态圆点、5h / Week 着色百分比与周配额进度条）
+    /// - Parameters:
+    ///   - labelName: 缺省/不可用时展示的池名称（如 Gemini / Claude）
+    ///   - h5Pct: 5 小时剩余百分比
+    ///   - weeklyPct: 周配额剩余百分比
+    ///   - hasSnapshot: 是否已有可用配额快照
+    ///   - dot: 状态圆点视图
+    ///   - label: 百分比文案视图
+    ///   - sep: 进度条前分隔符
+    ///   - track: 进度条底槽
+    ///   - fill: 进度条填充视图
+    ///   - fillWidth: 进度条宽度约束
+    ///   - isDark: 是否深色外观
+    ///   - secondary: 次级文字颜色
+    ///   - baseFont: 基础字体
+    ///   - pctFont: 百分比加粗字体
+    ///   - trackWidth: 进度条总宽（pt）
+    private func renderQuotaRow(
+        labelName: String,
+        h5Pct: Int?,
+        weeklyPct: Int?,
+        hasSnapshot: Bool,
+        dot: NSView?,
+        label: NSTextField?,
+        sep: NSTextField?,
+        track: NSView?,
+        fill: NSView?,
+        fillWidth: NSLayoutConstraint?,
+        isDark: Bool,
+        secondary: NSColor,
+        baseFont: NSFont,
+        pctFont: NSFont,
+        trackWidth: CGFloat
+    ) {
+        guard let label = label, let dot = dot else { return }
+
+        track?.layer?.backgroundColor = (isDark
+            ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
+            : NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.10)
+        ).cgColor
+
+        guard hasSnapshot else {
+            label.stringValue = isRefreshingUsage ? "读取中…" : "暂不可用"
+            label.textColor = secondary
+            dot.layer?.backgroundColor = secondary.withAlphaComponent(0.45).cgColor
+            fillWidth?.constant = 0
+            sep?.isHidden = true
+            track?.isHidden = true
+            return
+        }
+
+        let result = NSMutableAttributedString()
+        var segments: [(prefix: String, pct: Int)] = []
+        if let h5 = h5Pct {
+            segments.append(("5h ", h5))
+        }
+        if let wk = weeklyPct {
+            segments.append(("Week ", wk))
+        }
+        if segments.isEmpty {
+            result.append(NSAttributedString(
+                string: "暂无数据",
+                attributes: [.font: baseFont, .foregroundColor: secondary]
+            ))
+        } else {
+            for (idx, seg) in segments.enumerated() {
+                if idx > 0 {
+                    result.append(NSAttributedString(
+                        string: " · ",
+                        attributes: [.font: baseFont, .foregroundColor: secondary.withAlphaComponent(0.65)]
+                    ))
+                }
+                result.append(NSAttributedString(
+                    string: seg.prefix,
+                    attributes: [.font: baseFont, .foregroundColor: secondary]
+                ))
+                // 使用与等宽数字完全同宽的 Figure Space（U+2007）前置补齐，确保 1/2/3 位百分比与分隔点、进度条严格对齐
+                let pctDigits = String(seg.pct)
+                let figurePad = String(repeating: "\u{2007}", count: max(0, 3 - pctDigits.count))
+                result.append(NSAttributedString(
+                    string: "\(figurePad)\(pctDigits)%",
+                    attributes: [
+                        .font: pctFont,
+                        .foregroundColor: quotaLevelColor(pct: seg.pct, isDark: isDark),
+                    ]
+                ))
+            }
+        }
+        label.attributedStringValue = result
+
+        // 指示圆点与进度条均跟随本周剩余百分比变化（缺省时回退 5h 百分比）
+        let barPct = weeklyPct ?? h5Pct
+        if let pct = barPct {
+            let clamped = max(0, min(100, pct))
+            let levelColor = quotaLevelColor(pct: clamped, isDark: isDark)
+            dot.layer?.backgroundColor = levelColor.cgColor
+            fill?.layer?.backgroundColor = levelColor.cgColor
+            fillWidth?.constant = trackWidth * CGFloat(clamped) / 100.0
+            sep?.isHidden = false
+            track?.isHidden = false
+        } else {
+            dot.layer?.backgroundColor = secondary.withAlphaComponent(0.45).cgColor
+            fillWidth?.constant = 0
+            sep?.isHidden = true
+            track?.isHidden = true
+        }
+        _ = labelName
+    }
+
+    /// 将当前 Gemini 与 Claude 用量快照及刷新状态同步到底部双行状态栏视图
+    func applyUsageFooterState() {
+        guard let label = usageSummaryLabel,
+              let timeLabel = usageTimeLabel,
+              let refreshBtn = usageRefreshButton else {
+            return
+        }
+
+        let isDark = OverviewTheme.isDark(label.effectiveAppearance)
+        let secondary = OverviewTheme.secondaryText(label.effectiveAppearance)
+        let baseFont = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .medium)
+        let pctFont = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .semibold)
+        let trackWidth: CGFloat = OverlayScale.s(46)
+
+        renderQuotaRow(
+            labelName: "Gemini",
+            h5Pct: usageQuota?.gemini5hPct,
+            weeklyPct: usageQuota?.geminiWeeklyPct,
+            hasSnapshot: usageQuota != nil,
+            dot: usageDotView,
+            label: usageSummaryLabel,
+            sep: usageProgressSeparator,
+            track: usageProgressTrack,
+            fill: usageProgressFill,
+            fillWidth: usageProgressFillWidth,
+            isDark: isDark,
+            secondary: secondary,
+            baseFont: baseFont,
+            pctFont: pctFont,
+            trackWidth: trackWidth
+        )
+        renderQuotaRow(
+            labelName: "Claude",
+            h5Pct: usageQuota?.claude5hPct,
+            weeklyPct: usageQuota?.claudeWeeklyPct,
+            hasSnapshot: usageQuota != nil,
+            dot: claudeUsageDotView,
+            label: claudeUsageSummaryLabel,
+            sep: claudeUsageProgressSeparator,
+            track: claudeUsageProgressTrack,
+            fill: claudeUsageProgressFill,
+            fillWidth: claudeUsageProgressFillWidth,
+            isDark: isDark,
+            secondary: secondary,
+            baseFont: baseFont,
+            pctFont: pctFont,
+            trackWidth: trackWidth
+        )
+
+        let now = Date()
+        let geminiReset = usageQuota?.geminiResetDisplay(now: now)
+        let claudeReset = usageQuota?.claudeResetDisplay(now: now)
+        let hasSnapshot = (usageQuota != nil)
+        let geminiFull = (usageQuota?.gemini5hPct ?? 0) >= 100 && (usageQuota?.geminiWeeklyPct ?? 0) >= 100
+        let claudeFull = (usageQuota?.claude5hPct ?? 0) >= 100 && (usageQuota?.claudeWeeklyPct ?? 0) >= 100
+        applyResetLabel(
+            timeLabel,
+            display: geminiReset,
+            hasSnapshot: hasSnapshot,
+            isFullQuota: geminiFull,
+            isDark: isDark,
+            secondary: secondary
+        )
+        if let claudeTime = claudeUsageTimeLabel {
+            applyResetLabel(
+                claudeTime,
+                display: claudeReset,
+                hasSnapshot: hasSnapshot,
+                isFullQuota: claudeFull,
+                isDark: isDark,
+                secondary: secondary
+            )
+        }
+        lastDisplayedResetKey = "\(geminiReset?.cacheKey ?? "")||\(claudeReset?.cacheKey ?? "")"
+        refreshBtn.isInteractive = !isRefreshingUsage
+        refreshBtn.isSpinning = isRefreshingUsage
+    }
+
+    /// 同步单个配额行的重置倒计时短文本、悬停完整说明与颜色（无重置时间戳时按快照状态显示占位符）
+    /// - Parameters:
+    ///   - label: 目标时间视图
+    ///   - display: 计算后的重置展示数据
+    ///   - hasSnapshot: 是否已有可用配额快照（无快照时保持留空）
+    ///   - isFullQuota: 当前池 5h 与周配额是否均处于满额（100%）
+    ///   - isDark: 是否深色外观
+    ///   - secondary: 次级中性色
+    private func applyResetLabel(
+        _ label: HoverTooltipLabelView,
+        display: QuotaResetDisplay?,
+        hasSnapshot: Bool,
+        isFullQuota: Bool,
+        isDark: Bool,
+        secondary: NSColor
+    ) {
+        if let resetDisplay = display {
+            label.stringValue = resetDisplay.shortText
+            label.tooltipText = resetDisplay.tooltipText
+            label.textColor = resetDisplay.isWeeklyExhausted
+                ? quotaLevelColor(pct: 0, isDark: isDark)
+                : secondary.withAlphaComponent(0.68)
+        } else if hasSnapshot {
+            label.stringValue = "--"
+            label.tooltipText = isFullQuota ? "当前满额，暂无倒计时" : "暂无重置倒计时"
+            label.textColor = secondary.withAlphaComponent(0.55)
+        } else {
+            label.stringValue = ""
+            label.tooltipText = ""
+            label.textColor = secondary.withAlphaComponent(0.68)
+        }
+    }
+
+    /// 工具栏循环切换外观模式：跟随系统 -> 明亮 -> 暗黑 -> 跟随系统
+    @objc func handleCycleAppearanceMode() {
+        ConfirmBubblePresenter.shared.hide()
+        let next = OverlayAppearanceMode.from(windowState.appearanceMode).next
+        windowState.appearanceMode = next.rawValue
+        saveWindowState()
+        applyAppearanceMode(rebuild: true)
+    }
+
+    /// 右键菜单直接选择指定外观模式并持久化
+    /// - Parameter sender: 被点击的菜单项
+    @objc func handleSelectAppearanceMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = OverlayAppearanceMode(rawValue: raw) else {
+            return
+        }
+        windowState.appearanceMode = mode.rawValue
+        saveWindowState()
+        applyAppearanceMode(rebuild: true)
+    }
+
+    /// 切换悬浮窗位置锁定（锁定后禁止拖动顶栏、用量区与 Option+左键整窗拖动）
+    @objc func handleTogglePositionLock() {
+        ConfirmBubblePresenter.shared.hide()
+        windowState.positionLocked.toggle()
+        saveWindowState()
+        lastDataSignature = ""
+        rebuildUI()
+        showToast(windowState.positionLocked ? "已锁定位置" : "已解锁拖动", showPermissionAction: false)
+    }
+
+    /// 切换「仅在 Antigravity 前台显示」与「全局置顶常驻」
+    @objc func handleToggleAlwaysVisible() {
+        ConfirmBubblePresenter.shared.hide()
+        windowState.alwaysVisible.toggle()
+        saveWindowState()
+        lastDataSignature = ""
+        rebuildUI()
+        updateVisibilityForFrontmostApp()
+    }
+
+    /// 折叠为最小化小怪兽
+    @objc func handleCollapseTap() {
+        toggleCollapsed()
+    }
+
+    /// 切换展开与最小化状态（带平滑过渡动画）
+    func toggleCollapsed() {
+        setCollapsed(!windowState.collapsed, animated: true)
+    }
+
+    /// 以平滑浮起/下沉淡入淡出动画控制独立建议小窗口的显示与隐藏（常驻小怪兽始终保留在自己位置）
+    /// - Parameters:
+    ///   - targetCollapsed: true 表示隐藏建议小窗口，false 表示显示建议小窗口
+    ///   - animated: 是否播放过渡动画
+    func setCollapsed(_ targetCollapsed: Bool, animated: Bool) {
+        if targetCollapsed {
+            stopShortcutRecording()
+        }
+        FloatingTooltipPresenter.shared.hide()
+        ConfirmBubblePresenter.shared.hide()
+
+        if !animated {
+            transitionGeneration += 1
+            windowState.collapsed = targetCollapsed
+            saveWindowState()
+            lastDataSignature = ""
+            panel.alphaValue = 1.0
+            rebuildUI()
+            return
+        }
+
+        transitionGeneration += 1
+        let gen = transitionGeneration
+
+        if !targetCollapsed {
+            // 显示建议小窗口：先在独立保存位置略微偏下 10pt 透明落位，再 0.24s easeOut 向上浮起淡入
+            windowState.collapsed = false
+            saveWindowState()
+            lastDataSignature = ""
+            rebuildPetUI()
+            rebuildExpandedWindowUI()
+
+            let finalFrame = panel.frame
+            let startFrame = NSRect(
+                x: finalFrame.origin.x,
+                y: finalFrame.origin.y - 10,
+                width: finalFrame.width,
+                height: finalFrame.height
+            )
+            panel.setFrame(startFrame, display: true, animate: false)
+            panel.alphaValue = 0
+            if shouldShowOverlay {
+                panel.orderFrontRegardless()
+                if windowState.petDockedToTop {
+                    syncDockedPetPosition(animated: false, persist: false)
+                }
+            }
+
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(finalFrame, display: true)
+                panel.animator().alphaValue = 1.0
+            }
+            return
+        }
+
+        // 隐藏建议小窗口：0.18s easeIn 轻沉淡出后隐藏，并还原展开锚点（常驻小怪兽不受影响）
+        let anchorFrame = panel.frame
+        let sinkFrame = NSRect(
+            x: anchorFrame.origin.x,
+            y: anchorFrame.origin.y - 8,
+            width: anchorFrame.width,
+            height: anchorFrame.height
+        )
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().setFrame(sinkFrame, display: true)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self = self, self.transitionGeneration == gen else { return }
+            self.windowState.collapsed = true
+            self.saveWindowState()
+            self.lastDataSignature = ""
+            self.panel.orderOut(nil)
+            self.panel.setFrame(anchorFrame, display: false, animate: false)
+            self.panel.alphaValue = 1.0
+            self.rebuildPetUI()
+        })
+    }
+
+    /// 点击关闭按钮时弹出二次确认气泡，防止误关悬浮窗；再次点击关闭按钮可收起气泡
+    /// - Parameter sender: 触发事件的关闭按钮
+    @objc func handleCloseTap(_ sender: Any?) {
+        stopShortcutRecording()
+        guard let anchor = sender as? NSView else {
+            performCloseOverlay()
+            return
+        }
+        if ConfirmBubblePresenter.shared.isVisible(for: anchor) {
+            ConfirmBubblePresenter.shared.hide()
+            return
+        }
+        ConfirmBubblePresenter.shared.show(
+            message: "确定退出程序？",
+            anchor: anchor,
+            onConfirm: { [weak self] in
+                self?.performCloseOverlay()
+            }
+        )
+    }
+
+    /// 实际执行关闭悬浮窗并同步更新 config.json 中的 overlayEnabled = false，防止下一轮 Hook 自动拉起
+    func performCloseOverlay() {
+        updateConfigFlag(key: "overlayEnabled", value: false)
+        NSApp.terminate(nil)
+    }
+
+    /// 原子更新 config.json 中的单个布尔开关字段（保留其他所有配置项并同步 mtime）
+    /// - Parameters:
+    ///   - key: 配置字段名（如 enabled、overlayEnabled）
+    ///   - value: 布尔开关值
+    func updateConfigFlag(key: String, value: Bool) {
+        updateConfigValues([key: value])
+    }
+}

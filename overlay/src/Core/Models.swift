@@ -1,0 +1,296 @@
+import Cocoa
+import Foundation
+
+// MARK: - 数据模型
+
+/// 单条下一步提示词建议
+struct SuggestionItem: Codable, Equatable {
+    let id: String
+    let tag: String
+    let prompt: String
+    let reason: String?
+}
+
+/// 会话索引摘要
+struct ConversationSummary: Codable, Equatable {
+    let conversationId: String
+    let title: String
+    let client: String
+    let status: String
+    let updatedAt: Double
+    let suggestionCount: Int
+}
+
+/// 索引文件结构
+struct IndexFile: Codable {
+    let latestConversationId: String?
+    let conversations: [String: ConversationSummary]?
+}
+
+/// 单会话完整状态
+struct ThreadState: Codable, Equatable {
+    let conversationId: String
+    let title: String?
+    let client: String?
+    let status: String
+    let suggestions: [SuggestionItem]?
+    let model: String?
+    let updatedAt: Double?
+    let durationMs: Double?
+    let error: String?
+    let skipReason: String?
+    /// CLI 会话来源终端应用 Bundle ID（仅 client == "cli" 时记录）
+    let sourceAppBundleId: String?
+    /// CLI 会话来源终端应用展示名（如 iTerm / Terminal / Ghostty）
+    let sourceAppName: String?
+}
+
+/// 插件配置结构（仅读取悬浮窗关注字段）
+struct PluginConfig: Codable {
+    let enabled: Bool?
+    let overlayEnabled: Bool?
+    let model: String?
+    let quotaRefreshMinutes: Int?
+    let overlayOpacity: Double?
+    /// 悬浮窗整体缩放比例（0.8～1.2，步进 0.1，默认 1.0；内部按 +0.2 换算实际倍率）
+    let overlayScale: Double?
+    /// 是否启用悬浮窗实时磨砂玻璃效果（关闭后仅保留半透明底色）
+    let overlayGlassEnabled: Bool?
+    /// 是否跟随 Antigravity APP 聚焦窗口自动切换会话
+    let overlaySyncFocusedConversation: Bool?
+    /// 自定义全局快捷键映射（键名 -> 规范快捷键字符串，空串表示禁用）
+    let overlayShortcuts: [String: String]?
+}
+
+/// 悬浮窗顶部客户端筛选 Tab 枚举（与会话 client 字段及标题 Badge 配色保持一致）
+enum ClientFilterTab: String, CaseIterable {
+    case app = "desktop"
+    case cli = "cli"
+    case ide = "ide"
+
+    /// Tab 显示文本
+    var label: String {
+        switch self {
+        case .app: return "APP"
+        case .cli: return "CLI"
+        case .ide: return "IDE"
+        }
+    }
+
+    /// 选中态实心胶囊背景色（与标题前 APP / CLI / IDE Badge 色板统一）
+    var activeColor: NSColor {
+        switch self {
+        case .app:
+            return NSColor(srgbRed: 37.0 / 255.0, green: 99.0 / 255.0, blue: 235.0 / 255.0, alpha: 1.0)
+        case .cli:
+            return NSColor(srgbRed: 13.0 / 255.0, green: 148.0 / 255.0, blue: 136.0 / 255.0, alpha: 1.0)
+        case .ide:
+            return NSColor(srgbRed: 124.0 / 255.0, green: 58.0 / 255.0, blue: 237.0 / 255.0, alpha: 1.0)
+        }
+    }
+
+    /// 根据会话 client 字段映射到对应 Tab（缺失或未知值默认归入 APP）
+    /// - Parameter raw: 会话记录的 client 字段
+    /// - Returns: 对应的筛选 Tab
+    static func fromClient(_ raw: String?) -> ClientFilterTab {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cli": return .cli
+        case "ide": return .ide
+        default: return .app
+        }
+    }
+}
+
+/// 悬浮窗外观模式（跟随系统 / 明亮 / 暗黑）
+enum OverlayAppearanceMode: String, CaseIterable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    /// 从持久化字符串安全解析（默认跟随系统）
+    /// - Parameter raw: 配置中的原始字符串
+    /// - Returns: 对应的外观模式枚举
+    static func from(_ raw: String?) -> OverlayAppearanceMode {
+        guard let raw = raw else { return .system }
+        return OverlayAppearanceMode(rawValue: raw) ?? .system
+    }
+
+    /// 依次切换下一个模式：跟随系统 -> 明亮 -> 暗黑 -> 跟随系统
+    var next: OverlayAppearanceMode {
+        switch self {
+        case .system: return .light
+        case .light: return .dark
+        case .dark: return .system
+        }
+    }
+
+    /// 对应 SF Symbol 图标名
+    var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+
+    /// 中文展示名
+    var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "明亮模式"
+        case .dark: return "暗黑模式"
+        }
+    }
+
+    /// 工具栏精简悬停提示（动态跟随快捷键配置）
+    var tooltip: String {
+        let sc = OverlayShortcutConfig.current.display(for: .cycleAppearanceMode)
+        switch self {
+        case .system: return ShortcutBinding.tooltip("外观：跟随系统", shortcut: sc)
+        case .light: return ShortcutBinding.tooltip("外观：明亮", shortcut: sc)
+        case .dark: return ShortcutBinding.tooltip("外观：暗黑", shortcut: sc)
+        }
+    }
+
+    /// 对应 NSAppearance 实例（system 返回 nil 以恢复跟随 macOS 系统外观）
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// 悬浮窗本地布局与偏好状态：展开窗口与最小化图标各自独立保存坐标，并向后兼容旧版 x/y 字段
+struct OverlayWindowState: Codable {
+    /// 展开态悬浮窗口独立坐标
+    var expandedX: Double?
+    var expandedY: Double?
+    /// 最小化像素小怪兽独立坐标
+    var collapsedX: Double?
+    var collapsedY: Double?
+    var collapsed: Bool
+    var alwaysVisible: Bool
+    var compactMode: Bool
+    /// 当前选中的桌面像素宠物种（clawd/cat/dragon/whale；为空时默认 clawd）
+    var mascotKind: String?
+    /// 外观模式（system/light/dark；为空时默认 system 跟随系统）
+    var appearanceMode: String?
+    /// 像素宠物是否已吸附在悬浮窗卡片上沿
+    var petDockedToTop: Bool
+    /// 吸附状态下宠物水平中心相对于卡片真实左边缘的偏移量（pt）
+    var petDockOffsetX: Double?
+    /// 是否锁定悬浮窗位置（锁定后禁止拖动顶栏、用量栏与 Option+左键整窗拖动）
+    var positionLocked: Bool
+    /// 是否启用横向布局（左侧竖向 Tab、中间横排卡片、底部单行横向额度栏）
+    var horizontalLayout: Bool
+
+    /// 序列化编码键（包含旧版 x/y 仅用于兼容解码迁移）
+    private enum CodingKeys: String, CodingKey {
+        case expandedX, expandedY, collapsedX, collapsedY
+        case collapsed, alwaysVisible, compactMode, mascotKind, appearanceMode
+        case petDockedToTop, petDockOffsetX, positionLocked, horizontalLayout
+        case x, y
+    }
+
+    /// 显式成员构造器
+    /// - Parameters:
+    ///   - expandedX: 展开窗口 X 坐标
+    ///   - expandedY: 展开窗口 Y 坐标
+    ///   - collapsedX: 最小化图标 X 坐标
+    ///   - collapsedY: 最小化图标 Y 坐标
+    ///   - collapsed: 是否处于最小化态
+    ///   - alwaysVisible: 是否全局置顶常驻
+    ///   - compactMode: 是否开启精简模式（仅显示 1 条候选）
+    ///   - mascotKind: 桌面像素宠物种标识（默认为 nil 即 clawd）
+    ///   - appearanceMode: 外观模式（默认为 nil 即跟随系统）
+    ///   - petDockedToTop: 是否吸附在悬浮窗上沿
+    ///   - petDockOffsetX: 吸附时的水平中心相对偏移（pt）
+    ///   - positionLocked: 是否锁定悬浮窗位置（默认 false 允许拖动）
+    ///   - horizontalLayout: 是否启用横向布局（默认 false 保持竖向布局）
+    init(
+        expandedX: Double? = nil,
+        expandedY: Double? = nil,
+        collapsedX: Double? = nil,
+        collapsedY: Double? = nil,
+        collapsed: Bool = false,
+        alwaysVisible: Bool = true,
+        compactMode: Bool = false,
+        mascotKind: String? = nil,
+        appearanceMode: String? = nil,
+        petDockedToTop: Bool = false,
+        petDockOffsetX: Double? = nil,
+        positionLocked: Bool = false,
+        horizontalLayout: Bool = false
+    ) {
+        self.expandedX = expandedX
+        self.expandedY = expandedY
+        self.collapsedX = collapsedX
+        self.collapsedY = collapsedY
+        self.collapsed = collapsed
+        self.alwaysVisible = alwaysVisible
+        self.compactMode = compactMode
+        self.mascotKind = mascotKind
+        self.appearanceMode = appearanceMode
+        self.petDockedToTop = petDockedToTop
+        self.petDockOffsetX = petDockOffsetX
+        self.positionLocked = positionLocked
+        self.horizontalLayout = horizontalLayout
+    }
+
+    /// 兼容旧版 overlay-state.json（按旧版当时的 collapsed 状态自动迁移旧 x/y 到对应独立坐标）
+    /// - Parameter decoder: JSON 解码器
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.collapsed = try container.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
+        self.alwaysVisible = try container.decodeIfPresent(Bool.self, forKey: .alwaysVisible) ?? true
+        self.compactMode = try container.decodeIfPresent(Bool.self, forKey: .compactMode) ?? false
+        self.mascotKind = try container.decodeIfPresent(String.self, forKey: .mascotKind)
+        self.appearanceMode = try container.decodeIfPresent(String.self, forKey: .appearanceMode)
+        self.petDockedToTop = try container.decodeIfPresent(Bool.self, forKey: .petDockedToTop) ?? false
+        self.petDockOffsetX = try container.decodeIfPresent(Double.self, forKey: .petDockOffsetX)
+        self.positionLocked = try container.decodeIfPresent(Bool.self, forKey: .positionLocked) ?? false
+        self.horizontalLayout = try container.decodeIfPresent(Bool.self, forKey: .horizontalLayout) ?? false
+
+        var expX = try container.decodeIfPresent(Double.self, forKey: .expandedX)
+        var expY = try container.decodeIfPresent(Double.self, forKey: .expandedY)
+        var colX = try container.decodeIfPresent(Double.self, forKey: .collapsedX)
+        var colY = try container.decodeIfPresent(Double.self, forKey: .collapsedY)
+
+        // 若存在旧版共用坐标且新字段为空，按旧版当时的状态无损迁移到对应独立字段
+        let legacyX = try container.decodeIfPresent(Double.self, forKey: .x)
+        let legacyY = try container.decodeIfPresent(Double.self, forKey: .y)
+        if self.collapsed {
+            if colX == nil { colX = legacyX }
+            if colY == nil { colY = legacyY }
+        } else {
+            if expX == nil { expX = legacyX }
+            if expY == nil { expY = legacyY }
+        }
+
+        self.expandedX = expX
+        self.expandedY = expY
+        self.collapsedX = colX
+        self.collapsedY = colY
+    }
+
+    /// 仅序列化拆分后的独立坐标与状态字段
+    /// - Parameter encoder: JSON 编码器
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(expandedX, forKey: .expandedX)
+        try container.encodeIfPresent(expandedY, forKey: .expandedY)
+        try container.encodeIfPresent(collapsedX, forKey: .collapsedX)
+        try container.encodeIfPresent(collapsedY, forKey: .collapsedY)
+        try container.encode(collapsed, forKey: .collapsed)
+        try container.encode(alwaysVisible, forKey: .alwaysVisible)
+        try container.encode(compactMode, forKey: .compactMode)
+        try container.encodeIfPresent(mascotKind, forKey: .mascotKind)
+        try container.encodeIfPresent(appearanceMode, forKey: .appearanceMode)
+        try container.encode(petDockedToTop, forKey: .petDockedToTop)
+        try container.encodeIfPresent(petDockOffsetX, forKey: .petDockOffsetX)
+        try container.encode(positionLocked, forKey: .positionLocked)
+        try container.encode(horizontalLayout, forKey: .horizontalLayout)
+    }
+}
