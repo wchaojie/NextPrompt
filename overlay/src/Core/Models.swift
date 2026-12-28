@@ -43,6 +43,10 @@ struct ThreadState: Codable, Equatable {
     let sourceAppBundleId: String?
     /// CLI 会话来源终端应用展示名（如 iTerm / Terminal / Ghostty）
     let sourceAppName: String?
+    /// CLI 会话绑定的 tmux pane ID（如 %0；非 tmux 环境为空）
+    let tmuxPane: String?
+    /// CLI 会话绑定的 tmux socket 路径（仅本机内部读写，不外泄）
+    let tmuxSocket: String?
     /// 会话所属工作区目录路径（用于 IDE 多窗口按项目目录名精准抬升）
     let cwd: String?
     /// 会话所属 Antigravity 宿主数据目录（用于同步检测归档与删除状态）
@@ -94,6 +98,10 @@ struct PluginConfig: Codable {
     let enableIde: Bool?
     let overlayEnabled: Bool?
     let model: String?
+    /// 提示词优化时是否结合当前会话轻量上下文
+    let optimizeWithContext: Bool?
+    /// 提示词优化独立模型（空串表示跟随预测模型）
+    let optimizeModel: String?
     let quotaRefreshMinutes: Int?
     let overlayOpacity: Double?
     /// 悬浮窗整体缩放比例（0.8～1.2，步进 0.1，默认 1.0；内部按 +0.2 换算实际倍率）
@@ -104,6 +112,8 @@ struct PluginConfig: Codable {
     let overlaySyncFocusedConversation: Bool?
     /// 多 Tab 跨端预测加载中是否立即切换到目标 Tab（关闭时等待成功或失败后再切换）
     let overlaySwitchTabWhileGenerating: Bool?
+    /// 是否在 Antigravity APP / IDE 输入框旁显示跟随的快捷优化小图标
+    let overlayOptimizeAnchorEnabled: Bool?
     /// 自定义全局快捷键映射（键名 -> 规范快捷键字符串，空串表示禁用）
     let overlayShortcuts: [String: String]?
 }
@@ -339,4 +349,74 @@ struct OverlayWindowState: Codable {
         try container.encode(positionLocked, forKey: .positionLocked)
         try container.encode(horizontalLayout, forKey: .horizontalLayout)
     }
+}
+
+/// 提示词优化视图所处的运行阶段
+enum PromptOptimizePhase: Equatable {
+    case idle
+    case loading
+    case ready
+    case error
+}
+
+/// 提示词优化视图的内存状态（仅保留最近一次优化会话，不做落盘历史）
+struct PromptOptimizeState: Equatable {
+    var phase: PromptOptimizePhase = .idle
+    var originalText: String = ""
+    var readSource: InputInjector.PromptReadSource = .inputBox
+    var targetClient: ClientFilterTab = .app
+    var targetAppPid: pid_t? = nil
+    var targetAppBundleId: String? = nil
+    var targetAppName: String? = nil
+    var tmuxPane: String? = nil
+    var tmuxSocket: String? = nil
+    var tmuxLineCount: Int = 1
+    var conversationId: String? = nil
+    var cwd: String? = nil
+    var options: [SuggestionItem] = []
+    var usedOptionIds: Set<String> = []
+    var errorMessage: String? = nil
+    var usedContext: Bool = false
+    var modelUsed: String? = nil
+
+    /// 空闲初始状态实例
+    static let idle = PromptOptimizeState()
+}
+
+/// CLI `next-prompt optimize` 子命令返回的标准 JSON 响应结构
+struct OptimizeCliResponse: Codable {
+    let status: String
+    let code: String?
+    let error: String?
+    let original: String?
+    let options: [SuggestionItem]?
+    let modelUsed: String?
+    let durationMs: Double?
+    let usedContext: Bool?
+}
+
+/// CLI `next-prompt tmux-read` 子命令返回的标准 JSON 响应结构
+struct TmuxReadCliResponse: Codable {
+    let status: String
+    let code: String?
+    let error: String?
+    let source: String?
+    let text: String?
+    let lineCount: Int?
+    let pane: String?
+    let socket: String?
+    let currentCommand: String?
+    let cwd: String?
+    let conversationId: String?
+}
+
+/// CLI `next-prompt tmux-replace` 子命令返回的标准 JSON 响应结构
+struct TmuxReplaceCliResponse: Codable {
+    let status: String
+    let code: String?
+    let error: String?
+    let action: String?
+    let pane: String?
+    let clearedLines: Int?
+    let currentCommand: String?
 }

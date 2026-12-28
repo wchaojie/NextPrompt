@@ -1012,6 +1012,34 @@ test('桌面悬浮窗配置、未展开占位符防御与 overlay 同步逻辑�
     assert.equal(launched[0].bin, fakeBin);
     assert.ok(launched[0].args.includes('--data-dir'));
     assert.ok(launched[0].args.includes(dataDir));
+
+    // 3a. 存在完整 .app Bundle（含 Info.plist）时优先走 /usr/bin/open -g -n -a 避免继承宿主 TCC 责任进程
+    fs.writeFileSync(path.join(fakeAppPath, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
+    const lsLaunched = [];
+    const lsRes = ensureOverlayRunning(dataDir, fakePluginRoot, {
+      env: testOverlayEnv,
+      nodeBin: '/usr/local/bin/node',
+      /**
+       * 模拟 LaunchServices 启动并记录调用参数。
+       * @param {string} bin 可执行路径
+       * @param {string[]} args 参数列表
+       * @returns {{ pid: number, unref: () => void }} 模拟句柄
+       */
+      spawner: (bin, args) => {
+        lsLaunched.push({ bin, args });
+        return {
+          pid: 999998,
+          /** 模拟 unref 句柄 */
+          unref: () => {},
+        };
+      },
+    });
+    assert.equal(lsRes.started, true);
+    assert.equal(lsRes.viaLaunchServices, true);
+    assert.equal(lsLaunched.length, 1);
+    assert.equal(lsLaunched[0].bin, '/usr/bin/open');
+    assert.deepEqual(lsLaunched[0].args.slice(0, 5), ['-g', '-n', '-a', fakeAppPath, '--args']);
+    assert.ok(lsLaunched[0].args.includes(dataDir));
   }
 
   // 4. 验证 update_settings 切换 overlayEnabled 会触发 syncOverlay 回调并保持选中会话

@@ -192,11 +192,27 @@ export function ensureOverlayRunning(dataDir, pluginRoot, options = {}) {
   }
 
   fs.mkdirSync(dataDir, { recursive: true });
+  const appPath = getOverlayAppPath(pluginRoot, env);
   const nodeBin = options.nodeBin || process.execPath;
   const spawner = options.spawner || spawn;
+  const overlayArgs = ['--data-dir', dataDir, '--plugin-root', pluginRoot, '--node-bin', nodeBin];
+
+  // 真实 macOS .app Bundle 优先通过 LaunchServices（/usr/bin/open -g -n -a）独立拉起，
+  // 避免 fork/exec 继承 Antigravity IDE / 终端等上游宿主的 TCC 责任进程，导致已授权 NextPrompt 仍报无辅助功能权限
+  const infoPlistPath = path.join(appPath, 'Contents', 'Info.plist');
+  const openBin = '/usr/bin/open';
+  const useLaunchServices = options.useLaunchServices !== false
+    && fs.existsSync(infoPlistPath)
+    && fs.existsSync(openBin);
+
+  const launchCommand = useLaunchServices ? openBin : binPath;
+  const launchArgs = useLaunchServices
+    ? ['-g', '-n', '-a', appPath, '--args', ...overlayArgs]
+    : overlayArgs;
+
   const child = spawner(
-    binPath,
-    ['--data-dir', dataDir, '--plugin-root', pluginRoot, '--node-bin', nodeBin],
+    launchCommand,
+    launchArgs,
     {
       detached: true,
       stdio: 'ignore',
@@ -206,7 +222,7 @@ export function ensureOverlayRunning(dataDir, pluginRoot, options = {}) {
   if (child && typeof child.unref === 'function') {
     child.unref();
   }
-  return { started: true, pid: child?.pid ?? null };
+  return { started: true, pid: child?.pid ?? null, viaLaunchServices: useLaunchServices };
 }
 
 /**

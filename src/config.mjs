@@ -62,6 +62,9 @@ export const DEFAULT_OVERLAY_SHORTCUTS = Object.freeze({
   cycleAppearanceMode: 'rcmd+d',
   toggleAlwaysVisible: 'rcmd+t',
   toggleCollapsed: 'rcmd+h',
+  optimizePrompt: 'rcmd+e',
+  toggleOptimizePrompt: 'rcmd+o',
+  toggleSettings: 'rcmd+comma',
 });
 
 /** 仅配置修饰键前缀（配合数字 1/2/3）的快捷键动作键名集合 */
@@ -114,6 +117,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   titleEnableCli: true,
   titleModel: DEFAULT_TITLE_MODEL,
   titleAllowPbtxtFallback: true,
+  optimizeWithContext: true,
+  optimizeModel: '',
   model: DEFAULT_MODEL,
   suggestionCount: 3,
   recentTurns: 5,
@@ -126,6 +131,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   overlayGlassEnabled: true,
   overlaySyncFocusedConversation: true,
   overlaySwitchTabWhileGenerating: false,
+  overlayOptimizeAnchorEnabled: true,
   overlayShortcuts: DEFAULT_OVERLAY_SHORTCUTS,
 });
 
@@ -142,6 +148,8 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'titleEnableCli',
   'titleModel',
   'titleAllowPbtxtFallback',
+  'optimizeWithContext',
+  'optimizeModel',
   'model',
   'suggestionCount',
   'recentTurns',
@@ -154,6 +162,7 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'overlayGlassEnabled',
   'overlaySyncFocusedConversation',
   'overlaySwitchTabWhileGenerating',
+  'overlayOptimizeAnchorEnabled',
   'overlayShortcuts',
   'agyBin',
 ]);
@@ -636,9 +645,11 @@ export function validateConfig(raw = {}, options = {}) {
     'titleEnabled',
     'titleEnableCli',
     'titleAllowPbtxtFallback',
+    'optimizeWithContext',
     'overlayGlassEnabled',
     'overlaySyncFocusedConversation',
     'overlaySwitchTabWhileGenerating',
+    'overlayOptimizeAnchorEnabled',
   ];
   for (const field of boolFields) {
     if (typeof merged[field] !== 'boolean') {
@@ -663,9 +674,14 @@ export function validateConfig(raw = {}, options = {}) {
     titleEnableCli: merged.titleEnableCli,
     titleModel: validateModelId(merged.titleModel),
     titleAllowPbtxtFallback: merged.titleAllowPbtxtFallback,
+    optimizeWithContext: merged.optimizeWithContext,
+    optimizeModel: typeof merged.optimizeModel === 'string' && merged.optimizeModel.trim()
+      ? validateModelId(merged.optimizeModel)
+      : '',
     overlayGlassEnabled: merged.overlayGlassEnabled,
     overlaySyncFocusedConversation: merged.overlaySyncFocusedConversation,
     overlaySwitchTabWhileGenerating: merged.overlaySwitchTabWhileGenerating,
+    overlayOptimizeAnchorEnabled: merged.overlayOptimizeAnchorEnabled,
     model: validateModelId(merged.model),
     suggestionCount: validateIntRange(merged.suggestionCount, 'suggestionCount', 1, 3),
     recentTurns: validateIntRange(merged.recentTurns, 'recentTurns', 2, 8),
@@ -954,11 +970,14 @@ export function buildSettingsPayload(config, options = {}) {
     overlayEnabled: config.overlayEnabled !== false,
     overlayGlassEnabled: config.overlayGlassEnabled !== false,
     overlaySwitchTabWhileGenerating: Boolean(config.overlaySwitchTabWhileGenerating),
+    overlayOptimizeAnchorEnabled: config.overlayOptimizeAnchorEnabled !== false,
     enableCombinedTitle: titleEnabled,
     titleEnabled,
     titleEnableCli: config.titleEnableCli !== false,
     titleModel: String(config.titleModel || DEFAULT_TITLE_MODEL),
     titleAllowPbtxtFallback: config.titleAllowPbtxtFallback !== false,
+    optimizeWithContext: config.optimizeWithContext !== false,
+    optimizeModel: String(config.optimizeModel || ''),
     defaultTitleModel: DEFAULT_TITLE_MODEL,
     model: String(config.model),
     suggestionCount: Number(config.suggestionCount),

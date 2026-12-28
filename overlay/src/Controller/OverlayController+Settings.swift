@@ -256,6 +256,8 @@ final class ShortcutRecorderButton: NSView {
 private struct OverlaySettingsSnapshot {
     var language: String
     var model: String
+    var optimizeModel: String
+    var optimizeWithContext: Bool
     var suggestionCount: Int
     var enableApp: Bool
     var enableCli: Bool
@@ -264,6 +266,7 @@ private struct OverlaySettingsSnapshot {
     var overlayGlassEnabled: Bool
     var overlaySyncFocusedConversation: Bool
     var overlaySwitchTabWhileGenerating: Bool
+    var overlayOptimizeAnchorEnabled: Bool
     var overlayOpacity: Double
     var overlayScale: Double
     var overlayShortcuts: OverlayShortcutConfig
@@ -277,6 +280,9 @@ extension OverlayController {
         FloatingTooltipPresenter.shared.hide()
         let entering = !showingSettings
         if entering {
+            if showingOptimize {
+                setShowingOptimize(false)
+            }
             if windowState.compactMode {
                 windowState.compactMode = false
                 saveWindowState()
@@ -404,6 +410,8 @@ extension OverlayController {
         }
         let language = I18n.normalizeLanguageSetting(raw["language"] as? String) ?? currentLanguage
         let model = ((raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? currentModel
+        let optModel = ((raw["optimizeModel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? optimizeModel
+        let optWithCtx = (raw["optimizeWithContext"] as? Bool) ?? optimizeWithContext
         let rawCount = (raw["suggestionCount"] as? Int) ?? 3
         let suggestionCount = max(1, min(3, rawCount))
         let hasAnyClientField = (raw["enableApp"] != nil)
@@ -425,6 +433,7 @@ extension OverlayController {
         let glass = (raw["overlayGlassEnabled"] as? Bool) ?? overlayGlassEnabled
         let syncFocused = (raw["overlaySyncFocusedConversation"] as? Bool) ?? overlaySyncFocusedConversation
         let switchTabWhileGen = (raw["overlaySwitchTabWhileGenerating"] as? Bool) ?? overlaySwitchTabWhileGenerating
+        let optAnchor = (raw["overlayOptimizeAnchorEnabled"] as? Bool) ?? overlayOptimizeAnchorEnabled
         let rawOpacity = (raw["overlayOpacity"] as? Double)
             ?? (raw["overlayOpacity"] as? Int).map { Double($0) }
             ?? Double(overlayOpacity)
@@ -437,6 +446,8 @@ extension OverlayController {
         return OverlaySettingsSnapshot(
             language: language,
             model: model,
+            optimizeModel: optModel,
+            optimizeWithContext: optWithCtx,
             suggestionCount: suggestionCount,
             enableApp: resolvedClients.app,
             enableCli: resolvedClients.cli,
@@ -445,6 +456,7 @@ extension OverlayController {
             overlayGlassEnabled: glass,
             overlaySyncFocusedConversation: syncFocused,
             overlaySwitchTabWhileGenerating: switchTabWhileGen,
+            overlayOptimizeAnchorEnabled: optAnchor,
             overlayOpacity: opacity,
             overlayScale: scale,
             overlayShortcuts: shortcuts
@@ -678,6 +690,21 @@ extension OverlayController {
         let languageRow = makeSettingsLanguageRow(selectedLanguage: snapshot.language)
         let countRow = makeSettingsCountRow(selectedCount: snapshot.suggestionCount)
         let modelRow = makeSettingsModelRow(selectedModel: snapshot.model)
+        let optimizeModelRow = makeSettingsOptimizeModelRow(selectedModel: snapshot.optimizeModel)
+        let optimizeWithContextRawRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.optimizeWithContext"),
+            isOn: snapshot.optimizeWithContext,
+            action: #selector(handleSettingOptimizeWithContextChanged(_:))
+        )
+        let optimizeWithContextRow = HoverTooltipContainerView(contentView: optimizeWithContextRawRow)
+        optimizeWithContextRow.tooltipText = L("overlay.settings.optimizeWithContextTip")
+        let optimizeAnchorRawRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.optimizeAnchor"),
+            isOn: snapshot.overlayOptimizeAnchorEnabled,
+            action: #selector(handleSettingOptimizeAnchorChanged(_:))
+        )
+        let optimizeAnchorRow = HoverTooltipContainerView(contentView: optimizeAnchorRawRow)
+        optimizeAnchorRow.tooltipText = L("overlay.settings.optimizeAnchorTip")
         let enableAppRow = makeSettingsSwitchRow(
             title: L("overlay.settings.enableApp"),
             isOn: snapshot.enableApp,
@@ -723,8 +750,8 @@ extension OverlayController {
         let clearAllRow = makeSettingsClearAllDataRow()
 
         if isHorizontal {
-            // 横向模式下采用左右双列均衡排布（左列语言/条数/模型/刷新/APP/CLI，右列 IDE/同步会话/加载中切 Tab/磨砂/透明度/缩放），底部追加数据管理整行
-            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, refreshRow, enableAppRow, enableCliRow])
+            // 横向模式下采用左右双列均衡排布（左列语言/条数/预测模型/优化模型/刷新/APP/CLI，右列 IDE/优化上下文/同步会话/加载中切 Tab/磨砂/透明度/缩放），底部追加数据管理整行
+            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, optimizeModelRow, refreshRow, enableAppRow, enableCliRow])
             leftCol.orientation = .vertical
             leftCol.alignment = .leading
             leftCol.spacing = OverlayScale.s(8)
@@ -739,10 +766,10 @@ extension OverlayController {
             colDivider.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 colDivider.widthAnchor.constraint(equalToConstant: 1),
-                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(156)),
+                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(208)),
             ])
 
-            let rightCol = NSStackView(views: [enableIdeRow, syncConvRow, switchTabOnGenRow, glassRow, opacityRow, scaleRow])
+            let rightCol = NSStackView(views: [enableIdeRow, optimizeWithContextRow, optimizeAnchorRow, syncConvRow, switchTabOnGenRow, glassRow, opacityRow, scaleRow])
             rightCol.orientation = .vertical
             rightCol.alignment = .leading
             rightCol.spacing = OverlayScale.s(8)
@@ -824,6 +851,9 @@ extension OverlayController {
                 groupPredictLabel,
                 countRow,
                 modelRow,
+                optimizeModelRow,
+                optimizeWithContextRow,
+                optimizeAnchorRow,
                 enableAppRow,
                 enableCliRow,
                 enableIdeRow,
@@ -1043,6 +1073,40 @@ extension OverlayController {
         popup.target = self
         popup.action = #selector(handleSettingModelChanged(_:))
         return makeSettingsRow(title: L("overlay.settings.model"), control: popup)
+    }
+
+    /// 创建提示词优化模型下拉选择行（首项为「跟随预测模型」，支持独立指定或保留自定义模型 ID）
+    /// - Parameter selectedModel: 当前生效的优化模型标识（空串表示跟随预测模型）
+    /// - Returns: 完整设置行
+    private func makeSettingsOptimizeModelRow(selectedModel: String) -> NSStackView {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = OverlayScale.controlSize()
+        popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(212)).isActive = true
+
+        popup.addItem(withTitle: L("overlay.settings.optimizeModelFollow"))
+        popup.lastItem?.representedObject = ""
+        var found = selectedModel.isEmpty
+        if found {
+            popup.select(popup.lastItem)
+        }
+        for item in I18n.shared.availableModelOptions() {
+            popup.addItem(withTitle: item.label)
+            popup.lastItem?.representedObject = item.id
+            if !selectedModel.isEmpty && item.id == selectedModel {
+                popup.select(popup.lastItem)
+                found = true
+            }
+        }
+        if !found {
+            popup.addItem(withTitle: selectedModel)
+            popup.lastItem?.representedObject = selectedModel
+            popup.select(popup.lastItem)
+        }
+        popup.target = self
+        popup.action = #selector(handleSettingOptimizeModelChanged(_:))
+        return makeSettingsRow(title: L("overlay.settings.optimizeModel"), control: popup)
     }
 
     /// 创建建议条数分段选择行（1 / 2 / 3 条）
@@ -1447,7 +1511,7 @@ extension OverlayController {
     /// （正常切换与全关拒绝后从磁盘回同步分支均经此出口，防止残留隐藏热键或误弹状态气泡）
     /// - Parameter prevShowTabs: 变更前是否显示 Tab 栏
     private func syncAfterClientSwitchesUpdated(prevShowTabs: Bool) {
-        hotkeyManager?.updateEnabledKeys(Set(visibleShortcutKeys))
+        hotkeyManager?.updateEnabledKeys(activeHotkeyKeys)
         let enabledSet = Set(enabledClientTabs)
         unreadTabs = unreadTabs.intersection(enabledSet)
         if !enabledSet.contains(activeClientTab) {
@@ -1584,6 +1648,36 @@ extension OverlayController {
         let enabled = (sender.state == .on)
         overlaySwitchTabWhileGenerating = enabled
         updateConfigValues(["overlaySwitchTabWhileGenerating": enabled])
+    }
+
+    /// 响应「优化结合会话上下文」开关切换
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingOptimizeWithContextChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        optimizeWithContext = enabled
+        updateConfigValues(["optimizeWithContext": enabled])
+    }
+
+    /// 响应「输入框跟随优化图标」开关切换并同步顶栏开关、热键启用态与浮标显隐
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingOptimizeAnchorChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        overlayOptimizeAnchorEnabled = enabled
+        hotkeyManager?.updateEnabledKeys(activeHotkeyKeys)
+        updateConfigValues(["overlayOptimizeAnchorEnabled": enabled])
+        if !enabled && showingOptimize {
+            setShowingOptimize(false)
+        }
+        syncOptimizeAnchorVisibility(forceRescan: enabled)
+    }
+
+    /// 响应「优化模型」下拉变更（空串表示跟随预测模型）
+    /// - Parameter sender: 下拉控件
+    @objc private func handleSettingOptimizeModelChanged(_ sender: NSPopUpButton) {
+        let modelId = (sender.selectedItem?.representedObject as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        optimizeModel = modelId
+        updateConfigValues(["optimizeModel": modelId])
     }
 
     /// 响应「实时磨砂玻璃」开关切换并立即刷新玻璃底层显隐

@@ -4,10 +4,12 @@ import Foundation
 
 // MARK: - 悬浮窗全局快捷键定义与解析模型
 
-/// 悬浮窗支持配置的 15 项全局快捷键动作键名（与 config.json 的 overlayShortcuts 一一对应）
+/// 悬浮窗支持配置的 18 项全局快捷键动作键名（与 config.json 的 overlayShortcuts 一一对应）
 enum ShortcutActionKey: String, CaseIterable {
     case fillSuggestion
     case sendSuggestion
+    case optimizePrompt
+    case toggleOptimizePrompt
     case tabApp
     case tabCli
     case tabIde
@@ -20,6 +22,7 @@ enum ShortcutActionKey: String, CaseIterable {
     case toggleHorizontalLayout
     case cycleAppearanceMode
     case toggleAlwaysVisible
+    case toggleSettings
     case toggleCollapsed
 
     /// 是否为「仅配置修饰键前缀、自动搭配数字 1/2/3」的动作
@@ -37,6 +40,8 @@ enum ShortcutActionKey: String, CaseIterable {
         switch self {
         case .fillSuggestion: return "rcmd"
         case .sendSuggestion: return "rcmd+ropt"
+        case .optimizePrompt: return "rcmd+e"
+        case .toggleOptimizePrompt: return "rcmd+o"
         case .tabApp: return "rcmd+a"
         case .tabCli: return "rcmd+c"
         case .tabIde: return "rcmd+i"
@@ -49,6 +54,7 @@ enum ShortcutActionKey: String, CaseIterable {
         case .toggleHorizontalLayout: return "rcmd+l"
         case .cycleAppearanceMode: return "rcmd+d"
         case .toggleAlwaysVisible: return "rcmd+t"
+        case .toggleSettings: return "rcmd+comma"
         case .toggleCollapsed: return "rcmd+h"
         }
     }
@@ -534,6 +540,12 @@ final class GlobalHotkeyManager {
         case fillSuggestion(Int)
         /// 填入并直接发送指定 0 起始下标建议
         case sendSuggestion(Int)
+        /// 优化当前输入框中的提示词
+        case optimizePrompt
+        /// 开启或关闭提示词优化功能总开关
+        case toggleOptimizePrompt
+        /// 在优化视图中还原原始提示词草稿（上下文热键，仅优化视图激活时生效）
+        case restoreOriginalPrompt
         /// 切换并显示指定客户端来源 Tab
         case selectClientTab(ClientFilterTab)
         /// 强制重新生成当前会话建议
@@ -556,6 +568,8 @@ final class GlobalHotkeyManager {
         case cycleAppearanceMode
         /// 切换全局置顶图钉
         case toggleAlwaysVisible
+        /// 打开或关闭悬浮窗设置页
+        case toggleSettings
     }
 
     /// 已编译的单条运行时匹配规则（按 keyCode 分桶并按精确度降序排序）
@@ -570,12 +584,18 @@ final class GlobalHotkeyManager {
     private let onTrigger: (Action) -> Void
     private var currentConfig: OverlayShortcutConfig = .defaults
     private var enabledKeys: Set<ShortcutActionKey> = Set(ShortcutActionKey.allCases)
+    /// 当前是否处于「提示词优化」临时视图（仅此时激活上下文热键如 右⌘Z 还原原文）
+    private var isOptimizeViewActive: Bool = false
     private var rulesByKeyCode: [Int64: [CompiledRule]] = [:]
 
     /// 快捷键录制期间设为 true，临时放行全部按键避免误触发已绑定动作
     var isSuspended: Bool = false
     /// 快捷键录制回调：非 nil 时在事件流首层截获并吞掉 .keyDown，传回精确键码与设备级修饰键位掩码
     var onRecordKeyDown: ((Int64, UInt64) -> Void)?
+    /// 是否在放行普通按键时触发轻量观察回调（仅 Antigravity 前台且启用跟随浮标时开启，切走零开销）
+    var shouldNotifyPassthroughKeyDown: Bool = false
+    /// 普通按键放行后的只读观察回调（用于驱动输入框跟随图标在按键瞬间即时跟手移动）
+    var onPassthroughKeyDown: (() -> Void)?
 
     /// 当前 CGEventTap 是否已成功创建并启用
     var isRegistered: Bool {
@@ -607,6 +627,14 @@ final class GlobalHotkeyManager {
     func updateEnabledKeys(_ enabledKeys: Set<ShortcutActionKey>) {
         guard enabledKeys != self.enabledKeys else { return }
         self.enabledKeys = enabledKeys
+        rebuildRules()
+    }
+
+    /// 同步提示词优化视图是否处于激活态（仅激活态时拦截上下文热键 右⌘Z 还原原文，退出后立即放行）
+    /// - Parameter active: 优化视图是否激活
+    func setOptimizeViewActive(_ active: Bool) {
+        guard active != self.isOptimizeViewActive else { return }
+        self.isOptimizeViewActive = active
         rebuildRules()
     }
 
@@ -646,6 +674,8 @@ final class GlobalHotkeyManager {
         }
 
         let singleActions: [(ShortcutActionKey, Action)] = [
+            (.optimizePrompt, .optimizePrompt),
+            (.toggleOptimizePrompt, .toggleOptimizePrompt),
             (.tabApp, .selectClientTab(.app)),
             (.tabCli, .selectClientTab(.cli)),
             (.tabIde, .selectClientTab(.ide)),
@@ -658,6 +688,7 @@ final class GlobalHotkeyManager {
             (.toggleHorizontalLayout, .toggleHorizontalLayout),
             (.cycleAppearanceMode, .cycleAppearanceMode),
             (.toggleAlwaysVisible, .toggleAlwaysVisible),
+            (.toggleSettings, .toggleSettings),
             (.toggleCollapsed, .toggleCollapsed),
         ]
         for (key, action) in singleActions {
@@ -665,6 +696,13 @@ final class GlobalHotkeyManager {
             if let binding = config.binding(for: key), let code = binding.keyCode {
                 appendRule(keyCode: code, binding: binding, action: action)
             }
+        }
+
+        // 仅在提示词优化视图激活期间注册上下文热键：右⌘Z 还原原文（不与系统左 ⌘Z 冲突）
+        if isOptimizeViewActive,
+           let restoreBinding = ShortcutBinding.parse("rcmd+z"),
+           let zCode = restoreBinding.keyCode {
+            appendRule(keyCode: zCode, binding: restoreBinding, action: .restoreOriginalPrompt)
         }
 
         // 同一键码下按修饰键精确度降序排序，确保更具体的组合优先命中
@@ -755,11 +793,21 @@ final class GlobalHotkeyManager {
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         guard let candidates = manager.rulesByKeyCode[keyCode], !candidates.isEmpty else {
+            if manager.shouldNotifyPassthroughKeyDown, let observer = manager.onPassthroughKeyDown {
+                DispatchQueue.main.async {
+                    observer()
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 
         let flags = event.flags
         guard let matched = candidates.first(where: { $0.binding.matches(flags: flags) }) else {
+            if manager.shouldNotifyPassthroughKeyDown, let observer = manager.onPassthroughKeyDown {
+                DispatchQueue.main.async {
+                    observer()
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 

@@ -558,3 +558,698 @@ export function getTmuxEnvironmentStatus(env = process.env) {
     allowedCommands: Array.from(getAllowedTmuxCommands(env)),
   };
 }
+
+/** 盒绘或分隔水平边框线判定正则（去除空白后全由水平线/拐角字符构成且至少 4 个字符） */
+const TMUX_HORIZONTAL_BORDER_PATTERN = /^[\u2500-\u257F\-_=~]{4,}$/;
+
+/** 常见 CLI 输入提示符前缀（如 > / ❯ / › / »） */
+const TMUX_PROMPT_PREFIX_PATTERN = /^\s*([>❯›»])(?:\s+(.*)|\s*)$/;
+
+/** 明显属于输入框占位符或底部快捷键提示条的文案模式 */
+const TMUX_UI_HINT_PATTERNS = [
+  /^(?:type|enter)\s+(?:a\s+|your\s+)?(?:message|prompt|question)\b/i,
+  /^ask\s+(?:anything|a\s+follow-?up|me\s+anything)\b/i,
+  /^(?:press\s+)?enter\s+to\s+send\b/i,
+  /^(?:shift\+enter|ctrl\+[a-z]|esc\s+to\s+cancel|\?\s+for\s+(?:shortcuts|help))/i,
+  /^(?:请输入|输入你的|按\s*enter\s*发送|按回车发送)/i,
+];
+
+/**
+ * 判断一行终端抓屏文本是否为水平边框或分隔线。
+ * @param {string} line 原始单行文本
+ * @returns {boolean} 是水平边框线返回 true
+ */
+function isHorizontalBorderLine(line) {
+  const compact = String(line || '').replace(/\s+/g, '');
+  return TMUX_HORIZONTAL_BORDER_PATTERN.test(compact);
+}
+
+/**
+ * 剥离单行文本左右两侧可能存在的盒绘竖边框（│ / ┃ / ║）。
+ * @param {string} line 原始单行文本
+ * @returns {{ text: string, hasBorder: boolean }} 剥离后的文本与是否包含竖边框
+ */
+function stripBoxSideBorders(line) {
+  const raw = String(line || '');
+  const trimmedEnd = raw.replace(/\s+$/, '');
+  const leftMatch = /^\s*[│┃║]\s?/.exec(trimmedEnd);
+  const rightMatch = /\s?[│┃║]$/.exec(trimmedEnd);
+  if (!leftMatch && !rightMatch) {
+    return { text: trimmedEnd, hasBorder: false };
+  }
+  let inner = trimmedEnd;
+  if (leftMatch) {
+    inner = inner.slice(leftMatch[0].length);
+  }
+  if (rightMatch) {
+    inner = inner.replace(/\s?[│┃║]$/, '');
+  }
+  return { text: inner.replace(/\s+$/, ''), hasBorder: true };
+}
+
+/**
+ * 尝试剥离行首的 CLI 输入提示符前缀（如 `> `、`❯ `、`› `）。
+ * @param {string} line 原始单行文本
+ * @returns {{ matched: boolean, content: string }} 匹配状态与去除前缀后的正文
+ */
+function stripPromptPrefix(line) {
+  const raw = String(line || '');
+  const m = TMUX_PROMPT_PREFIX_PATTERN.exec(raw);
+  if (!m) {
+    return { matched: false, content: raw };
+  }
+  return { matched: true, content: String(m[2] || '').replace(/\s+$/, '') };
+}
+
+/**
+ * 判断文本是否明显属于空输入框占位符或底部快捷键提示栏，避免误当作用户草稿。
+ * @param {string} text 待判断文本
+ * @returns {boolean} 命中占位符或状态提示模式返回 true
+ */
+function isLikelyUiHintLine(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) {
+    return false;
+  }
+  return TMUX_UI_HINT_PATTERNS.some(
+    /**
+     * 逐条匹配内置占位符与状态栏正则。
+     * @param {RegExp} pattern 提示文案正则
+     * @returns {boolean} 命中返回 true
+     */
+    (pattern) => pattern.test(trimmed),
+  );
+}
+
+/**
+ * 从 `tmux capture-pane -p -J` 的抓屏输出中精准提取当前 CLI 输入框内的草稿文本。
+ * 仅当光标位于可识别的盒绘输入框或提示符输入区时才提取，绝不把上方历史对话或 AI 回复误抓为草稿。
+ * @param {string} captureText `tmux capture-pane -p -J` 输出文本
+ * @param {{ cursorX?: number, cursorY?: number }} [options={}] 可选光标坐标元数据
+ * @returns {{ text: string, lineCount: number }} 提取到的草稿正文与逻辑行数
+ */
+export function extractPromptDraftFromTmuxCapture(captureText, options = {}) {
+  const raw = typeof captureText === 'string' ? captureText : '';
+  if (!raw.trim()) {
+    return { text: '', lineCount: 0 };
+  }
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  let anchorIndex = -1;
+  if (Number.isInteger(options.cursorY) && options.cursorY >= 0 && options.cursorY < lines.length) {
+    anchorIndex = options.cursorY;
+  } else {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].trim()) {
+        anchorIndex = i;
+        break;
+      }
+    }
+  }
+  if (anchorIndex < 0) {
+    return { text: '', lineCount: 0 };
+  }
+
+  /**
+   * 规整提取出的多行草稿：去掉首尾空白行并过滤纯占位符/底部状态提示。
+   * @param {string[]} rawLines 候选文本行数组
+   * @returns {{ text: string, lineCount: number }} 规范化后的草稿文本与行数
+   */
+  const finalizeExtractedLines = (rawLines) => {
+    const cleaned = rawLines.map(
+      /**
+       * 去除行尾多余空白，保留行首有意义缩进。
+       * @param {string} item 单行文本
+       * @returns {string} 处理后的单行文本
+       */
+      (item) => String(item || '').replace(/\s+$/, ''),
+    );
+    while (cleaned.length > 0 && !cleaned[0].trim()) {
+      cleaned.shift();
+    }
+    while (cleaned.length > 0 && !cleaned[cleaned.length - 1].trim()) {
+      cleaned.pop();
+    }
+    if (cleaned.length === 0) {
+      return { text: '', lineCount: 0 };
+    }
+    if (cleaned.length === 1 && isLikelyUiHintLine(cleaned[0])) {
+      return { text: '', lineCount: 0 };
+    }
+    const joined = cleaned.join('\n').trim();
+    if (!joined || isLikelyUiHintLine(joined)) {
+      return { text: '', lineCount: 0 };
+    }
+    return { text: joined, lineCount: cleaned.length };
+  };
+
+  // 1) 优先识别盒绘边框输入框（常见于 TUI / agy CLI 底部输入区）
+  let topBorderIdx = -1;
+  const maxBoxLookback = Math.max(0, anchorIndex - 12);
+  for (let i = anchorIndex - 1; i >= maxBoxLookback; i -= 1) {
+    if (isHorizontalBorderLine(lines[i])) {
+      topBorderIdx = i;
+      break;
+    }
+  }
+  if (topBorderIdx >= 0 && !isHorizontalBorderLine(lines[anchorIndex])) {
+    let bottomBorderIdx = -1;
+    const maxBoxLookahead = Math.min(lines.length - 1, anchorIndex + 10);
+    for (let i = anchorIndex + 1; i <= maxBoxLookahead; i += 1) {
+      if (isHorizontalBorderLine(lines[i])) {
+        bottomBorderIdx = i;
+        break;
+      }
+    }
+    const anchorStripped = stripBoxSideBorders(lines[anchorIndex]);
+    if (bottomBorderIdx > topBorderIdx || anchorStripped.hasBorder) {
+      const endIdx = bottomBorderIdx > topBorderIdx ? bottomBorderIdx - 1 : anchorIndex;
+      const boxLines = [];
+      let strippedFirstPrompt = false;
+      for (let i = topBorderIdx + 1; i <= endIdx; i += 1) {
+        const inner = stripBoxSideBorders(lines[i]).text;
+        if (!strippedFirstPrompt && inner.trim()) {
+          const promptRes = stripPromptPrefix(inner);
+          strippedFirstPrompt = true;
+          boxLines.push(promptRes.matched ? promptRes.content : inner.replace(/^\s+/, ''));
+        } else {
+          boxLines.push(inner.replace(/^\s{1,2}/, ''));
+        }
+      }
+      return finalizeExtractedLines(boxLines);
+    }
+  }
+
+  // 2) 回退识别无边框提示符输入行（如 `> 草稿`、`❯ 草稿` 及紧随续行）
+  let promptIdx = -1;
+  const maxPromptLookback = Math.max(0, anchorIndex - 12);
+  for (let i = anchorIndex; i >= maxPromptLookback; i -= 1) {
+    const line = lines[i];
+    if (isHorizontalBorderLine(line)) {
+      break;
+    }
+    if (i < anchorIndex && !line.trim()) {
+      break;
+    }
+    const stripped = stripBoxSideBorders(line).text;
+    if (stripPromptPrefix(stripped).matched) {
+      promptIdx = i;
+      break;
+    }
+  }
+
+  if (promptIdx >= 0) {
+    const collected = [];
+    const first = stripPromptPrefix(stripBoxSideBorders(lines[promptIdx]).text);
+    collected.push(first.content);
+    const maxForward = Math.min(lines.length - 1, Math.max(anchorIndex, promptIdx) + 8);
+    for (let i = promptIdx + 1; i <= maxForward; i += 1) {
+      const line = lines[i];
+      if (!line.trim() || isHorizontalBorderLine(line)) {
+        break;
+      }
+      const stripped = stripBoxSideBorders(line).text;
+      if (stripPromptPrefix(stripped).matched || isLikelyUiHintLine(stripped)) {
+        break;
+      }
+      collected.push(stripped.replace(/^\s{1,2}/, ''));
+    }
+    return finalizeExtractedLines(collected);
+  }
+
+  return { text: '', lineCount: 0 };
+}
+
+/**
+ * 扫描当前 tmux 服务器中所有存活且前台进程命中安全白名单的 pane，按活跃度与工作区匹配度返回最佳目标。
+ * @param {{ socket?: string, preferredPane?: string, preferredCwd?: string, env?: NodeJS.ProcessEnv, locale?: string, tmuxBin?: string, runner?: typeof defaultSyncRunner }} [options={}] 扫描选项
+ * @returns {{ ok: boolean, pane: string, socket: string, currentCommand: string, cwd: string, reason?: string, detail?: string }} 定位结果
+ */
+export function findActiveAllowedTmuxPane(options = {}) {
+  const env = options.env || process.env;
+  const localeOpts = { locale: options.locale, env };
+  const tmuxBin = options.tmuxBin || findTmuxBinary(env);
+  if (!tmuxBin) {
+    return {
+      ok: false,
+      pane: '',
+      socket: '',
+      currentCommand: '',
+      cwd: '',
+      reason: 'tmux_not_found',
+      detail: t('cli.tmux.notFound', undefined, localeOpts),
+    };
+  }
+  const socket = parseTmuxSocket(options.socket || env?.TMUX || '');
+  const runner = options.runner || defaultSyncRunner;
+  const args = withTmuxSocket(socket, [
+    'list-panes',
+    '-a',
+    '-F',
+    '#{pane_id}\t#{pane_active}\t#{window_active}\t#{session_attached}\t#{pane_dead}\t#{pane_current_command}\t#{pane_current_path}',
+  ]);
+  const res = runner(tmuxBin, args, { env, timeoutMs: 3000 });
+  if (res.error || res.status !== 0) {
+    return {
+      ok: false,
+      pane: '',
+      socket,
+      currentCommand: '',
+      cwd: '',
+      reason: 'no_allowed_pane',
+      detail: (res.stderr || res.error?.message || t('cli.tmux.noAllowedPane', undefined, localeOpts)).trim(),
+    };
+  }
+
+  const allowedSet = getAllowedTmuxCommands(env);
+  const preferredPane = typeof options.preferredPane === 'string' ? options.preferredPane.trim() : '';
+  const preferredCwd = typeof options.preferredCwd === 'string' ? options.preferredCwd.trim() : '';
+  const candidates = [];
+
+  for (const rawLine of String(res.stdout || '').split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      continue;
+    }
+    const [paneId = '', paneActive = '0', winActive = '0', attached = '0', deadFlag = '1', rawCmd = '', rawPath = ''] = rawLine.split('\t');
+    const pane = paneId.trim();
+    const dead = deadFlag.trim() !== '0';
+    const currentCommand = rawCmd.trim();
+    const paneCwd = rawPath.trim();
+    if (dead || !isValidTmuxPane(pane) || !isAllowedTmuxCommand(currentCommand, allowedSet)) {
+      continue;
+    }
+    let score = 0;
+    if (preferredPane && pane === preferredPane) {
+      score += 1000;
+    }
+    if (attached.trim() !== '0') {
+      score += 100;
+    }
+    if (winActive.trim() === '1') {
+      score += 50;
+    }
+    if (paneActive.trim() === '1') {
+      score += 25;
+    }
+    if (preferredCwd && paneCwd && (paneCwd === preferredCwd || paneCwd.startsWith(`${preferredCwd}/`) || preferredCwd.startsWith(`${paneCwd}/`))) {
+      score += 15;
+    }
+    candidates.push({ pane, currentCommand, cwd: paneCwd, score });
+  }
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      pane: '',
+      socket,
+      currentCommand: '',
+      cwd: '',
+      reason: 'no_allowed_pane',
+      detail: t('cli.tmux.noAllowedPane', undefined, localeOpts),
+    };
+  }
+
+  candidates.sort(
+    /**
+     * 按综合匹配分降序排序，优先选中当前附着且激活的白名单 pane。
+     * @param {{ score: number }} a 候选项 A
+     * @param {{ score: number }} b 候选项 B
+     * @returns {number} 排序差值
+     */
+    (a, b) => b.score - a.score,
+  );
+  const best = candidates[0];
+  return {
+    ok: true,
+    pane: best.pane,
+    socket,
+    currentCommand: best.currentCommand,
+    cwd: best.cwd,
+  };
+}
+
+/**
+ * 安全读取指定或当前活跃白名单 tmux pane 中正在编辑的提示词输入行。
+ * @param {{ pane?: string, socket?: string, preferredCwd?: string, forcePane?: boolean, env?: NodeJS.ProcessEnv, locale?: string, tmuxBin?: string, runner?: typeof defaultSyncRunner }} [options={}] 读取选项
+ * @returns {{ ok: boolean, source: 'tmux_input', text: string, lineCount: number, pane: string, socket: string, currentCommand: string, cwd: string, reason?: string, detail?: string }} 读取结果
+ */
+export function readPromptFromTmuxPane(options = {}) {
+  const env = options.env || process.env;
+  const localeOpts = { locale: options.locale, env };
+  const tmuxBin = options.tmuxBin || findTmuxBinary(env);
+  const runner = options.runner || defaultSyncRunner;
+  const forcePane = Boolean(options.forcePane);
+  let socket = parseTmuxSocket(options.socket || env?.TMUX || '');
+
+  if (!tmuxBin) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane: '',
+      socket,
+      currentCommand: '',
+      cwd: '',
+      reason: 'tmux_not_found',
+      detail: t('cli.tmux.notFound', undefined, localeOpts),
+    };
+  }
+
+  let pane = typeof options.pane === 'string' ? options.pane.trim() : '';
+  if (pane) {
+    const inspect = inspectTmuxPane({ pane, socket, env, locale: options.locale, tmuxBin, runner });
+    if (!inspect.ok) {
+      return {
+        ok: false,
+        source: 'tmux_input',
+        text: '',
+        lineCount: 0,
+        pane,
+        socket,
+        currentCommand: inspect.currentCommand,
+        cwd: '',
+        reason: inspect.reason,
+        detail: inspect.detail,
+      };
+    }
+    if (!forcePane && !inspect.allowed) {
+      return {
+        ok: false,
+        source: 'tmux_input',
+        text: '',
+        lineCount: 0,
+        pane,
+        socket,
+        currentCommand: inspect.currentCommand,
+        cwd: '',
+        reason: 'unsafe_pane_command',
+        detail: inspect.detail,
+      };
+    }
+  } else {
+    const envPane = isValidTmuxPane(env?.TMUX_PANE) ? String(env.TMUX_PANE).trim() : '';
+    const found = findActiveAllowedTmuxPane({
+      socket,
+      preferredPane: envPane,
+      preferredCwd: options.preferredCwd,
+      env,
+      locale: options.locale,
+      tmuxBin,
+      runner,
+    });
+    if (!found.ok) {
+      return {
+        ok: false,
+        source: 'tmux_input',
+        text: '',
+        lineCount: 0,
+        pane: '',
+        socket: found.socket || socket,
+        currentCommand: '',
+        cwd: '',
+        reason: found.reason,
+        detail: found.detail,
+      };
+    }
+    pane = found.pane;
+    socket = found.socket || socket;
+  }
+
+  const metaArgs = withTmuxSocket(socket, [
+    'display-message',
+    '-p',
+    '-t',
+    pane,
+    '#{pane_dead}\t#{pane_current_command}\t#{cursor_x}\t#{cursor_y}\t#{pane_in_mode}\t#{pane_current_path}',
+  ]);
+  const metaRes = runner(tmuxBin, metaArgs, { env, timeoutMs: 3000 });
+  if (metaRes.error || metaRes.status !== 0) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand: '',
+      cwd: '',
+      reason: 'pane_unavailable',
+      detail: (metaRes.stderr || metaRes.error?.message || t('cli.tmux.paneUnavailable', undefined, localeOpts)).trim(),
+    };
+  }
+  const metaLine = String(metaRes.stdout || '').split(/\r?\n/)[0] || '';
+  const [deadFlag = '1', rawCmd = '', rawCursorX = '', rawCursorY = '', inModeFlag = '0', rawPath = ''] = metaLine.split('\t');
+  const dead = deadFlag.trim() !== '0';
+  const currentCommand = rawCmd.trim();
+  const cwd = rawPath.trim();
+  if (dead) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand,
+      cwd,
+      reason: 'pane_dead',
+      detail: t('cli.tmux.paneDead', { pane }, localeOpts),
+    };
+  }
+  if (!forcePane && !isAllowedTmuxCommand(currentCommand, getAllowedTmuxCommands(env))) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand,
+      cwd,
+      reason: 'unsafe_pane_command',
+      detail: t('cli.tmux.unsafeCommand', { pane, command: currentCommand || 'unknown' }, localeOpts),
+    };
+  }
+  if (inModeFlag.trim() === '1') {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand,
+      cwd,
+      reason: 'in_copy_mode',
+      detail: t('cli.tmux.inCopyMode', { pane }, localeOpts),
+    };
+  }
+
+  const captureArgs = withTmuxSocket(socket, ['capture-pane', '-p', '-J', '-t', pane]);
+  const captureRes = runner(tmuxBin, captureArgs, { env, timeoutMs: 3000 });
+  if (captureRes.error || captureRes.status !== 0) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand,
+      cwd,
+      reason: 'capture_failed',
+      detail: (captureRes.stderr || captureRes.error?.message || t('cli.tmux.captureFailed', undefined, localeOpts)).trim(),
+    };
+  }
+
+  const cursorX = Number.parseInt(rawCursorX.trim(), 10);
+  const cursorY = Number.parseInt(rawCursorY.trim(), 10);
+  const extracted = extractPromptDraftFromTmuxCapture(captureRes.stdout, {
+    cursorX: Number.isNaN(cursorX) ? undefined : cursorX,
+    cursorY: Number.isNaN(cursorY) ? undefined : cursorY,
+  });
+  if (!extracted.text) {
+    return {
+      ok: false,
+      source: 'tmux_input',
+      text: '',
+      lineCount: 0,
+      pane,
+      socket,
+      currentCommand,
+      cwd,
+      reason: 'empty_prompt',
+      detail: t('cli.tmux.emptyPrompt', { pane }, localeOpts),
+    };
+  }
+
+  return {
+    ok: true,
+    source: 'tmux_input',
+    text: extracted.text,
+    lineCount: extracted.lineCount,
+    pane,
+    socket,
+    currentCommand,
+    cwd,
+  };
+}
+
+/**
+ * 先安全清空目标 tmux pane 当前输入行（单行发 C-e C-u，多行按原行数逐行清理），再通过 Bracketed Paste 填入替换文本。
+ * @param {string} text 待替换写入的提示词文本
+ * @param {{ pane: string, socket?: string, clearLines?: number, clearDelayMs?: number, send?: boolean, forcePane?: boolean, sendDelayMs?: number, env?: NodeJS.ProcessEnv, locale?: string, tmuxBin?: string, runner?: typeof defaultSyncRunner }} options 替换选项
+ * @returns {{ ok: boolean, injected: boolean, sent: boolean, clearedLines: number, pane: string, currentCommand?: string, reason?: string, detail?: string }} 替换结果
+ */
+export function replacePromptInTmuxPane(text, options) {
+  const env = options?.env || process.env;
+  const localeOpts = { locale: options?.locale, env };
+  const promptText = typeof text === 'string' ? text : '';
+  if (!promptText.trim()) {
+    return {
+      ok: false,
+      injected: false,
+      sent: false,
+      clearedLines: 0,
+      pane: '',
+      reason: 'empty_text',
+      detail: t('cli.tmux.emptyText', undefined, localeOpts),
+    };
+  }
+
+  const pane = typeof options?.pane === 'string' ? options.pane.trim() : '';
+  const socket = typeof options?.socket === 'string' ? options.socket : '';
+  const send = Boolean(options?.send);
+  const forcePane = Boolean(options?.forcePane);
+  const tmuxBin = options?.tmuxBin || findTmuxBinary(env);
+  const runner = options?.runner || defaultSyncRunner;
+  const rawClearLines = options?.clearLines === undefined ? 1 : Number(options.clearLines);
+  const clearLines = Number.isFinite(rawClearLines)
+    ? Math.max(0, Math.min(20, Math.floor(rawClearLines)))
+    : 1;
+
+  const inspect = inspectTmuxPane({ pane, socket, env, locale: options?.locale, tmuxBin, runner });
+  if (!inspect.ok) {
+    return {
+      ok: false,
+      injected: false,
+      sent: false,
+      clearedLines: 0,
+      pane,
+      currentCommand: inspect.currentCommand,
+      reason: inspect.reason,
+      detail: inspect.detail,
+    };
+  }
+  if (!forcePane && !inspect.allowed) {
+    return {
+      ok: false,
+      injected: false,
+      sent: false,
+      clearedLines: 0,
+      pane,
+      currentCommand: inspect.currentCommand,
+      reason: 'unsafe_pane_command',
+      detail: inspect.detail,
+    };
+  }
+
+  // 1) 在写入前按原草稿行数发送 Ctrl+E / Ctrl+U 清空旧输入，避免新旧文本拼接
+  if (clearLines > 0) {
+    const clearKeys = ['C-e', 'C-u'];
+    for (let i = 1; i < clearLines; i += 1) {
+      clearKeys.push('BSpace', 'C-e', 'C-u');
+    }
+    const clearArgs = withTmuxSocket(socket, ['send-keys', '-t', pane, ...clearKeys]);
+    const clearRes = runner(tmuxBin, clearArgs, { env, timeoutMs: 3000 });
+    if (clearRes.error || clearRes.status !== 0) {
+      return {
+        ok: false,
+        injected: false,
+        sent: false,
+        clearedLines: 0,
+        pane,
+        currentCommand: inspect.currentCommand,
+        reason: 'clear_line_failed',
+        detail: (clearRes.stderr || clearRes.error?.message || t('cli.tmux.clearFailed', undefined, localeOpts)).trim(),
+      };
+    }
+    const clearDelayMs = typeof options?.clearDelayMs === 'number' ? options.clearDelayMs : 25;
+    if (clearDelayMs > 0) {
+      sleepSyncMs(clearDelayMs);
+    }
+  }
+
+  // 2) 通过独立临时命名缓冲区 + Bracketed Paste 填入新提示词，避免污染用户 tmux 剪贴板
+  const bufferName = `agy-np-opt-${process.pid}`;
+  const loadArgs = withTmuxSocket(socket, ['load-buffer', '-b', bufferName, '-']);
+  const loadRes = runner(tmuxBin, loadArgs, { input: promptText, env, timeoutMs: 3000 });
+  if (loadRes.error || loadRes.status !== 0) {
+    return {
+      ok: false,
+      injected: false,
+      sent: false,
+      clearedLines: clearLines,
+      pane,
+      currentCommand: inspect.currentCommand,
+      reason: 'load_buffer_failed',
+      detail: (loadRes.stderr || loadRes.error?.message || t('cli.tmux.loadBufferFailed', undefined, localeOpts)).trim(),
+    };
+  }
+
+  const pasteArgs = withTmuxSocket(socket, [
+    'paste-buffer',
+    '-d',
+    '-p',
+    '-b',
+    bufferName,
+    '-t',
+    pane,
+  ]);
+  const pasteRes = runner(tmuxBin, pasteArgs, { env, timeoutMs: 3000 });
+  if (pasteRes.error || pasteRes.status !== 0) {
+    runner(tmuxBin, withTmuxSocket(socket, ['delete-buffer', '-b', bufferName]), { env, timeoutMs: 2000 });
+    return {
+      ok: false,
+      injected: false,
+      sent: false,
+      clearedLines: clearLines,
+      pane,
+      currentCommand: inspect.currentCommand,
+      reason: 'paste_buffer_failed',
+      detail: (pasteRes.stderr || pasteRes.error?.message || t('cli.tmux.pasteBufferFailed', undefined, localeOpts)).trim(),
+    };
+  }
+
+  let sent = false;
+  if (send) {
+    const delayMs = typeof options?.sendDelayMs === 'number' ? options.sendDelayMs : 50;
+    if (delayMs > 0) {
+      sleepSyncMs(delayMs);
+    }
+    const enterArgs = withTmuxSocket(socket, ['send-keys', '-t', pane, 'Enter']);
+    const enterRes = runner(tmuxBin, enterArgs, { env, timeoutMs: 3000 });
+    if (enterRes.error || enterRes.status !== 0) {
+      return {
+        ok: false,
+        injected: true,
+        sent: false,
+        clearedLines: clearLines,
+        pane,
+        currentCommand: inspect.currentCommand,
+        reason: 'send_enter_failed',
+        detail: (enterRes.stderr || enterRes.error?.message || t('cli.tmux.sendEnterFailed', undefined, localeOpts)).trim(),
+      };
+    }
+    sent = true;
+  }
+
+  return {
+    ok: true,
+    injected: true,
+    sent,
+    clearedLines: clearLines,
+    pane,
+    currentCommand: inspect.currentCommand,
+  };
+}

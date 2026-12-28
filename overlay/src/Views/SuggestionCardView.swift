@@ -8,7 +8,10 @@ final class SuggestionCardView: NSView {
     private let item: SuggestionItem
     private let isRecommended: Bool
     private let isGenerating: Bool
+    private let isDisabled: Bool
     private let isUsed: Bool
+    private var isInteractionDisabled: Bool { isGenerating || isDisabled }
+    private var isMutedAppearance: Bool { isUsed || isDisabled || isGenerating }
     private let onFill: (SuggestionItem) -> Void
     private let onSend: (SuggestionItem) -> Void
     private let onCopy: (SuggestionItem) -> Void
@@ -34,6 +37,7 @@ final class SuggestionCardView: NSView {
     ///   - showRecommendedBadge: 是否展示「推荐」胶囊标签（精简模式传 false）
     ///   - compactTitle: 可选精简模式会话标题；传入且无内联提示时显示在标题行末尾，超长尾部省略
     ///   - isGenerating: 是否处于推理中状态；为 true 时将正文区域替换为加载转圈图标并禁用填充、发送与复制
+    ///   - isDisabled: 是否处于禁用置灰态（如完整模式预测新建议期间，保留旧正文但整卡置灰且不可点击/悬停高亮）
     ///   - isUsed: 是否已执行过点击填充、复制或发送操作；为 true 时整张卡片呈现灰色已使用态
     ///   - onExpandCompact: 可选精简模式切回完整模式的回调；传入时在客户端标签前显示展开按钮
     ///   - inlineToast: 显示在该项标题后的内联轻提示文案
@@ -53,6 +57,7 @@ final class SuggestionCardView: NSView {
         showRecommendedBadge: Bool = true,
         compactTitle: String? = nil,
         isGenerating: Bool = false,
+        isDisabled: Bool = false,
         isUsed: Bool = false,
         onExpandCompact: (() -> Void)? = nil,
         inlineToast: String? = nil,
@@ -65,6 +70,7 @@ final class SuggestionCardView: NSView {
         self.item = item
         self.isRecommended = (index == 0)
         self.isGenerating = isGenerating
+        self.isDisabled = isDisabled
         self.isUsed = isUsed
         self.onFill = onFill
         self.onSend = onSend
@@ -79,7 +85,7 @@ final class SuggestionCardView: NSView {
         self.layer?.borderWidth = 1
         let slotNum = index + 1
         let computedToolTip: String
-        if isGenerating {
+        if isGenerating || isDisabled {
             computedToolTip = L("overlay.bubble.generating")
         } else if (0..<3).contains(index) {
             let shortcuts = OverlayShortcutConfig.current
@@ -107,6 +113,9 @@ final class SuggestionCardView: NSView {
             inlineToast: inlineToast,
             inlineToastIsWarning: inlineToastIsWarning
         )
+        if isDisabled {
+            self.alphaValue = 0.58
+        }
         updateBorderAndBackground()
     }
 
@@ -197,7 +206,7 @@ final class SuggestionCardView: NSView {
             metaRow.addArrangedSubview(expandBtn)
         }
 
-        let effectiveAccent = isUsed ? OverviewTheme.usedItemMuted() : accentColor
+        let effectiveAccent = isMutedAppearance ? OverviewTheme.usedItemMuted() : accentColor
         if let badgeText = clientBadgeLabel, !badgeText.isEmpty {
             let clientBadge = PillBadgeView(text: badgeText, tint: effectiveAccent, solid: true)
             clientBadge.setContentHuggingPriority(.required, for: .horizontal)
@@ -224,8 +233,8 @@ final class SuggestionCardView: NSView {
         }
 
         if isRecommended && showRecommendedBadge {
-            // 已使用态统一置灰；未用态暗色用柔和浅绿 #6EE7B7，浅色加深为 #059669 保证描边与文字清晰度
-            let recTint: NSColor = isUsed
+            // 已使用或禁用态统一置灰；未用态暗色用柔和浅绿 #6EE7B7，浅色加深为 #059669 保证描边与文字清晰度
+            let recTint: NSColor = isMutedAppearance
                 ? OverviewTheme.usedItemMuted()
                 : NSColor(name: nil) { appearance in
                     if OverviewTheme.isDark(appearance) {
@@ -298,7 +307,7 @@ final class SuggestionCardView: NSView {
                 string: item.prompt,
                 attributes: [
                     .font: promptFont,
-                    .foregroundColor: isUsed ? OverviewTheme.usedItemText() : OverviewTheme.primaryText(),
+                    .foregroundColor: isMutedAppearance ? OverviewTheme.usedItemText() : OverviewTheme.primaryText(),
                     .paragraphStyle: paragraphStyle,
                 ]
             )
@@ -340,25 +349,25 @@ final class SuggestionCardView: NSView {
         }
         let sendBtn = HoverIconButton(
             symbolName: "arrow.up.circle.fill",
-            tooltip: isGenerating ? L("overlay.bubble.generating") : sendTooltip,
-            tint: isUsed ? OverviewTheme.usedItemMuted() : OverviewTheme.accent(),
+            tooltip: isInteractionDisabled ? L("overlay.bubble.generating") : sendTooltip,
+            tint: isMutedAppearance ? OverviewTheme.usedItemMuted() : OverviewTheme.accent(),
             width: actionButtonWidth,
             height: actionButtonHeight,
             symbolPointSize: OverlayScale.f(14.5)
         )
-        sendBtn.isInteractive = !isGenerating
+        sendBtn.isInteractive = !isInteractionDisabled
         sendBtn.target = self
         sendBtn.action = #selector(handleSendTap)
 
         let copyBtn = HoverIconButton(
             symbolName: "doc.on.doc",
-            tooltip: isGenerating ? L("overlay.bubble.generating") : L("overlay.tip.copyText"),
-            tint: isUsed ? OverviewTheme.usedItemMuted() : OverviewTheme.secondaryText(),
+            tooltip: isInteractionDisabled ? L("overlay.bubble.generating") : L("overlay.tip.copyText"),
+            tint: isMutedAppearance ? OverviewTheme.usedItemMuted() : OverviewTheme.secondaryText(),
             width: actionButtonWidth,
             height: actionButtonHeight,
             symbolPointSize: OverlayScale.f(13.5)
         )
-        copyBtn.isInteractive = !isGenerating
+        copyBtn.isInteractive = !isInteractionDisabled
         copyBtn.target = self
         copyBtn.action = #selector(handleCopyTap)
 
@@ -407,7 +416,7 @@ final class SuggestionCardView: NSView {
     /// 精确判断当前提示词正文在限定行数下是否发生截断省略
     /// - Returns: 实际折行行数超过上限或高度超出可视区域时返回 true
     private func isPromptTruncated() -> Bool {
-        guard !isGenerating,
+        guard !isInteractionDisabled,
               let label = promptLabel,
               let attrStr = promptAttributedString,
               !item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -479,7 +488,7 @@ final class SuggestionCardView: NSView {
     /// - Parameter event: 鼠标抬起事件
     override func mouseUp(with event: NSEvent) {
         FloatingTooltipPresenter.shared.hide(for: self)
-        guard !isGenerating else { return }
+        guard !isInteractionDisabled else { return }
         let local = convert(event.locationInWindow, from: nil)
         guard bounds.contains(local) else { return }
         onFill(item)
@@ -501,8 +510,12 @@ final class SuggestionCardView: NSView {
         tracking = area
     }
 
-    /// 悬停进入高亮建议项；若提示词超长被截断则弹出完整提示词浮层
+    /// 悬停进入高亮建议项；预测禁用期间保持静默置灰不触发高亮或截断浮层
     override func mouseEntered(with event: NSEvent) {
+        guard !isInteractionDisabled else {
+            self.toolTip = defaultToolTip
+            return
+        }
         isHovered = true
         updateBorderAndBackground()
         if isPromptTruncated() {
@@ -532,10 +545,14 @@ final class SuggestionCardView: NSView {
         updateBorderAndBackground()
     }
 
-    /// 同步建议项底色、边框与加粗标题标签文字色（已使用态整体置灰，未用态暗色纯白、浅色深灰保证可读）
+    /// 同步建议项底色、边框与加粗标题标签文字色（预测禁用与已使用态整体置灰，未用态暗色纯白、浅色深灰保证可读）
     private func updateBorderAndBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isUsed {
+            if isDisabled {
+                tagLabel?.textColor = OverviewTheme.usedItemText()
+                layer?.backgroundColor = OverviewTheme.usedItemBg(effectiveAppearance).cgColor
+                layer?.borderColor = OverviewTheme.usedItemBorder(effectiveAppearance).cgColor
+            } else if isUsed {
                 tagLabel?.textColor = OverviewTheme.usedItemText()
                 layer?.backgroundColor = (isHovered
                     ? OverviewTheme.usedItemHoverBg(effectiveAppearance)

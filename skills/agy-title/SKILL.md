@@ -4,7 +4,7 @@ description: 管理 Antigravity 桌面端与 agy CLI 会话的后台自动命名
 license: MIT
 compatibility: 支持 Antigravity 桌面端、IDE 与 agy CLI（macOS / POSIX 环境）；需要 Node.js 22.13+ 与已登录的 agy CLI。
 metadata:
-  version: "0.3.2"
+  version: "0.4.0"
 ---
 
 # agy-title（已整合入 next-prompt）

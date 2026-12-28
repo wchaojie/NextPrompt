@@ -91,6 +91,13 @@ const VALUE_FLAGS = new Set([
   'title-enabled',
   'title-enable-cli',
   'title-allow-pbtxt-fallback',
+  'text',
+  'cwd',
+  'socket',
+  'clear-lines',
+  'optimize-model',
+  'optimize-with-context',
+  'optimize-anchor',
 ]);
 
 /** 不接收后续位置参数的纯布尔开关集合 */
@@ -99,11 +106,13 @@ const BOOLEAN_FLAGS = new Set([
   'popup',
   'send',
   'force-pane',
+  'from-tmux',
   'json',
   'apply',
   'no-enable-cli',
   'no-allow-pbtxt-fallback',
   'allow-pbtxt-fallback',
+  'no-context',
 ]);
 
 /**

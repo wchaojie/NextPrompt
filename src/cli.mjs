@@ -9,15 +9,18 @@ import {
   loadConfig,
   resolveDataDir,
   saveConfigPatch,
+  validateModelId,
 } from './config.mjs';
 import {
   computeDynamicLockStaleMs,
   readIndex,
+  resolveTargetConversationId,
   validateConversationId,
   withConversationLock,
   withWorkerSlot,
 } from './storage.mjs';
 import {
+  buildOptimizeContext,
   buildPredictionContext,
   checkSqliteAvailability,
   detectClientKind,
@@ -26,7 +29,12 @@ import {
   resolveConversationAppDataDir,
   resolveTranscriptPath,
 } from './transcript.mjs';
-import { findAgyBinary, predictTitleOnly } from './predictor.mjs';
+import {
+  OPTIMIZE_MAX_DRAFT_CHARS,
+  findAgyBinary,
+  predictPromptOptimizations,
+  predictTitleOnly,
+} from './predictor.mjs';
 import {
   processTitleOnlyConversation,
   readConversationMetaForTitle,
@@ -53,7 +61,11 @@ import {
   stopOverlay,
   syncOverlayWithConfig,
 } from './overlay.mjs';
-import { getTmuxEnvironmentStatus } from './tmux.mjs';
+import {
+  getTmuxEnvironmentStatus,
+  readPromptFromTmuxPane,
+  replacePromptInTmuxPane,
+} from './tmux.mjs';
 import { startTui } from './tui.mjs';
 import { resolveLocale, t } from './i18n.mjs';
 
@@ -115,6 +127,7 @@ export async function runDoctor(dataDir, conversationId, options = {}) {
     promptFileExists: fs.existsSync(path.join(PLUGIN_ROOT, 'prompts', 'suggest.md')),
     combinedPromptFileExists: fs.existsSync(path.join(PLUGIN_ROOT, 'prompts', 'combined.md')),
     namingPromptFileExists: fs.existsSync(path.join(PLUGIN_ROOT, 'prompts', 'naming.md')),
+    optimizePromptFileExists: fs.existsSync(path.join(PLUGIN_ROOT, 'prompts', 'optimize.md')),
     config,
     agyBin,
     agyOk: Boolean(agyBin),
@@ -330,6 +343,336 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
 }
 
 /**
+ * 异步读取标准输入流全部文本（TTY 交互终端下直接返回空串，避免无输入时永久挂起）。
+ * @param {NodeJS.ReadableStream | undefined} stream 输入流对象
+ * @returns {Promise<string>} 读取到的完整文本
+ */
+async function readStdinText(stream) {
+  if (!stream || stream.isTTY) {
+    return '';
+  }
+  return new Promise(
+    /**
+     * 监听标准输入流分片并拼接完整字符串。
+     * @param {(text: string) => void} resolve 成功回调
+     * @param {(err: Error) => void} reject 失败回调
+     */
+    (resolve, reject) => {
+      const chunks = [];
+      stream.setEncoding?.('utf8');
+      stream.on(
+        'data',
+        /**
+         * 收集输入流分片。
+         * @param {string | Buffer} chunk 数据分片
+         */
+        (chunk) => {
+          chunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+        },
+      );
+      stream.on(
+        'end',
+        /**
+         * 流结束时返回拼接文本。
+         */
+        () => resolve(chunks.join('')),
+      );
+      stream.on(
+        'error',
+        /**
+         * 流读取异常时拒绝 Promise。
+         * @param {Error} err 读取错误
+         */
+        (err) => reject(err),
+      );
+    },
+  );
+}
+
+/**
+ * 执行提示词优化子命令：读取草稿（--text、位置参数、stdin 或 --from-tmux/--pane）、按需注入轻量会话上下文并走独立快速通道调用优化模型。
+ * @param {string[]} positional optimize 后的位置参数
+ * @param {Record<string, string | boolean>} flags 已解析的命令行选项
+ * @param {string} dataDir 插件数据目录
+ * @param {{ env?: NodeJS.ProcessEnv, stdin?: NodeJS.ReadableStream, stdout?: NodeJS.WritableStream, stderr?: NodeJS.WritableStream, promptOptimizer?: typeof predictPromptOptimizations, tmuxReader?: typeof readPromptFromTmuxPane }} [io={}] 运行环境与依赖注入
+ * @returns {Promise<number>} 进程退出码（0 表示成功，1 表示输入无效或优化失败）
+ */
+export async function runOptimizeCommand(positional, flags, dataDir, io = {}) {
+  const env = io.env || process.env;
+  const stdout = io.stdout || process.stdout;
+  const stdin = io.stdin !== undefined ? io.stdin : process.stdin;
+  const config = loadConfig(dataDir, { env });
+  const locale = resolveLocale(config.language, { env });
+
+  let rawDraft = '';
+  let tmuxMeta = null;
+  const wantsTmuxRead = Boolean(flags['from-tmux']) || (typeof flags.pane === 'string' && Boolean(flags.pane.trim()));
+  if (typeof flags.text === 'string') {
+    rawDraft = flags.text;
+  } else if (positional.length > 0) {
+    rawDraft = positional.join(' ');
+  } else if (wantsTmuxRead) {
+    const reader = io.tmuxReader || readPromptFromTmuxPane;
+    const readRes = reader({
+      pane: typeof flags.pane === 'string' ? flags.pane.trim() : '',
+      socket: typeof flags.socket === 'string' ? flags.socket.trim() : '',
+      preferredCwd: typeof flags.cwd === 'string' ? flags.cwd.trim() : '',
+      forcePane: Boolean(flags['force-pane']),
+      env,
+      locale,
+    });
+    if (!readRes.ok) {
+      stdout.write(`${JSON.stringify({
+        status: 'error',
+        code: String(readRes.reason || 'TMUX_READ_FAILED').toUpperCase(),
+        error: readRes.detail || t('backend.predictor.optimizeEmpty', undefined, { locale }),
+        pane: readRes.pane || '',
+        currentCommand: readRes.currentCommand || '',
+      }, null, 2)}\n`);
+      return 1;
+    }
+    rawDraft = readRes.text;
+    tmuxMeta = readRes;
+  } else {
+    rawDraft = await readStdinText(stdin);
+  }
+  const draft = rawDraft.trim();
+  if (!draft) {
+    stdout.write(`${JSON.stringify({
+      status: 'error',
+      code: 'EMPTY_DRAFT',
+      error: t('backend.predictor.optimizeEmpty', undefined, { locale }),
+    }, null, 2)}\n`);
+    return 1;
+  }
+  if (draft.length > OPTIMIZE_MAX_DRAFT_CHARS) {
+    stdout.write(`${JSON.stringify({
+      status: 'error',
+      code: 'DRAFT_TOO_LONG',
+      error: t('backend.predictor.optimizeTooLong', { max: OPTIMIZE_MAX_DRAFT_CHARS }, { locale }),
+    }, null, 2)}\n`);
+    return 1;
+  }
+
+  let useContext = config.optimizeWithContext !== false;
+  if (flags['no-context'] === true) {
+    useContext = false;
+  } else if (flags.context !== undefined) {
+    useContext = flags.context === true
+      ? true
+      : parseBooleanFlagValue(flags.context, 'context');
+  }
+
+  let modelOverride = '';
+  if (typeof flags.model === 'string' && flags.model.trim()) {
+    try {
+      modelOverride = validateModelId(flags.model.trim());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      stdout.write(`${JSON.stringify({
+        status: 'error',
+        code: 'INVALID_MODEL',
+        error: msg,
+      }, null, 2)}\n`);
+      return 1;
+    }
+  }
+
+  let conversationId = '';
+  const rawCid = typeof flags.conversation === 'string'
+    ? flags.conversation.trim()
+    : '';
+  if (rawCid) {
+    try {
+      conversationId = validateConversationId(rawCid);
+    } catch {
+      conversationId = '';
+    }
+  } else if (tmuxMeta?.pane) {
+    conversationId = resolveTargetConversationId(dataDir, {
+      tmuxPane: tmuxMeta.pane,
+      preferCli: true,
+    })?.conversationId || '';
+  }
+
+  const explicitCwd = (typeof flags.cwd === 'string' && flags.cwd.trim())
+    ? flags.cwd.trim()
+    : (tmuxMeta?.cwd || '');
+  let lightContext = null;
+  let usedContext = false;
+  if (useContext && (conversationId || explicitCwd)) {
+    try {
+      let title = '';
+      let cwd = explicitCwd;
+      let turns = [];
+      if (conversationId) {
+        const appDataDir = resolveConversationAppDataDir(conversationId, { enableCli: true, env });
+        const transcriptPath = resolveTranscriptPath(conversationId, appDataDir);
+        if (fs.existsSync(transcriptPath)) {
+          turns = readTranscriptTurns(transcriptPath);
+        }
+        try {
+          title = await readConversationTitle(conversationId, appDataDir, { env });
+        } catch {
+          title = '';
+        }
+      }
+      const windowTurns = Math.max(2, Math.min(6, Number(config.recentTurns) || 5));
+      const windowBudget = Math.max(1200, Math.min(3600, Number(config.maxContextChars) || 3600));
+      const built = buildOptimizeContext({ title, cwd, turns }, { windowTurns, maxContextChars: windowBudget });
+      if (built.hasContext) {
+        lightContext = built;
+        usedContext = true;
+      }
+    } catch {
+      // 读取上下文失败时安全退化为纯文本优化，绝不阻塞主流程
+      lightContext = null;
+      usedContext = false;
+    }
+  }
+
+  const optimizerFn = io.promptOptimizer || predictPromptOptimizations;
+  try {
+    const res = await optimizerFn({
+      draft,
+      conversationId,
+      context: lightContext,
+      config,
+      pluginRoot: PLUGIN_ROOT,
+      dataDir,
+      modelOverride: modelOverride || undefined,
+      optionCount: 3,
+    });
+    stdout.write(`${JSON.stringify({
+      status: 'ok',
+      original: draft,
+      options: res.options,
+      modelUsed: res.modelUsed,
+      durationMs: res.durationMs,
+      usedContext,
+      contextTurns: lightContext?.windowMeta?.includedTurns ?? 0,
+      ...(tmuxMeta ? { tmuxPane: tmuxMeta.pane, tmuxLineCount: tmuxMeta.lineCount } : {}),
+    }, null, 2)}\n`);
+    return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    stdout.write(`${JSON.stringify({
+      status: 'error',
+      code: 'OPTIMIZE_FAILED',
+      error: msg,
+    }, null, 2)}\n`);
+    return 1;
+  }
+}
+
+/**
+ * 执行 `tmux-read` 子命令：读取目标或活跃白名单 tmux pane 当前输入框中的草稿文本并输出标准 JSON。
+ * @param {Record<string, string | boolean>} flags 已解析的命令行选项
+ * @param {string} dataDir 插件数据目录
+ * @param {{ env?: NodeJS.ProcessEnv, stdout?: NodeJS.WritableStream, tmuxReader?: typeof readPromptFromTmuxPane }} [io={}] 运行环境与依赖注入
+ * @returns {number} 进程退出码（0 表示成功读取到非空草稿，1 表示无可用草稿或被拦截）
+ */
+export function runTmuxReadCommand(flags, dataDir, io = {}) {
+  const env = io.env || process.env;
+  const stdout = io.stdout || process.stdout;
+  const config = loadConfig(dataDir, { env });
+  const locale = resolveLocale(config.language, { env });
+  const reader = io.tmuxReader || readPromptFromTmuxPane;
+  const res = reader({
+    pane: typeof flags.pane === 'string' ? flags.pane.trim() : '',
+    socket: typeof flags.socket === 'string' ? flags.socket.trim() : '',
+    preferredCwd: typeof flags.cwd === 'string' ? flags.cwd.trim() : '',
+    forcePane: Boolean(flags['force-pane']),
+    env,
+    locale,
+  });
+  if (!res.ok) {
+    stdout.write(`${JSON.stringify({
+      status: 'error',
+      code: String(res.reason || 'TMUX_READ_FAILED').toUpperCase(),
+      error: res.detail || t('cli.tmux.emptyPrompt', { pane: res.pane || '' }, { locale }),
+      pane: res.pane || '',
+      socket: res.socket || '',
+      currentCommand: res.currentCommand || '',
+    }, null, 2)}\n`);
+    return 1;
+  }
+  const matchedCid = resolveTargetConversationId(dataDir, {
+    tmuxPane: res.pane,
+    preferCli: true,
+  })?.conversationId || '';
+  stdout.write(`${JSON.stringify({
+    status: 'ok',
+    source: res.source,
+    text: res.text,
+    lineCount: res.lineCount,
+    pane: res.pane,
+    socket: res.socket,
+    currentCommand: res.currentCommand,
+    cwd: res.cwd,
+    conversationId: matchedCid,
+  }, null, 2)}\n`);
+  return 0;
+}
+
+/**
+ * 执行 `tmux-replace` 子命令：先安全清空目标 tmux pane 当前输入行，再以 Bracketed Paste 填入新提示词。
+ * @param {string[]} positional 子命令后的位置参数
+ * @param {Record<string, string | boolean>} flags 已解析的命令行选项
+ * @param {string} dataDir 插件数据目录
+ * @param {{ env?: NodeJS.ProcessEnv, stdin?: NodeJS.ReadableStream, stdout?: NodeJS.WritableStream, tmuxReplacer?: typeof replacePromptInTmuxPane }} [io={}] 运行环境与依赖注入
+ * @returns {Promise<number>} 进程退出码（0 表示替换成功，1 表示校验失败或被拦截）
+ */
+export async function runTmuxReplaceCommand(positional, flags, dataDir, io = {}) {
+  const env = io.env || process.env;
+  const stdout = io.stdout || process.stdout;
+  const stdin = io.stdin !== undefined ? io.stdin : process.stdin;
+  const config = loadConfig(dataDir, { env });
+  const locale = resolveLocale(config.language, { env });
+
+  let rawText = '';
+  if (typeof flags.text === 'string') {
+    rawText = flags.text;
+  } else if (positional.length > 0) {
+    rawText = positional.join(' ');
+  } else {
+    rawText = await readStdinText(stdin);
+  }
+  const text = rawText.trim();
+  const clearLinesRaw = flags['clear-lines'] !== undefined
+    ? Number.parseInt(String(flags['clear-lines']), 10)
+    : 1;
+  const replacer = io.tmuxReplacer || replacePromptInTmuxPane;
+  const res = replacer(text, {
+    pane: typeof flags.pane === 'string' ? flags.pane.trim() : '',
+    socket: typeof flags.socket === 'string' ? flags.socket.trim() : '',
+    clearLines: Number.isNaN(clearLinesRaw) ? 1 : clearLinesRaw,
+    send: Boolean(flags.send),
+    forcePane: Boolean(flags['force-pane']),
+    env,
+    locale,
+  });
+  if (!res.ok) {
+    stdout.write(`${JSON.stringify({
+      status: 'error',
+      code: String(res.reason || 'TMUX_REPLACE_FAILED').toUpperCase(),
+      error: res.detail || t('cli.injectFailed', undefined, { locale }),
+      pane: res.pane || '',
+      currentCommand: res.currentCommand || '',
+    }, null, 2)}\n`);
+    return 1;
+  }
+  stdout.write(`${JSON.stringify({
+    status: 'ok',
+    action: res.sent ? 'sent' : 'injected',
+    pane: res.pane,
+    clearedLines: res.clearedLines,
+    currentCommand: res.currentCommand || '',
+  }, null, 2)}\n`);
+  return 0;
+}
+
+/**
  * 统一 CLI 主调度函数（支持由 cli.mjs 直接执行或由 hook.mjs 兼容透传调用）。
  * @param {string[]} [argv=process.argv.slice(2)] 命令行参数
  * @param {{ env?: NodeJS.ProcessEnv, stdout?: NodeJS.WritableStream, stderr?: NodeJS.WritableStream, titlePredictor?: typeof predictTitleOnly }} [io={}] 可选流与环境注入
@@ -352,6 +695,18 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
   if (command === 'title') {
     return runTitleCommand(positional, flags, dataDir, io);
+  }
+
+  if (command === 'optimize') {
+    return runOptimizeCommand(positional, flags, dataDir, io);
+  }
+
+  if (command === 'tmux-read') {
+    return runTmuxReadCommand(flags, dataDir, io);
+  }
+
+  if (command === 'tmux-replace') {
+    return runTmuxReplaceCommand(positional, flags, dataDir, io);
   }
 
   if (command === 'status') {
@@ -493,6 +848,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
     if (typeof flags['title-model'] === 'string' && flags['title-model'].trim()) {
       patch.titleModel = flags['title-model'].trim();
+    }
+    if (flags['optimize-with-context'] !== undefined) {
+      patch.optimizeWithContext = parseBooleanFlagValue(flags['optimize-with-context'], 'optimize-with-context');
+    }
+    if (typeof flags['optimize-model'] === 'string') {
+      patch.optimizeModel = flags['optimize-model'].trim();
+    }
+    if (flags['optimize-anchor'] !== undefined) {
+      patch.overlayOptimizeAnchorEnabled = parseBooleanFlagValue(flags['optimize-anchor'], 'optimize-anchor');
     }
     if (typeof flags.language === 'string' && flags.language.trim()) {
       patch.language = flags.language.trim();

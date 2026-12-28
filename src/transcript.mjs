@@ -1086,3 +1086,137 @@ export function buildPredictionContext(conversation, config) {
     context,
   };
 }
+
+/**
+ * 构建用于提示词优化的滑动窗口上下文（标题 + 项目目录线索 + 从最新一轮逆序装填的动态滑窗对话）：
+ * 优先保留紧邻当前草稿的最近 1～2 轮细节以消解代词指代和校准术语拼写，越早的轮次按剩余字符预算紧凑收口，
+ * 超出窗口上限自动滑出，最后恢复时间正序输出；无有效历史时安全退化为 hasContext = false。
+ * @param {{ title?: string, cwd?: string, turns?: Array<Record<string, unknown>> }} conversation 会话读取结果
+ * @param {{ windowTurns?: number, recentTurns?: number, maxContextChars?: number }} [options={}] 滑动窗口参数
+ * @returns {{ hasContext: boolean, current_title: string, project_hint: string, recent_turns: Array<{ id: string, messages: Array<{ role: string, text: string }> }>, windowMeta: { windowTurns: number, includedTurns: number, totalTurns: number, usedChars: number, maxChars: number } }} 滑动窗口上下文对象
+ */
+export function buildOptimizeContext(conversation, options = {}) {
+  const turns = Array.isArray(conversation?.turns) ? conversation.turns : [];
+  const effective = turns.filter(
+    /**
+     * 筛选包含至少一条非空消息的轮次。
+     * @param {Record<string, unknown>} turn 轮次对象
+     * @returns {boolean} 是否有效
+     */
+    (turn) => Array.isArray(turn?.messages) && turn.messages.some(
+      /**
+       * 检查消息是否包含非空文本。
+       * @param {{ text?: string }} msg 消息条目
+       * @returns {boolean} 是否非空
+       */
+      (msg) => typeof msg?.text === 'string' && msg.text.trim().length > 0,
+    ),
+  );
+
+  const rawWindow = options.windowTurns ?? options.recentTurns;
+  const windowTurns = Math.max(1, Math.min(8, Number(rawWindow) || 5));
+  const maxContextChars = Math.max(800, Math.min(8000, Number(options.maxContextChars) || 3600));
+  const candidates = effective.slice(-windowTurns);
+
+  const currentTitle = typeof conversation?.title === 'string' ? conversation.title.trim() : '';
+  const projectHint = extractProjectHint(String(conversation?.cwd || ''));
+  const headerChars = currentTitle.length + projectHint.length;
+  let remainingBudget = Math.max(200, maxContextChars - headerChars);
+  let usedChars = headerChars;
+
+  // 从最新一轮向更早轮次逆序装入滑动窗口，确保距离当前草稿最近的上下文优先保留
+  const pickedReversed = [];
+  for (let offset = 0; offset < candidates.length; offset += 1) {
+    const turn = candidates[candidates.length - 1 - offset];
+    const nonEmptyMsgs = turn.messages.filter(
+      /**
+       * 过滤出含非空文本的消息条目。
+       * @param {{ text?: string }} msg 消息条目
+       * @returns {boolean} 是否非空
+       */
+      (msg) => typeof msg?.text === 'string' && msg.text.trim().length > 0,
+    );
+    if (nonEmptyMsgs.length === 0) {
+      continue;
+    }
+
+    // 更早轮次在剩余预算不足以容纳完整问答对时直接停止滑入，避免截成有问无答的半截轮次
+    const minNeededForTurn = nonEmptyMsgs.length * 80;
+    if (offset > 0 && remainingBudget < minNeededForTurn) {
+      break;
+    }
+    if (remainingBudget < 80) {
+      break;
+    }
+
+    // 按距离当前草稿的远近分级设定单条消息字符上限（越近越详尽，越远越紧凑）
+    const userCap = offset === 0 ? 500 : (offset === 1 ? 360 : 240);
+    const assistantCap = offset === 0 ? 900 : (offset === 1 ? 550 : 320);
+    const rawCaps = nonEmptyMsgs.map(
+      /**
+       * 计算单条消息在当前轮次距离下的期望字符上限。
+       * @param {{ role?: string }} msg 消息条目
+       * @returns {number} 期望字符上限
+       */
+      (msg) => (msg.role === 'user' ? userCap : assistantCap),
+    );
+    const totalDesired = rawCaps.reduce(
+      /**
+       * 累加当前轮次全部消息的期望预算总和。
+       * @param {number} sum 累计值
+       * @param {number} cap 单条上限
+       * @returns {number} 累计和
+       */
+      (sum, cap) => sum + cap,
+      0,
+    );
+    const scale = totalDesired > remainingBudget ? (remainingBudget / totalDesired) : 1;
+
+    const turnMessages = [];
+    let turnChars = 0;
+    for (let i = 0; i < nonEmptyMsgs.length; i += 1) {
+      const msg = nonEmptyMsgs[i];
+      const rawText = msg.text.trim();
+      const leftForTurn = remainingBudget - turnChars;
+      if (leftForTurn < 20) {
+        break;
+      }
+      const allocated = Math.max(40, Math.floor(rawCaps[i] * scale));
+      const clipped = truncateText(rawText, Math.min(allocated, leftForTurn));
+      if (!clipped) {
+        continue;
+      }
+      turnMessages.push({
+        role: msg.role,
+        text: clipped,
+      });
+      turnChars += clipped.length;
+    }
+
+    if (turnMessages.length > 0) {
+      pickedReversed.push({
+        id: String(turn.id ?? (candidates.length - 1 - offset)),
+        messages: turnMessages,
+      });
+      remainingBudget -= turnChars;
+      usedChars += turnChars;
+    }
+  }
+
+  const recentTurns = pickedReversed.reverse();
+  const hasContext = Boolean(currentTitle || projectHint || recentTurns.length > 0);
+
+  return {
+    hasContext,
+    current_title: currentTitle,
+    project_hint: projectHint,
+    recent_turns: recentTurns,
+    windowMeta: {
+      windowTurns,
+      includedTurns: recentTurns.length,
+      totalTurns: effective.length,
+      usedChars,
+      maxChars: maxContextChars,
+    },
+  };
+}

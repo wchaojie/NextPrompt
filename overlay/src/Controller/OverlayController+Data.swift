@@ -95,6 +95,15 @@ extension OverlayController {
         if let model = cfg.model, !model.isEmpty {
             currentModel = model
         }
+        if let optCtx = cfg.optimizeWithContext, optCtx != optimizeWithContext {
+            optimizeWithContext = optCtx
+        }
+        if let rawOptModel = cfg.optimizeModel {
+            let trimmedOpt = rawOptModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedOpt != optimizeModel {
+                optimizeModel = trimmedOpt
+            }
+        }
         if let rawMinutes = cfg.quotaRefreshMinutes {
             let clamped = max(1, min(60, rawMinutes))
             if clamped != quotaRefreshMinutes {
@@ -136,11 +145,24 @@ extension OverlayController {
         if let switchOnGen = cfg.overlaySwitchTabWhileGenerating, switchOnGen != overlaySwitchTabWhileGenerating {
             overlaySwitchTabWhileGenerating = switchOnGen
         }
+        if let anchorEnabled = cfg.overlayOptimizeAnchorEnabled, anchorEnabled != overlayOptimizeAnchorEnabled {
+            overlayOptimizeAnchorEnabled = anchorEnabled
+            hotkeyManager?.updateEnabledKeys(activeHotkeyKeys)
+            if !anchorEnabled && showingOptimize {
+                setShowingOptimize(false)
+            }
+            lastDataSignature = ""
+            if isUiReady {
+                syncOptimizeAnchorVisibility(forceRescan: anchorEnabled)
+                rebuildUI()
+            }
+        }
         let nextShortcuts = OverlayShortcutConfig.from(rawMap: cfg.overlayShortcuts)
         if nextShortcuts != overlayShortcuts {
             overlayShortcuts = nextShortcuts
             OverlayShortcutConfig.current = nextShortcuts
-            hotkeyManager?.updateShortcuts(nextShortcuts, enabledKeys: Set(visibleShortcutKeys))
+            optimizeAnchorButton?.updateTooltip()
+            hotkeyManager?.updateShortcuts(nextShortcuts, enabledKeys: activeHotkeyKeys)
             lastDataSignature = ""
             if isUiReady {
                 if showingSettings {
@@ -182,7 +204,7 @@ extension OverlayController {
             enableApp = nextClients.app
             enableCli = nextClients.cli
             enableIde = nextClients.ide
-            hotkeyManager?.updateEnabledKeys(Set(visibleShortcutKeys))
+            hotkeyManager?.updateEnabledKeys(activeHotkeyKeys)
             let enabledSet = Set(enabledClientTabs)
             unreadTabs = unreadTabs.intersection(enabledSet)
             if !enabledSet.contains(activeClientTab) {
@@ -1030,10 +1052,20 @@ extension OverlayController {
         latestThread = loadedLatest
         currentThread = displayThread
 
-        if shouldAutoExpand {
+        if shouldAutoExpand && !showingOptimize {
             rebuildPetUI()
             setCollapsed(false, animated: true)
             return
+        }
+
+        // 正在查看提示词优化视图时：若检测到新一轮对话已开始生成或就绪，说明用户已发送提示词，自动切回建议列表页
+        if showingOptimize && !forceRender {
+            if hasNewGlobalUpdate && (loadedLatest?.status == "generating" || loadedLatest?.status == "ready") {
+                setShowingOptimize(false)
+            } else {
+                rebuildPetUI()
+                return
+            }
         }
 
         rebuildUI()
@@ -1060,10 +1092,10 @@ extension OverlayController {
         let collapsedFlag = windowState.collapsed ? "1" : "0"
         let compactFlag = windowState.compactMode ? "1" : "0"
         let layoutFlag = windowState.horizontalLayout ? "H" : "V"
-        let settingsFlag = showingSettings ? "S" : "N"
+        let settingsFlag = showingSettings ? "S" : (showingOptimize ? "O:\(optimizeState.phase):\(optimizeState.options.count):\(optimizeState.usedOptionIds.count):\(optimizeState.errorMessage ?? "")" : "N")
         let pinFlag = windowState.alwaysVisible ? "1" : "0"
         let permFlag = lastAccessibilityTrusted ? "1" : "0"
-        let enabledFlag = autoPredictEnabled ? "1" : "0"
+        let enabledFlag = "\(autoPredictEnabled ? "1" : "0"):\(overlayOptimizeAnchorEnabled ? "1" : "0")"
         let scaleFlag = "\(Int(round(overlayScale * 100)))"
         let langFlag = "\(I18n.shared.configuredLanguage):\(I18n.shared.activeLocale)"
         let shortcutFlag = overlayShortcuts.signature
@@ -1078,8 +1110,9 @@ extension OverlayController {
         let titleListFlag = recentConversationIds.prefix(20).map { cid in
             let summary = allHistorySummaries.first(where: { $0.conversationId == cid })
             let t = summary?.title ?? ""
+            let st = summary?.status ?? ""
             let ts = Int(summary?.updatedAt ?? 0)
-            return "\(cid.prefix(8)):\(t):\(ts)"
+            return "\(cid.prefix(8)):\(t):\(st):\(ts)"
         }.joined(separator: ",")
         guard let t = displayThread else {
             return "none|\(tabFlag)|\(latestFlag)|\(historyFlag)|\(collapsedFlag)|\(compactFlag)|\(layoutFlag)|\(settingsFlag)|\(pinFlag)|\(permFlag)|\(enabledFlag)|sc\(scaleFlag)|lg\(langFlag)|hk\(shortcutFlag)|pi\(pluginFlag)|tl\(titleListFlag)|m\(minuteBucket)|\(toastFlag)"

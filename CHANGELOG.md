@@ -2,6 +2,19 @@
 
 All notable changes to `next-prompt` will be documented in this file.
 
+## [v0.4.0] - 2026-12-28
+
+### ✨ 新增功能
+
+- **overlay**: 新增输入框跟随优化浮标、CLI 终端支持与悬浮窗交互打磨 (`be7cdbd`)
+- **next-prompt**: 补齐 CLI/tmux 提示词抓取替换引擎、快捷开关配置与多语言词条 (`68e4d67`)
+- **overlay**: 接入悬浮窗提示词优化视图、全局快捷键与 IDE 代码区防误读保护 (`ce52bba`)
+- **next-prompt**: 新增提示词文本优化引擎、滑动窗口上下文与 CLI 子命令 (`7096439`)
+
+### 🐛 问题修复
+
+- **overlay**: 改用 LaunchServices 启动悬浮窗修复已授权仍提示未授权的问题 (`ecc0498`)
+
 ## [v0.3.2] - 2026-12-28
 
 ### ✨ 新增功能

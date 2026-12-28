@@ -136,6 +136,7 @@ extension OverlayController {
     func rebuildExpandedWindowUI(resizeFrame: Bool = true) {
         let shouldReuseTabHost = !windowState.compactMode
             && !showingSettings
+            && !showingOptimize
             && lastBuiltHorizontalLayout == windowState.horizontalLayout
             && lastBuiltScale == overlayScale
             && lastBuiltShowClientTabBar == shouldShowClientTabBar
@@ -163,6 +164,12 @@ extension OverlayController {
             lastBuiltScale = nil
             lastBuiltShowClientTabBar = nil
             buildSettingsUI()
+            panelHeight = activeExpandedHeight
+        } else if showingOptimize {
+            lastBuiltHorizontalLayout = nil
+            lastBuiltScale = nil
+            lastBuiltShowClientTabBar = nil
+            buildOptimizeUI()
             panelHeight = activeExpandedHeight
         } else if windowState.compactMode {
             lastBuiltHorizontalLayout = nil
@@ -491,9 +498,13 @@ extension OverlayController {
     ///   - symbolPointSize: SF Symbol 字号（pt，已缩放）
     /// - Returns: 绑定 handleToggleSettings 的齿轮图标按钮
     func makeSettingsButton(width: CGFloat = OverlayScale.s(22), symbolPointSize: CGFloat = OverlayScale.f(11.5)) -> HoverIconButton {
+        let settingsShortcut = OverlayShortcutConfig.current.display(for: .toggleSettings)
         let btn = HoverIconButton(
             symbolName: showingSettings ? "gearshape.fill" : "gearshape",
-            tooltip: showingSettings ? L("overlay.tip.backToSuggestions") : L("overlay.tip.settings"),
+            tooltip: ShortcutBinding.tooltip(
+                showingSettings ? L("overlay.tip.backToSuggestions") : L("overlay.tip.settings"),
+                shortcut: settingsShortcut
+            ),
             tint: showingSettings ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
             width: width,
             height: OverlayScale.s(22),
@@ -636,8 +647,8 @@ extension OverlayController {
         let mainSpacing: CGFloat = OverlayScale.s(isHorizontal ? 5 : 8)
         let headerHeight: CGFloat = OverlayScale.s(24)
         let toolBtnHeight: CGFloat = OverlayScale.s(22)
-        let navBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 22 : 18)
-        let actionBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 24 : 19)
+        let navBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 22 : 17)
+        let actionBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 24 : 18)
         let actionIconSize: CGFloat = OverlayScale.f(isHorizontal ? 11.5 : 10.5)
 
         let mainStack = NSStackView()
@@ -787,6 +798,25 @@ extension OverlayController {
         refreshBtn.target = self
         refreshBtn.action = #selector(handleRegenerateTap)
 
+        let optimizeOn = overlayOptimizeAnchorEnabled
+        let optimizeToggleShortcut = shortcuts.display(for: .toggleOptimizePrompt)
+        let optimizeBtn = HoverIconButton(
+            symbolName: "sparkles",
+            tooltip: ShortcutBinding.tooltip(
+                optimizeOn ? L("overlay.tip.optimizeToggleOn") : L("overlay.tip.optimizeToggleOff"),
+                shortcut: optimizeToggleShortcut
+            ),
+            tint: optimizeOn ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
+        )
+        if optimizeOn {
+            optimizeBtn.activeTintColor = OverviewTheme.accent()
+        }
+        optimizeBtn.target = self
+        optimizeBtn.action = #selector(handleToggleOptimizeEnabled)
+
         let compactSymbolPrimary = windowState.compactMode
             ? "rectangle.expand.vertical"
             : "rectangle.compress.vertical"
@@ -885,6 +915,7 @@ extension OverlayController {
             headerActions.addArrangedSubview(permBtn)
         }
 
+        headerActions.addArrangedSubview(optimizeBtn)
         headerActions.addArrangedSubview(pauseBtn)
         headerActions.addArrangedSubview(refreshBtn)
         headerActions.addArrangedSubview(compactBtn)
@@ -968,7 +999,7 @@ extension OverlayController {
             : (topPadding + headerHeight + mainSpacing + 1 + mainSpacing + tabBarHeight + mainSpacing)
         let bodyBottomInset: CGFloat = isHorizontal
             ? (hasUsageFooter ? -(horizontalUsageFooterHeight + OverlayScale.s(9)) : -OverlayScale.s(8))
-            : (hasUsageFooter ? -(usageFooterHeight + OverlayScale.s(10)) : -OverlayScale.s(10))
+            : (hasUsageFooter ? -(usageFooterHeight + OverlayScale.s(9)) : -OverlayScale.s(9))
         let leadingGap = OverlayScale.s(10)
 
         if showTabBar {
@@ -1280,6 +1311,7 @@ extension OverlayController {
                     cardHeight: isHorizontal ? OverlayScale.s(62) : SuggestionCardView.fixedHeight,
                     maxPromptLines: 2,
                     accentColor: badgeAccent,
+                    isDisabled: isGenerating,
                     isUsed: isSuggestionUsed(item, in: currentThread),
                     onFill: { [weak self] selected in
                         self?.performFill(selected, autoSend: false)
@@ -1686,7 +1718,7 @@ extension OverlayController {
     ///   - conversationId: 本行对应的会话 ID
     ///   - summaryTitle: 索引摘要中的标题
     ///   - summaryUpdatedAt: 索引摘要中的更新时间（毫秒时间戳）
-    ///   - summaryStatus: 索引摘要中的会话状态（用于识别失败历史行）
+    ///   - summaryStatus: 索引摘要中的会话状态（用于识别生成中与失败历史行）
     ///   - isSelected: 是否为当前选中会话
     ///   - isGenerating: 当前选中会话是否正在推理
     ///   - clientKind: 当前会话客户端标识
@@ -1783,12 +1815,16 @@ extension OverlayController {
                 tooltipText = ""
             }
         } else {
+            let isRowGenerating = (summaryStatus == "generating")
             let label = NSTextField(labelWithString: rawTitle)
-            label.font = OverlayScale.font(ofSize: 11.5, weight: .regular)
-            label.textColor = OverviewTheme.secondaryText()
+            label.font = OverlayScale.font(ofSize: 11.5, weight: isRowGenerating ? .medium : .regular)
+            label.textColor = isRowGenerating ? OverviewTheme.statusGenerating() : OverviewTheme.secondaryText()
             label.lineBreakMode = .byTruncatingTail
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             rowStack.addArrangedSubview(label)
+            if isRowGenerating {
+                trailingSpinnerColor = OverviewTheme.statusGenerating()
+            }
         }
 
         // 右侧弹性留白 + 时间与行尾槽位（加载中时间位于转圈左侧；常态时间与删除按钮原地切换避免文字跳动）

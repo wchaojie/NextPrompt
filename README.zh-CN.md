@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.3.2`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过单一 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
+Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.4.0`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过单一 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
 
 ## 核心特性
 
@@ -70,7 +70,7 @@ Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 I
 前往 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) 下载对应平台发行包：
 
 - **macOS（Apple Silicon & Intel 通用版）**：
-  1. 下载 `NextPrompt-v0.3.2-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
+  1. 下载 `NextPrompt-v0.4.0-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
   2. 开源发行版暂未经过 Apple 公证，首次打开如提示“无法验证开发者”或“已损坏”，可先移除下载隔离属性再启动：
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 I
 - **Linux / Debian（`tmux`）或手动离线部署**：
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.3.2.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.4.0.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

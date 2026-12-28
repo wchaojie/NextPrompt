@@ -22,12 +22,21 @@ import { detectTmuxContext } from '../src/transcript.mjs';
 import { handleHookEvent, parseCliArgs, runInjectCommand, runWorker } from '../src/hook.mjs';
 import {
   buildOsc52Sequence,
+  extractPromptDraftFromTmuxCapture,
+  findActiveAllowedTmuxPane,
   injectOrFallbackCopy,
   injectTextToTmuxPane,
   inspectTmuxPane,
   isAllowedTmuxCommand,
   parseTmuxSocket,
+  readPromptFromTmuxPane,
+  replacePromptInTmuxPane,
 } from '../src/tmux.mjs';
+import {
+  runOptimizeCommand,
+  runTmuxReadCommand,
+  runTmuxReplaceCommand,
+} from '../src/cli.mjs';
 import {
   displayWidth,
   loadTuiSnapshot,
@@ -546,4 +555,340 @@ test('TUI 中文宽度裁剪、按键解析、窄屏渲染与 popup 交互状态
   const fullOutput = stdout.chunks.join('');
   assert.equal(fullOutput.includes('\x1b[?1049l'), true);
   assert.equal(fullOutput.includes('\x1b[?25h'), true);
+});
+
+test('extractPromptDraftFromTmuxCapture 精准提取盒绘/提示符单多行草稿并拒绝占位符与 AI 输出区', () => {
+  // 1) 盒绘边框多行草稿
+  const boxedCapture = [
+    'Assistant: 刚才已经修复了列表渲染问题。',
+    '',
+    '╭──────────────────────────────────────────╮',
+    '│ > 帮我补齐 CLI 终端的提示词优化          │',
+    '│   同时支持 tmux 与非 tmux 选区           │',
+    '╰──────────────────────────────────────────╯',
+    'Press Enter to send · Shift+Enter for newline',
+  ].join('\n');
+  const boxed = extractPromptDraftFromTmuxCapture(boxedCapture, { cursorY: 4 });
+  assert.equal(boxed.text, '帮我补齐 CLI 终端的提示词优化\n同时支持 tmux 与非 tmux 选区');
+  assert.equal(boxed.lineCount, 2);
+
+  // 2) 无边框提示符单行与续行
+  const plainCapture = [
+    'Build succeeded in 1.2s.',
+    '',
+    '❯ 请优化这段提示词并保留原意',
+    '  不要改动专业术语',
+    '? for shortcuts',
+  ].join('\n');
+  const plain = extractPromptDraftFromTmuxCapture(plainCapture, { cursorY: 3 });
+  assert.equal(plain.text, '请优化这段提示词并保留原意\n不要改动专业术语');
+  assert.equal(plain.lineCount, 2);
+
+  // 3) 空输入框占位符应返回空串
+  const placeholderCapture = [
+    '╭──────────────────────────────────────────╮',
+    '│ > Type your message...                   │',
+    '╰──────────────────────────────────────────╯',
+  ].join('\n');
+  const emptyPlaceholder = extractPromptDraftFromTmuxCapture(placeholderCapture, { cursorY: 1 });
+  assert.equal(emptyPlaceholder.text, '');
+  assert.equal(emptyPlaceholder.lineCount, 0);
+
+  // 4) 光标停在普通输出文本行（无边框无提示符）不得误抓 AI 回复
+  const outputOnlyCapture = [
+    'Assistant: 已完成全部单元测试。',
+    '全部 41 项测试通过。',
+  ].join('\n');
+  const rejected = extractPromptDraftFromTmuxCapture(outputOnlyCapture, { cursorY: 1 });
+  assert.equal(rejected.text, '');
+  assert.equal(rejected.lineCount, 0);
+});
+
+test('findActiveAllowedTmuxPane、readPromptFromTmuxPane 与 replacePromptInTmuxPane 安全闭环', () => {
+  const paneListOutput = [
+    '%1\t1\t1\t1\t0\tzsh\t/Users/dev/project',
+    '%2\t0\t1\t1\t0\tagy\t/Users/dev/other',
+    '%3\t1\t1\t1\t0\tagy\t/Users/dev/project',
+    '%4\t1\t0\t0\t1\tagy\t/Users/dev/dead',
+  ].join('\n');
+
+  const found = findActiveAllowedTmuxPane({
+    preferredCwd: '/Users/dev/project',
+    tmuxBin: '/usr/bin/tmux',
+    /**
+     * 模拟 tmux list-panes 输出。
+     * @returns {{ status: number, stdout: string, stderr: string }} 模拟返回
+     */
+    runner: () => ({ status: 0, stdout: paneListOutput, stderr: '' }),
+  });
+  assert.equal(found.ok, true);
+  assert.equal(found.pane, '%3');
+  assert.equal(found.currentCommand, 'agy');
+
+  // 模拟读取活跃白名单 pane 输入草稿
+  const readCalls = [];
+  const readRes = readPromptFromTmuxPane({
+    socket: '/tmp/tmux-1000/default',
+    preferredCwd: '/Users/dev/project',
+    tmuxBin: '/usr/bin/tmux',
+    /**
+     * 模拟 list-panes、display-message 与 capture-pane 调用序列。
+     * @param {string} _bin 二进制路径
+     * @param {string[]} args 参数数组
+     * @returns {{ status: number, stdout: string, stderr: string }} 模拟返回
+     */
+    runner: (_bin, args) => {
+      readCalls.push(args);
+      if (args.includes('list-panes')) {
+        return { status: 0, stdout: paneListOutput, stderr: '' };
+      }
+      if (args.includes('display-message')) {
+        return { status: 0, stdout: '0\tagy\t12\t2\t0\t/Users/dev/project\n', stderr: '' };
+      }
+      if (args.includes('capture-pane')) {
+        return {
+          status: 0,
+          stdout: [
+            '╭────────────────────────╮',
+            '│ > 帮我重构 tmux 模块   │',
+            '│   补充完整单测         │',
+            '╰────────────────────────╯',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    },
+  });
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.pane, '%3');
+  assert.equal(readRes.lineCount, 2);
+  assert.equal(readRes.text, '帮我重构 tmux 模块\n补充完整单测');
+  assert.equal(readCalls.some((a) => a.includes('capture-pane') && a.includes('-J')), true);
+
+  // copy-mode 中拒绝抓屏误读
+  const copyModeRes = readPromptFromTmuxPane({
+    pane: '%3',
+    tmuxBin: '/usr/bin/tmux',
+    /**
+     * 模拟 pane 处于 copy-mode 状态。
+     * @param {string} _bin 二进制路径
+     * @param {string[]} args 参数数组
+     * @returns {{ status: number, stdout: string, stderr: string }} 模拟返回
+     */
+    runner: (_bin, args) => {
+      if (args.includes('#{pane_dead}\t#{pane_current_command}')) {
+        return { status: 0, stdout: '0\tagy\n', stderr: '' };
+      }
+      return { status: 0, stdout: '0\tagy\t0\t1\t1\t/Users/dev/project\n', stderr: '' };
+    },
+  });
+  assert.equal(copyModeRes.ok, false);
+  assert.equal(copyModeRes.reason, 'in_copy_mode');
+
+  // 替换写入：先清空多行（C-e C-u + BSpace C-e C-u），再 Bracketed Paste 并发送回车
+  const replaceCalls = [];
+  const replaceRes = replacePromptInTmuxPane('请重构 tmux 模块并补齐完整单测。', {
+    pane: '%3',
+    socket: '/tmp/tmux-1000/default',
+    clearLines: 3,
+    clearDelayMs: 0,
+    sendDelayMs: 0,
+    send: true,
+    tmuxBin: '/usr/bin/tmux',
+    /**
+     * 记录全部 tmux 替换调用并模拟执行成功。
+     * @param {string} _bin 二进制路径
+     * @param {string[]} args 参数数组
+     * @param {{ input?: string }} opts 选项
+     * @returns {{ status: number, stdout: string, stderr: string }} 模拟返回
+     */
+    runner: (_bin, args, opts) => {
+      replaceCalls.push({ args, input: opts?.input });
+      if (args.includes('display-message')) {
+        return { status: 0, stdout: '0\tagy\n', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(replaceRes.ok, true);
+  assert.equal(replaceRes.sent, true);
+  assert.equal(replaceRes.clearedLines, 3);
+  const clearCall = replaceCalls.find((c) => c.args.includes('send-keys') && c.args.includes('C-u'));
+  assert.ok(clearCall);
+  assert.deepEqual(clearCall.args.slice(clearCall.args.indexOf('C-e')), [
+    'C-e', 'C-u', 'BSpace', 'C-e', 'C-u', 'BSpace', 'C-e', 'C-u',
+  ]);
+  const loadCall = replaceCalls.find((c) => c.args.includes('load-buffer'));
+  assert.equal(loadCall?.input, '请重构 tmux 模块并补齐完整单测。');
+  const pasteCall = replaceCalls.find((c) => c.args.includes('paste-buffer'));
+  assert.equal(pasteCall?.args.includes('-p'), true);
+  assert.equal(pasteCall?.args.includes('-d'), true);
+  const enterCall = replaceCalls.find((c) => c.args.includes('Enter'));
+  assert.ok(enterCall);
+
+  // 非白名单进程（zsh）必须直接拦截，禁止执行任何清空或粘贴按键
+  const blockedCalls = [];
+  const blockedRes = replacePromptInTmuxPane('dangerous text', {
+    pane: '%1',
+    clearLines: 1,
+    clearDelayMs: 0,
+    tmuxBin: '/usr/bin/tmux',
+    /**
+     * 模拟 pane 前台运行 zsh。
+     * @param {string} _bin 二进制路径
+     * @param {string[]} args 参数数组
+     * @returns {{ status: number, stdout: string, stderr: string }} 模拟返回
+     */
+    runner: (_bin, args) => {
+      blockedCalls.push(args);
+      return { status: 0, stdout: '0\tzsh\n', stderr: '' };
+    },
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.reason, 'unsafe_pane_command');
+  assert.equal(blockedCalls.length, 1);
+});
+
+test('CLI tmux-read、tmux-replace 与 optimize --from-tmux 子命令正常协同', async (t) => {
+  const dataDir = createTempDir(t);
+  const cid = 'ffffffff-6666-4666-8666-666666666666';
+  saveThreadState(dataDir, cid, {
+    client: 'cli',
+    status: 'ready',
+    tmuxPane: '%9',
+    cwd: '/Users/dev/demo',
+    suggestions: [],
+  });
+
+  // 1) tmux-read 返回草稿并自动反查绑定会话 ID
+  const readChunks = [];
+  const readCode = runTmuxReadCommand(
+    { pane: '%9' },
+    dataDir,
+    {
+      stdout: {
+        /**
+         * 收集标准输出文本。
+         * @param {string} s 输出分片
+         */
+        write: (s) => readChunks.push(s),
+      },
+      /**
+       * 模拟 tmux 输入读取成功。
+       * @returns {{ ok: true, source: 'tmux_input', text: string, lineCount: number, pane: string, socket: string, currentCommand: string, cwd: string }} 模拟结果
+       */
+      tmuxReader: () => ({
+        ok: true,
+        source: 'tmux_input',
+        text: '帮忙检查下接口返回值',
+        lineCount: 1,
+        pane: '%9',
+        socket: '/tmp/tmux-1000/default',
+        currentCommand: 'agy',
+        cwd: '/Users/dev/demo',
+      }),
+    },
+  );
+  assert.equal(readCode, 0);
+  const readJson = JSON.parse(readChunks.join(''));
+  assert.equal(readJson.status, 'ok');
+  assert.equal(readJson.conversationId, cid);
+  assert.equal(readJson.text, '帮忙检查下接口返回值');
+
+  // 2) tmux-replace 支持 --text 与 --clear-lines
+  const replaceChunks = [];
+  let capturedReplace = null;
+  const replaceCode = await runTmuxReplaceCommand(
+    [],
+    { pane: '%9', 'clear-lines': '2', send: true, text: '请检查接口返回值是否符合契约。' },
+    dataDir,
+    {
+      stdout: {
+        /**
+         * 收集标准输出文本。
+         * @param {string} s 输出分片
+         */
+        write: (s) => replaceChunks.push(s),
+      },
+      /**
+       * 记录替换参数并返回成功。
+       * @param {string} text 待替换文本
+       * @param {Record<string, unknown>} opts 选项
+       * @returns {{ ok: true, injected: true, sent: boolean, clearedLines: number, pane: string, currentCommand: string }} 模拟结果
+       */
+      tmuxReplacer: (text, opts) => {
+        capturedReplace = { text, opts };
+        return {
+          ok: true,
+          injected: true,
+          sent: Boolean(opts.send),
+          clearedLines: Number(opts.clearLines),
+          pane: String(opts.pane),
+          currentCommand: 'agy',
+        };
+      },
+    },
+  );
+  assert.equal(replaceCode, 0);
+  assert.equal(capturedReplace.text, '请检查接口返回值是否符合契约。');
+  assert.equal(capturedReplace.opts.clearLines, 2);
+  assert.equal(capturedReplace.opts.send, true);
+  const replaceJson = JSON.parse(replaceChunks.join(''));
+  assert.equal(replaceJson.action, 'sent');
+
+  // 3) optimize --from-tmux 自动读取 tmux 输入并携带关联会话 ID 调用优化器
+  const optChunks = [];
+  let optArg = null;
+  const optCode = await runOptimizeCommand(
+    [],
+    { 'from-tmux': true, pane: '%9' },
+    dataDir,
+    {
+      stdout: {
+        /**
+         * 收集标准输出文本。
+         * @param {string} s 输出分片
+         */
+        write: (s) => optChunks.push(s),
+      },
+      /**
+       * 模拟从 tmux pane 读取到草稿。
+       * @returns {{ ok: true, source: 'tmux_input', text: string, lineCount: number, pane: string, socket: string, currentCommand: string, cwd: string }} 模拟结果
+       */
+      tmuxReader: () => ({
+        ok: true,
+        source: 'tmux_input',
+        text: '把这断代码里重复逻辑抽一下',
+        lineCount: 1,
+        pane: '%9',
+        socket: '',
+        currentCommand: 'agy',
+        cwd: '/Users/dev/demo',
+      }),
+      /**
+       * 模拟提示词优化返回两档建议。
+       * @param {Record<string, unknown>} params 调用参数
+       * @returns {Promise<{ options: Array<{ id: string, tag: string, prompt: string, reason: string }>, modelUsed: string, durationMs: number }>} 模拟优化结果
+       */
+      promptOptimizer: async (params) => {
+        optArg = params;
+        return {
+          options: [
+            { id: 'opt1', tag: '轻度纠错', prompt: '把这段代码里重复逻辑抽一下', reason: '修正错别字' },
+            { id: 'opt2', tag: '通顺清晰', prompt: '请把这段代码中的重复逻辑提取为公共函数。', reason: '表达更清晰' },
+          ],
+          modelUsed: 'gemini-helium-low',
+          durationMs: 120,
+        };
+      },
+    },
+  );
+  assert.equal(optCode, 0);
+  assert.equal(optArg.conversationId, cid);
+  assert.equal(optArg.draft, '把这断代码里重复逻辑抽一下');
+  const optJson = JSON.parse(optChunks.join(''));
+  assert.equal(optJson.status, 'ok');
+  assert.equal(optJson.tmuxPane, '%9');
+  assert.equal(optJson.tmuxLineCount, 1);
 });

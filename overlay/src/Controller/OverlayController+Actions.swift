@@ -604,9 +604,18 @@ extension OverlayController {
     ///   - index: 0 起始建议序号（0 / 1 / 2）
     ///   - autoSend: 是否在粘贴后自动发送回车
     func performFillByHotkey(index: Int, autoSend: Bool = false) {
-        let suggestions = currentThread?.suggestions ?? []
-        guard index >= 0, index < suggestions.count else { return }
-        let selected = suggestions[index]
+        let isOptimizeMode = showingOptimize
+        let sourceItems: [SuggestionItem]
+        if isOptimizeMode {
+            guard optimizeState.phase == .ready else { return }
+            sourceItems = optimizeState.options
+        } else {
+            // 当前会话正在预测新建议期间，禁止通过快捷键填入或发送旧建议
+            guard currentThread?.status != "generating" else { return }
+            sourceItems = currentThread?.suggestions ?? []
+        }
+        guard index >= 0, index < sourceItems.count else { return }
+        let selected = sourceItems[index]
 
         let deadline = Date().addingTimeInterval(autoSend ? 0.35 : 0.25)
         /// 轮询等待物理修饰键松开，避免目标应用将后续 Cmd+V 误识别为组合键
@@ -621,7 +630,11 @@ extension OverlayController {
                 }
                 return
             }
-            self.performFill(selected, autoSend: autoSend)
+            if isOptimizeMode {
+                self.performApplyOptimizedPrompt(selected, autoSend: autoSend)
+            } else {
+                self.performFill(selected, autoSend: autoSend)
+            }
         }
         waitAndFill()
     }
@@ -740,10 +753,10 @@ extension OverlayController {
             switchedFromOtherApp = focusRes.switchedFromOtherApp
         }
 
-        /// 在目标应用窗口激活后先确保焦点落入真实输入框，再清空并粘贴，避免 Cmd+A 误选上方聊天记录
+        /// 在目标应用窗口激活后先确保焦点落入真实输入框，再清空并粘贴，避免 Cmd+A 误选上方聊天记录或 IDE 代码编辑区
         let focusInputAndPaste: () -> Void = { [weak self] in
             guard let self = self else { return }
-            guard InputInjector.focusPromptInput(pid: targetPid) else {
+            guard InputInjector.focusPromptInput(pid: targetPid, strictChatOnly: isIdeSession) else {
                 InputInjector.copyToPasteboard(trimmed)
                 self.showToast(L("overlay.toast.copiedInputNotFound"), targetItemId: item.id, showPermissionAction: false)
                 return
@@ -905,7 +918,7 @@ extension OverlayController {
         menu.addItem(horizontalItem)
 
         let settingsItem = NSMenuItem(
-            title: L("overlay.menu.settings"),
+            title: ShortcutBinding.tooltip(L("overlay.menu.settings"), shortcut: overlayShortcuts.display(for: .toggleSettings)),
             action: #selector(handleToggleSettings),
             keyEquivalent: ""
         )
@@ -955,13 +968,26 @@ extension OverlayController {
             return
         }
 
-        let proc = Process()
-        proc.executableURL = targetURL
-        proc.arguments = [
+        let appArgs = [
             "--data-dir", dataDir.path,
             "--plugin-root", pluginRoot.path,
             "--node-bin", nodeBin,
         ]
+        let bundleURL = Bundle.main.bundleURL
+        let openURL = URL(fileURLWithPath: "/usr/bin/open")
+        let useLaunchServices = bundleURL.pathExtension.lowercased() == "app"
+            && FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent("Contents/Info.plist").path)
+            && FileManager.default.isExecutableFile(atPath: openURL.path)
+
+        let proc = Process()
+        if useLaunchServices {
+            // 通过 LaunchServices 独立重启 .app，摆脱上游宿主（如 IDE/终端）遗留的 TCC Responsible Process 绑定
+            proc.executableURL = openURL
+            proc.arguments = ["-g", "-n", "-a", bundleURL.path, "--args"] + appArgs
+        } else {
+            proc.executableURL = targetURL
+            proc.arguments = appArgs
+        }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -1016,8 +1042,12 @@ extension OverlayController {
     func handleSelectClientTab(_ tab: ClientFilterTab) {
         guard enabledClientTabs.contains(tab) else { return }
         ConfirmBubblePresenter.shared.hide()
+        let exitedOptimize = showingOptimize
+        if showingOptimize {
+            setShowingOptimize(false)
+        }
         let clearedUnread = (unreadTabs.remove(tab) != nil)
-        if activeClientTab == tab && selectedConversationId == nil {
+        if activeClientTab == tab && selectedConversationId == nil && !exitedOptimize {
             if clearedUnread {
                 lastDataSignature = ""
                 refreshData(forceRender: true)
@@ -1231,6 +1261,9 @@ extension OverlayController {
         FloatingTooltipPresenter.shared.hide()
         if showingSettings {
             showingSettings = false
+        }
+        if showingOptimize {
+            setShowingOptimize(false)
         }
         windowState.compactMode.toggle()
         saveWindowState()

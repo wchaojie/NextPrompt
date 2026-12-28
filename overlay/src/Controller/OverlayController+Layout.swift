@@ -492,6 +492,7 @@ extension OverlayController {
     /// 响应显示器插拔、分辨率变更或 Dock/菜单栏尺寸变化，自动将跑出屏幕的窗口吸回可见区
     @objc func handleScreenParametersChanged() {
         ensurePanelsOnVisibleScreen(animated: true)
+        syncOptimizeAnchorVisibility(forceRescan: false)
     }
 
     /// 若主悬浮窗或独立桌宠跑出屏幕可见工作区，自动吸回屏幕内并保留 12pt 间隔

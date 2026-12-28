@@ -50,6 +50,18 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastBuiltShowClientTabBar: Bool? = nil
     /// 是否正在展示悬浮窗内嵌设置页
     var showingSettings: Bool = false
+    /// 是否正在展示「提示词优化」临时视图
+    var showingOptimize: Bool = false
+    /// 最近一次提示词优化的内存态上下文与结果（含原文、候选档位与来源目标）
+    var optimizeState: PromptOptimizeState = .idle
+    /// 提示词优化异步请求代次，用于防止取消或再次触发后旧进程覆盖最新状态
+    var optimizeGeneration: Int = 0
+    /// 当前正在运行的提示词优化后台子进程引用（退出或重试时主动终止）
+    var activeOptimizeProcess: Process? = nil
+    /// 优化视图期间监测输入框发送清空的轻量定时器（填入后用户手动回车发送时自动切回建议页）
+    var optimizeAutoExitMonitorTimer: Timer? = nil
+    /// 标记本次优化视图是否已向目标输入框填入过候选或原文
+    var optimizeDidFillInput: Bool = false
     /// 竖向完整模式下最多直接展示的最近会话标题数量
     let maxVisibleVerticalTitles: Int = 10
     /// 设置页背景不透明度滑块防抖保存定时器
@@ -81,6 +93,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 当前手动选中的历史会话 ID；为 nil 时表示自动跟随最新会话
     var selectedConversationId: String? = nil
     var currentModel: String = "gemini-helium-low"
+    /// 提示词优化是否注入当前会话轻量上下文（与 config.json 的 optimizeWithContext 双向同步）
+    var optimizeWithContext: Bool = true
+    /// 提示词优化独立模型（空串表示跟随 currentModel，与 config.json 的 optimizeModel 双向同步）
+    var optimizeModel: String = ""
     /// 当前配置的界面语言（"auto" 或 8 语种代码，与 config.json 的 language 双向同步）
     var currentLanguage: String = "auto"
     /// 自动预测总开关（与 config.json 的 enabled 双向同步）
@@ -117,6 +133,15 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 当前实际允许拦截的全局快捷键动作键集合（提示词优化总开关关闭时不拦截 optimizePrompt，避免吞掉前台按键）
+    var activeHotkeyKeys: Set<ShortcutActionKey> {
+        var keys = Set(visibleShortcutKeys)
+        if !overlayOptimizeAnchorEnabled {
+            keys.remove(.optimizePrompt)
+        }
+        return keys
+    }
+
     /// 首次无三端配置时按本机已安装应用推导默认单开端（与后端 config.mjs 规则完全一致）：
     /// 装了 Antigravity.app -> 仅开 APP；未装 APP 但装了 Antigravity IDE.app -> 仅开 IDE；两者均无 -> 仅开 CLI
     /// - Returns: 推导出的三端开关三元组
@@ -149,6 +174,25 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var overlaySyncFocusedConversation: Bool = true
     /// 多 Tab 跨端预测加载中是否立即切换 Tab（对应 config.json 的 overlaySwitchTabWhileGenerating，默认关闭）
     var overlaySwitchTabWhileGenerating: Bool = false
+    /// 是否在 Antigravity APP / IDE 聊天输入框旁显示跟随的优化小图标（对应 config.json 的 overlayOptimizeAnchorEnabled）
+    var overlayOptimizeAnchorEnabled: Bool = true
+    /// 输入框跟随优化小图标的独立悬浮面板与按钮引用
+    var optimizeAnchorPanel: NonActivatingPanel? = nil
+    var optimizeAnchorButton: OptimizeAnchorButtonView? = nil
+    /// 前台为 Antigravity APP / IDE 期间用于校准跟随浮标位置的轻量定时器
+    var optimizeAnchorTimer: Timer? = nil
+    /// 打字或光标变化期间的浮标重定位防抖定时器（避免连续输入时高频横跳）
+    var optimizeAnchorDebounceTimer: Timer? = nil
+    /// 监听目标应用窗口移动/缩放/焦点变更的 macOS AXObserver
+    var optimizeAnchorObserver: AXObserver? = nil
+    /// 当前 AXObserver 绑定的目标应用 PID
+    var optimizeAnchorObservedPid: pid_t = 0
+    /// 缓存的当前提示词输入框节点引用，避免每次坐标校准都重扫整棵 DOM 树
+    var cachedAnchorInputElement: AXUIElement? = nil
+    var cachedAnchorInputPid: pid_t = 0
+    var cachedAnchorInputStrict: Bool = false
+    /// 上一次完整遍历 AX 树查找输入框的时间戳（用于节流重扫）
+    var lastAnchorFullScanTime: Date = .distantPast
     /// 当前生效的全局快捷键配置（对应 config.json 的 overlayShortcuts，支持热更新与设置页录制）
     var overlayShortcuts: OverlayShortcutConfig = .defaults
     /// 设置页当前正在录制的快捷键动作键；非 nil 时临时暂停全局热键拦截
@@ -259,7 +303,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
     /// 展开态悬浮卡片基准尺寸（随 overlayScale 等比缩放；设置页与正常模式共享同一高度）
     var expandedWidth: CGFloat { OverlayScale.s(350) }
-    var expandedHeight: CGFloat { OverlayScale.s(360) }
+    var expandedHeight: CGFloat { OverlayScale.s(352) }
     var horizontalExpandedWidth: CGFloat { OverlayScale.s(1060) }
     var horizontalExpandedHeight: CGFloat { OverlayScale.s(118) }
     var usageFooterHeight: CGFloat { OverlayScale.s(48) }
@@ -296,16 +340,19 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let height = CGFloat(visibleRows) * rowH + CGFloat(max(0, visibleRows - 1)) * rowGap
         return height + dividerSpan
     }
-    /// 当前展开态窗口视觉高度（设置页与主页面完全同步；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
+    /// 当前展开态窗口视觉高度（设置页与主页面完全同步；提示词优化视图按内容自适应；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
     var activeExpandedHeight: CGFloat {
+        if showingOptimize && !showingSettings {
+            return optimizeExpandedHeight
+        }
         if windowState.horizontalLayout {
             return UsageQuotaLoader.isAvailable
                 ? (horizontalExpandedHeight + horizontalUsageFooterHeight)
                 : horizontalExpandedHeight
         }
-        // expandedHeight(360) 含原先单行标题(20) + 间距(8) = 28pt，隐藏 Tab 栏时再同步扣减 Tab(24) + 间距(8) = 32pt
+        // expandedHeight(352) 扣减原单行标题(20) + 间距(8) = 28pt 得基准 324pt，刚好紧贴 3 张卡片并留 5pt 对称底距；隐藏 Tab 栏再扣减 32pt
         let tabBarDeduction: CGFloat = shouldShowClientTabBar ? 0 : OverlayScale.s(32)
-        let baseBody = OverlayScale.s(332) - tabBarDeduction + verticalTitleAreaHeight
+        let baseBody = OverlayScale.s(324) - tabBarDeduction + verticalTitleAreaHeight
         return UsageQuotaLoader.isAvailable ? (baseBody + usageFooterHeight) : baseBody
     }
     var compactExpandedHeight: CGFloat {
@@ -350,6 +397,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         applyAppearanceMode(rebuild: false)
         setupPanel()
         setupPetPanel()
+        setupOptimizeAnchor()
         observeFrontmostApplication()
         NotificationCenter.default.addObserver(
             self,
@@ -361,6 +409,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         setupOptionDragMonitor()
         refreshData(forceRender: true)
         updateVisibilityForFrontmostApp()
+        syncOptimizeAnchorVisibility(forceRescan: true)
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
             self?.tickPoll()
@@ -401,6 +450,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         panel?.appearance = mode.nsAppearance
         effectView?.appearance = mode.nsAppearance
         petPanel?.appearance = mode.nsAppearance
+        optimizeAnchorPanel?.appearance = mode.nsAppearance
+        optimizeAnchorButton?.refreshVisualStyle()
         effectView?.needsDisplay = true
         surfaceTintView?.needsDisplay = true
         borderOverlayView?.needsDisplay = true
@@ -416,6 +467,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 退出前清理 PID 文件与定时器
     /// - Parameter notification: 系统退出通知
     func applicationWillTerminate(_ notification: Notification) {
+        teardownOptimizeAnchor()
+        setShowingOptimize(false)
         stopShortcutRecording()
         if let monitor = optionDragMonitor {
             NSEvent.removeMonitor(monitor)
@@ -507,7 +560,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     func setupGlobalHotkeys() {
         let manager = GlobalHotkeyManager(
             shortcuts: overlayShortcuts,
-            enabledKeys: Set(visibleShortcutKeys)
+            enabledKeys: activeHotkeyKeys
         ) { [weak self] action in
             guard let self = self else { return }
             switch action {
@@ -515,6 +568,14 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 self.performFillByHotkey(index: index, autoSend: false)
             case .sendSuggestion(let index):
                 self.performFillByHotkey(index: index, autoSend: true)
+            case .optimizePrompt:
+                self.handleOptimizePromptByHotkey()
+            case .toggleOptimizePrompt:
+                self.handleToggleOptimizeEnabled()
+            case .restoreOriginalPrompt:
+                if self.showingOptimize {
+                    self.handleRestoreOriginalPromptTap()
+                }
             case .selectClientTab(let tab):
                 guard self.shouldShowClientTabBar, self.enabledClientTabs.contains(tab) else { return }
                 self.handleSelectClientTab(tab)
@@ -522,7 +583,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                     self.setCollapsed(false, animated: true)
                 }
             case .regenerate:
-                self.handleRegenerateTap()
+                if self.showingOptimize {
+                    self.handleReoptimizeTap()
+                } else {
+                    self.handleRegenerateTap()
+                }
             case .toggleCollapsed:
                 self.toggleCollapsed()
             case .historyBack:
@@ -548,7 +613,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 self.handleCycleAppearanceMode()
             case .toggleAlwaysVisible:
                 self.handleToggleAlwaysVisible()
+            case .toggleSettings:
+                self.handleToggleSettings()
             }
+        }
+        manager.onPassthroughKeyDown = { [weak self] in
+            self?.scheduleImmediateAnchorSync()
         }
         manager.registerAll()
         self.hotkeyManager = manager
@@ -781,8 +851,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 已知常用独立终端 Bundle ID（全部小写），聚焦时自动切换至 CLI 标签
-    private static let knownTerminalBundleIds: Set<String> = [
+    /// 已知常用独立终端 Bundle ID（全部小写），聚焦时自动切换至 CLI 标签并支持终端提示词优化
+    static let knownTerminalBundleIds: Set<String> = [
         "com.googlecode.iterm2",
         "com.apple.terminal",
         "com.mitchellh.ghostty",
@@ -810,6 +880,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let isSpaceChange = (notification.name == NSWorkspace.activeSpaceDidChangeNotification)
         let shouldForce = !(isSpaceChange && windowState.alwaysVisible)
         refreshAntigravityVisibility(force: shouldForce)
+        syncOptimizeAnchorVisibility(forceRescan: isSpaceChange || notification.name == NSWorkspace.didActivateApplicationNotification)
     }
 
     /// 根据当前聚焦应用自动切换 APP / CLI / IDE 标签（方案 A：目标分类为空时不切换；终端优先定位对应最近 CLI 会话）
@@ -904,13 +975,18 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// 判断当前前台应用是否为已知终端或曾记录过 CLI 会话的来源终端
+    /// 判断指定应用是否为已知终端或曾记录过 CLI 会话的来源终端（兼容 Orca / VS Code / Ghostty 等）
+    /// - Parameter app: 待判断的运行应用
     /// - Returns: 命中终端返回 true
-    private func isFrontmostKnownOrTrackedTerminal() -> Bool {
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              let bid = front.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+    func isKnownOrTrackedTerminalApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app = app,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              let bid = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !bid.isEmpty else {
+            return false
+        }
+        // Antigravity APP 与 IDE 各自有独立入口，不归为纯 CLI 终端
+        if bid == "com.google.antigravity" || bid == "com.google.antigravity-ide" {
             return false
         }
         if Self.knownTerminalBundleIds.contains(bid) {
@@ -925,6 +1001,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             }
         }
         return false
+    }
+
+    /// 判断当前前台应用是否为已知终端或曾记录过 CLI 会话的来源终端
+    /// - Returns: 命中终端返回 true
+    func isFrontmostKnownOrTrackedTerminal() -> Bool {
+        return isKnownOrTrackedTerminalApp(NSWorkspace.shared.frontmostApplication)
     }
 
     /// 复核 Antigravity 主窗口屏幕可见性，仅在状态变化或强制要求时同步窗口显隐（避免反复闪烁）
