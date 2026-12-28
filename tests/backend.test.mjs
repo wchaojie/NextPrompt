@@ -17,18 +17,25 @@ import {
   AVAILABLE_MODELS,
   DEFAULT_CONFIG,
   DEFAULT_MODEL,
+  detectDefaultClientSwitches,
+  isClientEnabled,
   loadConfig,
   resolveDataDir,
   saveConfigPatch,
+  validateConfig,
   validateModelId,
 } from '../src/config.mjs';
 import {
   MAX_RECENT_CONVERSATIONS,
   buildPanelPayload,
   dismissThreadSuggestions,
+  inspectHostConversationState,
+  isPbtxtArchived,
   readIndex,
   readThreadState,
+  resolveTargetConversationId,
   saveThreadState,
+  titleStateFilePath,
   tryAcquireLockSync,
   validateConversationId,
   withFileLock,
@@ -118,15 +125,18 @@ test('配置读写、默认模型与安全校验', (t) => {
   assert.equal(resolveDataDir(undefined, { PLUGIN_DATA: cliPluginDataWin }), expectedSharedDir);
   assert.equal(resolveDataDir(cliPluginDataPosix, { AGY_NEXT_PROMPT_DATA: envDir }), envDir);
 
-  // 验证默认配置，确认默认模型为 gemini-helium-low
-  const initial = loadConfig(dataDir);
+  // 验证默认配置，确认默认模型为 gemini-helium-low（使用 detectClients: false 验证静态基准）
+  const initial = loadConfig(dataDir, { detectClients: false });
   assert.equal(initial.model, 'gemini-helium-low');
   assert.equal(DEFAULT_MODEL, 'gemini-helium-low');
   assert.deepEqual(initial, DEFAULT_CONFIG);
-  assert.equal('enableCli' in initial, false);
+  assert.equal(initial.enableApp, true);
+  assert.equal(initial.enableCli, false);
+  assert.equal(initial.enableIde, false);
   assert.equal(initial.suggestionCount, 3);
   assert.equal(initial.overlayScale, 1.0);
   assert.equal(initial.overlaySyncFocusedConversation, true);
+  assert.equal(initial.overlaySwitchTabWhileGenerating, false);
   assert.ok(AVAILABLE_MODELS.some(
     /**
      * 校验可选模型列表中包含默认 helium-low 模型。
@@ -136,18 +146,30 @@ test('配置读写、默认模型与安全校验', (t) => {
     (m) => m.id === 'gemini-helium-low',
   ));
 
-  // 验证补丁原子写入与重新读取（并确认旧字段 enableCli 会被安全忽略）
+  // 验证补丁原子写入与重新读取（含三端开关持久化与全关校验）
   const updated = saveConfigPatch(dataDir, {
     enabled: false,
-    enableCli: false,
+    enableCli: true,
+    enableIde: false,
+    overlaySwitchTabWhileGenerating: true,
     model: 'gemini-helium-medium',
     suggestionCount: 2,
   });
   assert.equal(updated.enabled, false);
-  assert.equal('enableCli' in updated, false);
+  assert.equal(updated.enableApp, true);
+  assert.equal(updated.enableCli, true);
+  assert.equal(updated.enableIde, false);
+  assert.equal(updated.overlaySwitchTabWhileGenerating, true);
   assert.equal(updated.model, 'gemini-helium-medium');
   assert.equal(updated.suggestionCount, 2);
   assert.deepEqual(loadConfig(dataDir), updated);
+  assert.throws(() => validateConfig({ overlaySwitchTabWhileGenerating: 'yes' }), /布尔值|boolean/i);
+
+  // 三端开关硬约束：不能同时关闭 APP / CLI / IDE
+  assert.throws(
+    /** 验证三端同时关闭被拒绝 */
+    () => saveConfigPatch(dataDir, { enableApp: false, enableCli: false, enableIde: false }),
+  );
 
   // 验证非法模型标识符与越界参数被严格拒绝
   assert.throws(
@@ -181,7 +203,7 @@ test('配置读写、默认模型与安全校验', (t) => {
   const syncOff = saveConfigPatch(dataDir, { overlaySyncFocusedConversation: false });
   assert.equal(syncOff.overlaySyncFocusedConversation, false);
   // 验证 overlayShortcuts 默认值、局部更新、规范化排序、清空禁用与冲突拦截
-  assert.equal(syncOff.overlayShortcuts.fillSuggestion, 'cmd');
+  assert.equal(syncOff.overlayShortcuts.fillSuggestion, 'rcmd');
   assert.equal(syncOff.overlayShortcuts.sendSuggestion, 'rcmd+ropt');
   assert.equal(syncOff.overlayShortcuts.regenerate, 'rcmd+r');
   const updatedShortcuts = saveConfigPatch(dataDir, {
@@ -820,17 +842,22 @@ test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t
   assert.equal(getRes.structuredContent.active.conversationId, cid);
   assert.equal(getRes.structuredContent.active.suggestions.length, 2);
 
-  // 5. 验证 update_settings（含 overlayShortcuts 同步与返回值校验）
+  // 5. 验证 update_settings（含三端开关与 overlayShortcuts 同步与返回值校验）
   const updateRes = await client.callTool({
     name: 'update_settings',
     arguments: {
       enabled: true,
+      enableApp: true,
+      enableCli: true,
+      enableIde: false,
       model: 'gemini-helium-high',
       suggestionCount: 2,
       overlayShortcuts: { regenerate: 'ctrl+opt+r', toggleCollapsed: '' },
     },
   });
-  assert.equal('enableCli' in updateRes.structuredContent.settings, false);
+  assert.equal(updateRes.structuredContent.settings.enableApp, true);
+  assert.equal(updateRes.structuredContent.settings.enableCli, true);
+  assert.equal(updateRes.structuredContent.settings.enableIde, false);
   assert.equal(updateRes.structuredContent.settings.model, 'gemini-helium-high');
   assert.equal(updateRes.structuredContent.settings.suggestionCount, 2);
   assert.equal(updateRes.structuredContent.settings.overlayShortcuts.regenerate, 'ctrl+opt+r');
@@ -1267,6 +1294,8 @@ test('CLI 来源终端应用识别与 Stop Hook 透传持久化', (t) => {
     name: '',
   });
 
+  // 显式开启 CLI 后验证 Stop Hook 透传持久化来源终端信息
+  saveConfigPatch(dataDir, { enableCli: true });
   const dispatched = [];
   const res = handleHookEvent(
     { hookEventName: 'Stop', conversationId: cid, transcriptPath, cwd: '/work/cli-demo' },
@@ -1288,6 +1317,478 @@ test('CLI 来源终端应用识别与 Stop Hook 透传持久化', (t) => {
   const saved = readThreadState(dataDir, cid);
   assert.equal(saved.sourceAppBundleId, 'com.mitchellh.ghostty');
   assert.equal(saved.sourceAppName, 'Ghostty');
+});
+
+test('三端平等开关首次探测兜底、Stop Hook 彻底跳过与 PanelPayload 过滤恢复', async (t) => {
+  const root = createTempDir(t);
+  const fakeAppBundle = path.join(root, 'Antigravity.app');
+  const fakeIdeBundle = path.join(root, 'Antigravity IDE.app');
+  fs.mkdirSync(fakeAppBundle, { recursive: true });
+  fs.mkdirSync(fakeIdeBundle, { recursive: true });
+
+  // 1. 首次探测四类安装组合：APP 优先、无 APP 有 IDE 仅开 IDE、两者皆无仅开 CLI
+  assert.deepEqual(
+    detectDefaultClientSwitches({ appPaths: [fakeAppBundle], idePaths: [] }),
+    { enableApp: true, enableCli: false, enableIde: false },
+  );
+  assert.deepEqual(
+    detectDefaultClientSwitches({ appPaths: [fakeAppBundle], idePaths: [fakeIdeBundle] }),
+    { enableApp: true, enableCli: false, enableIde: false },
+  );
+  assert.deepEqual(
+    detectDefaultClientSwitches({ appPaths: [], idePaths: [fakeIdeBundle] }),
+    { enableApp: false, enableCli: false, enableIde: true },
+  );
+  assert.deepEqual(
+    detectDefaultClientSwitches({ appPaths: [], idePaths: [] }),
+    { enableApp: false, enableCli: true, enableIde: false },
+  );
+
+  // 通过环境变量注入路径验证 loadConfig 在无 config.json 时的首次探测行为
+  const ideOnlyDataDir = path.join(root, 'ide-only-data');
+  const ideOnlyCfg = loadConfig(ideOnlyDataDir, {
+    env: {
+      AGY_NEXT_PROMPT_DETECT_APP_PATHS: '',
+      AGY_NEXT_PROMPT_DETECT_IDE_PATHS: fakeIdeBundle,
+    },
+  });
+  assert.equal(ideOnlyCfg.enableApp, false);
+  assert.equal(ideOnlyCfg.enableCli, false);
+  assert.equal(ideOnlyCfg.enableIde, true);
+
+  const cliOnlyDataDir = path.join(root, 'cli-only-data');
+  const cliOnlyCfg = loadConfig(cliOnlyDataDir, {
+    env: {
+      AGY_NEXT_PROMPT_DETECT_APP_PATHS: '',
+      AGY_NEXT_PROMPT_DETECT_IDE_PATHS: '',
+    },
+  });
+  assert.equal(cliOnlyCfg.enableApp, false);
+  assert.equal(cliOnlyCfg.enableCli, true);
+  assert.equal(cliOnlyCfg.enableIde, false);
+
+  // 校验 isClientEnabled 与三端全关硬校验
+  assert.equal(isClientEnabled('desktop', cliOnlyCfg), false);
+  assert.equal(isClientEnabled('cli', cliOnlyCfg), true);
+  assert.equal(isClientEnabled('ide', cliOnlyCfg), false);
+  assert.throws(
+    /** 验证 validateConfig 拒绝三端全关 */
+    () => validateConfig({ enableApp: false, enableCli: false, enableIde: false }),
+  );
+
+  // 2. Stop Hook 与 Worker 在对应端关闭时彻底跳过（不写 threads/、不调模型、不污染 index.json）
+  const dataDir = path.join(root, 'gate-data');
+  saveConfigPatch(dataDir, { enableApp: true, enableCli: false, enableIde: false });
+  const cliCid = '11111111-aaaa-4bbb-8ccc-000000000001';
+  const ideCid = '22222222-aaaa-4bbb-8ccc-000000000002';
+  const appCid = '33333333-aaaa-4bbb-8ccc-000000000003';
+  const cliTranscript = path.join(root, '.gemini', 'antigravity-cli', 'brain', cliCid, 'transcript.jsonl');
+  const ideTranscript = path.join(root, '.gemini', 'antigravity-ide', 'brain', ideCid, 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(cliTranscript), { recursive: true });
+  fs.mkdirSync(path.dirname(ideTranscript), { recursive: true });
+  fs.writeFileSync(cliTranscript, '', 'utf8');
+  fs.writeFileSync(ideTranscript, '', 'utf8');
+
+  let spawnCount = 0;
+  /** 统计不应发生的 worker 派发次数。 */
+  const failSpawner = () => { spawnCount += 1; };
+
+  const cliSkipped = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: cliCid, transcriptPath: cliTranscript, cwd: '/work/cli' },
+    { dataDir, env: {}, spawnWorker: failSpawner, ensureOverlay: false },
+  );
+  assert.equal(cliSkipped.dispatched, false);
+
+  const ideSkipped = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: ideCid, transcriptPath: ideTranscript, cwd: '/work/ide' },
+    { dataDir, env: {}, spawnWorker: failSpawner, ensureOverlay: false },
+  );
+  assert.equal(ideSkipped.dispatched, false);
+  assert.equal(ideSkipped.reason, 'client_disabled');
+  assert.equal(spawnCount, 0);
+  assert.equal(readThreadState(dataDir, cliCid), null);
+  assert.equal(readThreadState(dataDir, ideCid), null);
+
+  // Worker 侧复核：若禁用端任务进入后台 worker（fromHook=true），自动撤回占位记录且不调模型
+  saveThreadState(dataDir, ideCid, { client: 'ide', status: 'generating' });
+  const workerBlocked = await runWorker(
+    {
+      conversationId: ideCid,
+      dataDir,
+      appDataDir: path.join(root, '.gemini', 'antigravity-ide'),
+      transcriptPath: ideTranscript,
+      client: 'ide',
+      mode: 'combined',
+      fromHook: true,
+    },
+    {
+      dataDir,
+      env: {},
+      settleDelayMs: 0,
+      /** 禁用端不应调用模型。 */
+      predictor: async () => {
+        throw new Error('禁用端不应触发预测模型');
+      },
+    },
+  );
+  assert.equal(workerBlocked.status, 'skipped');
+  assert.equal(workerBlocked.skipReason, 'client_disabled');
+  assert.equal(readThreadState(dataDir, ideCid), null);
+
+  // 3. PanelPayload 按已启用端过滤历史列表与 active，但不删除磁盘数据，重开开关即恢复
+  saveThreadState(dataDir, appCid, {
+    title: 'APP 会话',
+    client: 'desktop',
+    status: 'ready',
+    suggestions: [{ id: 's1', tag: '继续', prompt: 'APP 建议', reason: '' }],
+    updatedAt: 1700000001000,
+  });
+  saveThreadState(dataDir, cliCid, {
+    title: 'CLI 会话',
+    client: 'cli',
+    status: 'ready',
+    suggestions: [{ id: 's1', tag: '继续', prompt: 'CLI 建议', reason: '' }],
+    updatedAt: 1700000002000,
+  });
+  saveThreadState(dataDir, ideCid, {
+    title: 'IDE 会话',
+    client: 'ide',
+    status: 'ready',
+    suggestions: [{ id: 's1', tag: '继续', prompt: 'IDE 建议', reason: '' }],
+    updatedAt: 1700000003000,
+  });
+
+  // 仅开 APP 时：CLI/IDE 从 PanelPayload 隐藏，即使显式请求 ideCid 也回退至 APP 最新会话
+  const appOnlyPayload = buildPanelPayload(dataDir, { conversationId: ideCid });
+  assert.deepEqual(appOnlyPayload.recentConversations.map((c) => c.conversationId), [appCid]);
+  assert.equal(appOnlyPayload.latestConversationId, appCid);
+  assert.equal(appOnlyPayload.active?.conversationId, appCid);
+  // 磁盘数据完好保留
+  assert.ok(readThreadState(dataDir, cliCid));
+  assert.ok(readThreadState(dataDir, ideCid));
+
+  // 重新开启 CLI 与 IDE 后，三条历史立即恢复且最新会话回到 ideCid
+  saveConfigPatch(dataDir, { enableCli: true, enableIde: true });
+  const allEnabledPayload = buildPanelPayload(dataDir);
+  assert.equal(allEnabledPayload.recentConversations.length, 3);
+  assert.equal(allEnabledPayload.latestConversationId, ideCid);
+  assert.equal(allEnabledPayload.active?.conversationId, ideCid);
+
+  // 4. 已有历史建议的会话进入新一轮 generating 后若关闭该端，应恢复为 ready 保留旧建议而不删历史
+  saveThreadState(dataDir, cliCid, {
+    title: 'CLI 会话',
+    client: 'cli',
+    status: 'generating',
+    suggestions: [{ id: 's1', tag: '继续', prompt: 'CLI 建议', reason: '' }],
+    updatedAt: 1700000002000,
+  });
+  saveConfigPatch(dataDir, { enableCli: false });
+  const preserveRes = await runWorker(
+    {
+      conversationId: cliCid,
+      dataDir,
+      appDataDir: path.join(root, '.gemini', 'antigravity-cli'),
+      transcriptPath: cliTranscript,
+      client: 'cli',
+      mode: 'combined',
+      fromHook: true,
+    },
+    {
+      dataDir,
+      env: {},
+      settleDelayMs: 0,
+      /** 禁用端不应调用模型。 */
+      predictor: async () => {
+        throw new Error('禁用端不应触发预测模型');
+      },
+    },
+  );
+  assert.equal(preserveRes.status, 'skipped');
+  assert.equal(preserveRes.skipReason, 'client_disabled');
+  const restoredCli = readThreadState(dataDir, cliCid);
+  assert.ok(restoredCli, '已有历史建议的会话不应被删除');
+  assert.equal(restoredCli.status, 'ready');
+  assert.equal(restoredCli.suggestions.length, 1);
+  assert.equal(restoredCli.suggestions[0].prompt, 'CLI 建议');
+
+  // 5. 并发槽位排队等待期间关闭该端，槽位释放后不得调用模型
+  saveConfigPatch(dataDir, { enableCli: true, maxParallelWorkers: 1 });
+  fs.writeFileSync(
+    cliTranscript,
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, content: '请帮我查一下日志' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, content: '已查完日志。' }),
+    ].join('\n'),
+    'utf8',
+  );
+  const slotHold = tryAcquireLockSync(dataDir, 'slot-0');
+  assert.equal(slotHold.acquired, true);
+  let queuedPredictCalls = 0;
+  const queuedPromise = runWorker(
+    {
+      conversationId: cliCid,
+      dataDir,
+      appDataDir: path.join(root, '.gemini', 'antigravity-cli'),
+      transcriptPath: cliTranscript,
+      client: 'cli',
+      mode: 'suggest_only',
+      fromHook: true,
+    },
+    {
+      dataDir,
+      env: {},
+      settleDelayMs: 0,
+      /** 排队期间关闭端后，此回调不应被调用。 */
+      predictor: async () => {
+        queuedPredictCalls += 1;
+        return { suggestions: [], modelUsed: 'gemini-helium-low', durationMs: 10 };
+      },
+    },
+  );
+  // 留出短时间让 Worker 进入槽位等待，然后关闭 CLI 并释放槽位
+  await new Promise(
+    /**
+     * 延迟关闭客户端并释放槽位。
+     * @param {() => void} resolve 兑现回调
+     */
+    (resolve) => setTimeout(resolve, 60),
+  );
+  saveConfigPatch(dataDir, { enableCli: false });
+  slotHold.release();
+
+  const queuedRes = await queuedPromise;
+  assert.equal(queuedRes.status, 'skipped');
+  assert.equal(queuedRes.skipReason, 'client_disabled');
+  assert.equal(queuedPredictCalls, 0);
+
+  // 6. 空建议历史（如 skipped 状态）经新一轮 Stop Hook 标为 generating 后关闭该端，应恢复原状态而不删除历史
+  const emptyHistoryCid = '44444444-aaaa-4bbb-8ccc-000000000004';
+  const emptyHistoryTranscript = path.join(root, '.gemini', 'antigravity-cli', 'brain', emptyHistoryCid, 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(emptyHistoryTranscript), { recursive: true });
+  fs.writeFileSync(emptyHistoryTranscript, '', 'utf8');
+  saveConfigPatch(dataDir, { enableCli: true });
+  saveThreadState(dataDir, emptyHistoryCid, {
+    title: '空建议 CLI 历史',
+    client: 'cli',
+    status: 'skipped',
+    skipReason: 'no_suggestions',
+    suggestions: [],
+    updatedAt: 1700000009000,
+  });
+  const emptyHookPayloads = [];
+  const emptyHookRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: emptyHistoryCid, transcriptPath: emptyHistoryTranscript, cwd: '/work/cli' },
+    {
+      dataDir,
+      env: {},
+      ensureOverlay: false,
+      /** 记录派发给 Worker 的载荷。 */
+      spawnWorker: (p) => { emptyHookPayloads.push(p); },
+    },
+  );
+  assert.equal(emptyHookRes.dispatched, true);
+  assert.equal(emptyHookPayloads[0].createdPlaceholder, false);
+  assert.equal(emptyHookPayloads[0].previousStatus, 'skipped');
+  saveConfigPatch(dataDir, { enableCli: false });
+  const emptyRestoreRes = await runWorker(emptyHookPayloads[0], {
+    dataDir,
+    env: {},
+    settleDelayMs: 0,
+    /** 禁用端不应调用模型。 */
+    predictor: async () => {
+      throw new Error('禁用端不应触发预测模型');
+    },
+  });
+  assert.equal(emptyRestoreRes.status, 'skipped');
+  assert.equal(emptyRestoreRes.skipReason, 'client_disabled');
+  const restoredEmpty = readThreadState(dataDir, emptyHistoryCid);
+  assert.ok(restoredEmpty, '原有无建议历史记录不应被删除');
+  assert.equal(restoredEmpty.status, 'skipped');
+  assert.equal(restoredEmpty.title, '空建议 CLI 历史');
+
+  // 7. 主模型报错触发 fallback 准备切备用模型期间若关闭客户端，shouldAbort 应阻止备用模型调用
+  let fallbackInvokeCount = 0;
+  let abortFallback = false;
+  const abortedFallbackRes = await predictSuggestions({
+    conversationId: cliCid,
+    context: { recent_turns: [{ id: '1', messages: [{ role: 'user', text: '测试 fallback 中止' }] }], suggestion_count: 3 },
+    config: { ...DEFAULT_CONFIG },
+    pluginRoot: PLUGIN_ROOT,
+    binary: '/mock/bin/agy',
+    /**
+     * 模拟第一轮主模型报错后外部关闭客户端，触发中止。
+     * @returns {string | null} 中止原因或 null
+     */
+    shouldAbort: () => (abortFallback ? 'client_disabled' : null),
+    /**
+     * 模拟默认模型不识别，随后在 fallback 尝试前模拟用户关闭客户端。
+     * @returns {Promise<{ code: number, stdout: string, stderr: string, timedOut: boolean }>} 模拟进程结果
+     */
+    runner: async () => {
+      fallbackInvokeCount += 1;
+      abortFallback = true;
+      return {
+        code: 1,
+        stdout: JSON.stringify({
+          status: 'ERROR',
+          error: 'Invalid model selection: gemini-helium-low is not recognized as a known model',
+        }),
+        stderr: '',
+        timedOut: false,
+      };
+    },
+  });
+  assert.equal(fallbackInvokeCount, 1);
+  assert.equal(abortedFallbackRes.__abortedReason, 'client_disabled');
+});
+
+test('宿主归档动态隐藏（取消归档恢复）与删除自动同步清理', async (t) => {
+  const root = createTempDir(t);
+  const dataDir = path.join(root, 'plugin-data');
+  const appDataDir = path.join(root, '.gemini', 'antigravity');
+  const cliAppDataDir = path.join(root, '.gemini', 'antigravity-cli');
+  const convDir = path.join(appDataDir, 'conversations');
+  const annoDir = path.join(appDataDir, 'annotations');
+  const brainDir = path.join(appDataDir, 'brain');
+  const cliConvDir = path.join(cliAppDataDir, 'conversations');
+  const cliBrainDir = path.join(cliAppDataDir, 'brain');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(annoDir, { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+  fs.mkdirSync(cliConvDir, { recursive: true });
+  fs.mkdirSync(cliBrainDir, { recursive: true });
+
+  // 1. pbtxt 归档解析：识别顶层 archived:true，不误判标题引号中的 archived:true 或 archived:false
+  assert.equal(isPbtxtArchived('title:"Demo" archived:true last_user_view_time:{seconds:1}'), true);
+  assert.equal(isPbtxtArchived('archived:true'), true);
+  assert.equal(isPbtxtArchived('title:"Demo" archived:false'), false);
+  assert.equal(isPbtxtArchived('title:"🧩 悬浮窗｜支持 archived:true 同步" last_user_view_time:{seconds:1}'), false);
+
+  saveConfigPatch(dataDir, { enableApp: true, enableCli: true, enableIde: false });
+  const activeCid = 'aaaa1111-1111-4111-8111-111111111111';
+  const archiveCid = 'bbbb2222-2222-4222-8222-222222222222';
+  const deleteCid = 'cccc3333-3333-4333-8333-333333333333';
+  const cliDeleteCid = 'dddd4444-4444-4444-8444-444444444444';
+
+  // 创建宿主会话文件
+  fs.writeFileSync(path.join(convDir, `${activeCid}.db`), 'db');
+  fs.writeFileSync(path.join(annoDir, `${activeCid}.pbtxt`), 'title:"🧩 标题含 archived:true 字符"');
+  fs.writeFileSync(path.join(convDir, `${archiveCid}.db`), 'db');
+  fs.writeFileSync(path.join(annoDir, `${archiveCid}.pbtxt`), 'title:"待归档会话" archived:false');
+  fs.writeFileSync(path.join(convDir, `${deleteCid}.db`), 'db');
+  fs.writeFileSync(path.join(cliConvDir, `${cliDeleteCid}.db`), 'db');
+  fs.mkdirSync(path.join(cliBrainDir, cliDeleteCid), { recursive: true });
+
+  // 预写入 title_states 验证删除同步绝不误伤标题锁仓
+  const deletedTitleStatePath = titleStateFilePath(dataDir, deleteCid);
+  fs.mkdirSync(path.dirname(deletedTitleStatePath), { recursive: true });
+  fs.writeFileSync(deletedTitleStatePath, JSON.stringify({ locked: true }));
+
+  saveThreadState(dataDir, activeCid, {
+    title: '活跃会话',
+    client: 'desktop',
+    status: 'ready',
+    appDataDir,
+    suggestions: [{ id: 's1', tag: '继续', prompt: '继续活跃会话', reason: '' }],
+    updatedAt: 1700000001000,
+  });
+  saveThreadState(dataDir, archiveCid, {
+    title: '待归档会话',
+    client: 'desktop',
+    status: 'ready',
+    appDataDir,
+    suggestions: [{ id: 's1', tag: '继续', prompt: '继续待归档会话', reason: '' }],
+    updatedAt: 1700000002000,
+  });
+  saveThreadState(dataDir, deleteCid, {
+    title: '待删除桌面会话',
+    client: 'desktop',
+    status: 'ready',
+    appDataDir,
+    suggestions: [{ id: 's1', tag: '继续', prompt: '继续待删除会话', reason: '' }],
+    updatedAt: 1700000003000,
+  });
+  saveThreadState(dataDir, cliDeleteCid, {
+    title: '待删除 CLI 会话',
+    client: 'cli',
+    status: 'ready',
+    appDataDir: cliAppDataDir,
+    suggestions: [{ id: 's1', tag: '继续', prompt: '继续 CLI 会话', reason: '' }],
+    updatedAt: 1700000004000,
+  });
+
+  // 初始全部活跃
+  const initialPayload = buildPanelPayload(dataDir);
+  assert.equal(initialPayload.recentConversations.length, 4);
+  assert.equal(initialPayload.latestConversationId, cliDeleteCid);
+
+  // 2. 归档 archiveCid：动态隐藏但保留 threads/<cid>.json；显式请求 archiveCid 自动回退
+  fs.writeFileSync(path.join(annoDir, `${archiveCid}.pbtxt`), 'title:"待归档会话" archived:true');
+  assert.equal(inspectHostConversationState(archiveCid, readThreadState(dataDir, archiveCid)), 'archived');
+  const afterArchive = buildPanelPayload(dataDir, { conversationId: archiveCid });
+  assert.equal(afterArchive.recentConversations.some((c) => c.conversationId === archiveCid), false);
+  assert.equal(afterArchive.active?.conversationId, cliDeleteCid);
+  assert.ok(readThreadState(dataDir, archiveCid));
+
+  // 3. 取消归档 archiveCid：自动恢复显示
+  fs.writeFileSync(path.join(annoDir, `${archiveCid}.pbtxt`), 'title:"待归档会话" archived:false');
+  const afterUnarchive = buildPanelPayload(dataDir);
+  assert.equal(afterUnarchive.recentConversations.some((c) => c.conversationId === archiveCid), true);
+
+  // 4. 删除 deleteCid 与 cliDeleteCid（CLI 即使残留 brain/<cid> 但 .db 已删除也应同步清理）
+  fs.unlinkSync(path.join(convDir, `${deleteCid}.db`));
+  fs.unlinkSync(path.join(cliConvDir, `${cliDeleteCid}.db`));
+  // 再次归档 archiveCid，验证 latest 回退到 activeCid，且 CLI resolveTargetConversationId 跳过已删会话
+  fs.writeFileSync(path.join(annoDir, `${archiveCid}.pbtxt`), 'title:"待归档会话" archived:true');
+
+  const afterDelete = buildPanelPayload(dataDir, { conversationId: deleteCid });
+  assert.deepEqual(afterDelete.recentConversations.map((c) => c.conversationId), [activeCid]);
+  assert.equal(afterDelete.latestConversationId, activeCid);
+  assert.equal(afterDelete.active?.conversationId, activeCid);
+  assert.equal(readThreadState(dataDir, deleteCid), null);
+  assert.equal(readThreadState(dataDir, cliDeleteCid), null);
+  assert.equal(Boolean(readIndex(dataDir).conversations[deleteCid]), false);
+  assert.equal(Boolean(readIndex(dataDir).conversations[cliDeleteCid]), false);
+  assert.equal(fs.existsSync(deletedTitleStatePath), true);
+
+  const resolvedTarget = resolveTargetConversationId(dataDir, { preferCli: true });
+  assert.equal(resolvedTarget.conversationId, activeCid);
+
+  // 5. generating 状态下即使宿主文件暂未落盘也不误删
+  const generatingCid = 'eeee5555-5555-4555-8555-555555555555';
+  assert.equal(
+    inspectHostConversationState(generatingCid, { appDataDir, status: 'generating' }),
+    'active',
+  );
+  // appDataDir 为空时安全返回 active
+  assert.equal(
+    inspectHostConversationState(generatingCid, { appDataDir: '', status: 'ready' }),
+    'active',
+  );
+
+  // 6. 将全部剩余会话归档后，MCP regenerate_suggestions({}) 不应命中隐藏归档会话并派发 Worker
+  fs.writeFileSync(path.join(annoDir, `${activeCid}.pbtxt`), 'title:"活跃会话" archived:true');
+  let spawnedOnArchived = 0;
+  const server = createNextPromptServer({
+    dataDir,
+    pluginRoot: PLUGIN_ROOT,
+    env: { ...process.env, AGY_NEXT_PROMPT_DISABLE_OVERLAY: '1' },
+    /** 记录是否误派发归档会话重算。 */
+    spawnWorker: () => {
+      spawnedOnArchived += 1;
+    },
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const mcpClient = new Client({ name: 'archive-regen-test', version: '0.1.0' });
+  await Promise.all([server.connect(serverTransport), mcpClient.connect(clientTransport)]);
+  try {
+    const regenRes = await mcpClient.callTool({ name: 'regenerate_suggestions', arguments: {} });
+    assert.equal(spawnedOnArchived, 0);
+    assert.equal(regenRes.structuredContent.recentConversations.length, 0);
+    assert.equal(regenRes.structuredContent.active, null);
+  } finally {
+    await Promise.all([mcpClient.close(), server.close()]);
+  }
 });
 
 

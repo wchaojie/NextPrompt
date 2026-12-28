@@ -695,6 +695,21 @@ export async function predictTitleOnly(params) {
   let usedModel = primaryModel;
   try {
     for (let i = 0; i < modelsToTry.length; i += 1) {
+      // 每次实际调用主模型或 fallback 备用模型前复核中止条件（如用户中途关闭该端或暂停开关）
+      if (typeof params.shouldAbort === 'function') {
+        const abortReason = params.shouldAbort();
+        if (abortReason) {
+          finalStatus = 'skipped';
+          return {
+            abortedStatus: abortReason,
+            titleCandidate: null,
+            modelUsed: usedModel,
+            durationMs: Math.max(1, Date.now() - startedAt),
+            ephemeralConversationId: null,
+            usage: {},
+          };
+        }
+      }
       const model = modelsToTry[i];
       usedModel = model;
       const remainingSec = Math.floor((deadline - Date.now()) / 1000);
@@ -796,6 +811,22 @@ export async function predictSuggestions(params) {
   let usedModel = primaryModel;
   try {
     for (let i = 0; i < modelsToTry.length; i += 1) {
+      // 每次实际调用主模型或 fallback 备用模型前复核中止条件（如用户中途关闭该端或暂停开关）
+      if (typeof params.shouldAbort === 'function') {
+        const abortReason = params.shouldAbort();
+        if (abortReason) {
+          finalStatus = 'skipped';
+          return {
+            __abortedReason: abortReason,
+            suggestions: [],
+            titleCandidate: null,
+            modelUsed: usedModel,
+            durationMs: Math.max(1, Date.now() - startedAt),
+            ephemeralConversationId: null,
+            usage: {},
+          };
+        }
+      }
       const model = modelsToTry[i];
       usedModel = model;
       const remainingSec = Math.floor((deadline - Date.now()) / 1000);

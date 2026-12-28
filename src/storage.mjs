@@ -8,6 +8,7 @@ import {
   DEFAULT_MODEL,
   atomicWriteJsonSync,
   buildSettingsPayload,
+  isClientEnabled,
   loadConfig,
   readJsonObjectSync,
 } from './config.mjs';
@@ -709,31 +710,218 @@ export function titleStateFilePath(dataDir, conversationId) {
 }
 
 /**
+ * 判断 annotations pbtxt 原文是否声明了顶层 archived:true（先剥离双引号字面量，避免标题含 archived:true 误判）。
+ * @param {unknown} pbtxtText pbtxt 原文
+ * @returns {boolean} 已归档返回 true，否则返回 false
+ */
+export function isPbtxtArchived(pbtxtText) {
+  if (typeof pbtxtText !== 'string' || !pbtxtText) {
+    return false;
+  }
+  const stripped = pbtxtText.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  return /(?:^|\s)archived:\s*true(?=$|\s)/.test(stripped);
+}
+
+/**
+ * 检测单条会话在 Antigravity 宿主目录中的实时状态（与 macOS 悬浮窗保持完全一致的判定规则）：
+ * - 无可靠 appDataDir 或宿主目录未就绪时安全返回 'active'（绝不误删测试或离线数据）；
+ * - 先判删除（非 generating 状态下：conversations/ 存在时检查 <cid>.db/.pb，否则回退检查 brain/<cid> 与 transcriptPath）；
+ * - 再判归档（检查 annotations/<cid>.pbtxt 顶层 archived:true）。
+ * @param {string} conversationId 会话 UUID
+ * @param {Record<string, unknown> | null | undefined} thread 单会话状态对象
+ * @returns {'active' | 'archived' | 'deleted'} 宿主侧会话同步状态
+ */
+export function inspectHostConversationState(conversationId, thread) {
+  let cid;
+  try {
+    cid = validateConversationId(conversationId);
+  } catch {
+    return 'active';
+  }
+  const rawAppDataDir = typeof thread?.appDataDir === 'string' ? thread.appDataDir.trim() : '';
+  if (!rawAppDataDir) {
+    return 'active';
+  }
+
+  let rootStat;
+  try {
+    rootStat = fs.statSync(rawAppDataDir);
+  } catch {
+    return 'active';
+  }
+  if (!rootStat.isDirectory()) {
+    return 'active';
+  }
+
+  const conversationsDir = path.join(rawAppDataDir, 'conversations');
+  const brainDir = path.join(rawAppDataDir, 'brain');
+  let hasConversationsDir = false;
+  let hasBrainDir = false;
+  try {
+    hasConversationsDir = fs.statSync(conversationsDir).isDirectory();
+  } catch {
+    hasConversationsDir = false;
+  }
+  try {
+    hasBrainDir = fs.statSync(brainDir).isDirectory();
+  } catch {
+    hasBrainDir = false;
+  }
+  if (!hasConversationsDir && !hasBrainDir) {
+    return 'active';
+  }
+
+  // 1. 删除判定（generating 占位态暂不触发删除，避免宿主刚落盘瞬间误清）
+  const status = typeof thread?.status === 'string' ? thread.status : 'idle';
+  if (status !== 'generating') {
+    if (hasConversationsDir) {
+      const dbExists = fs.existsSync(path.join(conversationsDir, `${cid}.db`));
+      const pbExists = fs.existsSync(path.join(conversationsDir, `${cid}.pb`));
+      if (!dbExists && !pbExists) {
+        return 'deleted';
+      }
+    } else if (hasBrainDir) {
+      const convBrainExists = fs.existsSync(path.join(brainDir, cid));
+      const transcriptPath = typeof thread?.transcriptPath === 'string' ? thread.transcriptPath.trim() : '';
+      const transcriptExists = Boolean(transcriptPath) && fs.existsSync(transcriptPath);
+      if (!convBrainExists && !transcriptExists) {
+        return 'deleted';
+      }
+    }
+  }
+
+  // 2. 归档判定（仅动态隐藏，保留磁盘缓存以便取消归档后自动恢复）
+  const pbtxtPath = path.join(rawAppDataDir, 'annotations', `${cid}.pbtxt`);
+  if (fs.existsSync(pbtxtPath)) {
+    try {
+      const raw = fs.readFileSync(pbtxtPath, 'utf8');
+      if (isPbtxtArchived(raw)) {
+        return 'archived';
+      }
+    } catch {
+      return 'active';
+    }
+  }
+  return 'active';
+}
+
+/**
+ * 同步索引与宿主侧归档/删除状态：
+ * - 已删除会话自动从本地 index.json 与 threads/<cid>.json 清理（不触碰 title_states/）；
+ * - 已归档会话仅从返回视图中隐藏，保留磁盘缓存以便取消归档自动恢复。
+ * @param {string} dataDir 插件数据目录
+ * @param {{ latestConversationId: string | null, conversations: Record<string, Record<string, unknown>> }} index 索引对象
+ * @returns {{ activeIndex: { latestConversationId: string | null, conversations: Record<string, Record<string, unknown>> }, archivedIds: Set<string>, deletedIds: Set<string> }} 过滤后的活跃索引与状态集合
+ */
+export function syncIndexWithHostState(dataDir, index) {
+  const activeConversations = {};
+  const archivedIds = new Set();
+  const deletedIds = new Set();
+
+  for (const [cid, item] of Object.entries(index.conversations || {})) {
+    const thread = readThreadState(dataDir, cid);
+    if (!thread) {
+      continue;
+    }
+    const hostState = inspectHostConversationState(cid, thread);
+    if (hostState === 'deleted') {
+      deletedIds.add(cid);
+      removeThreadState(dataDir, cid);
+      continue;
+    }
+    if (hostState === 'archived') {
+      archivedIds.add(cid);
+      continue;
+    }
+    activeConversations[cid] = item;
+  }
+
+  let latestConversationId = index.latestConversationId || null;
+  if (latestConversationId && !activeConversations[latestConversationId]) {
+    const sorted = Object.values(activeConversations).sort(
+      /**
+       * 按更新时间降序选出次新活跃会话作为 latestConversationId。
+       * @param {Record<string, unknown>} a 前一项
+       * @param {Record<string, unknown>} b 后一项
+       * @returns {number} 排序差值
+       */
+      (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+    );
+    latestConversationId = sorted[0]?.conversationId || null;
+  }
+
+  return {
+    activeIndex: { latestConversationId, conversations: activeConversations },
+    archivedIds,
+    deletedIds,
+  };
+}
+
+/**
  * 拼装前端 MCP App 面板所需的完整 PanelPayload。
  * @param {string} dataDir 插件数据目录
  * @param {{ conversationId?: string, legacyPluginWarning?: string | null }} [options={}] 可选目标会话 ID 与警告文案
  * @returns {Record<string, unknown>} 符合 PanelPayload 契约的完整对象
  */
 export function buildPanelPayload(dataDir, options = {}) {
-  const config = loadConfig(dataDir);
-  const index = pruneIndex(readIndex(dataDir), MAX_RECENT_CONVERSATIONS);
-  const recentConversations = Object.values(index.conversations).sort(
-    /**
-     * 按更新时间降序输出最近会话列表。
-     * @param {Record<string, unknown>} a 前一项
-     * @param {Record<string, unknown>} b 后一项
-     * @returns {number} 排序差值
-     */
-    (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+  const config = loadConfig(dataDir, { env: options.env });
+  const rawIndex = pruneIndex(readIndex(dataDir), MAX_RECENT_CONVERSATIONS);
+  const { activeIndex: index, archivedIds, deletedIds } = syncIndexWithHostState(dataDir, rawIndex);
+  const recentConversations = Object.values(index.conversations)
+    .filter(
+      /**
+       * 仅展示当前已开启客户端的历史会话，未启用端数据保留在磁盘但不出现在侧边栏列表中。
+       * @param {Record<string, unknown>} item 索引会话摘要
+       * @returns {boolean} 对应端已启用返回 true
+       */
+      (item) => isClientEnabled(item.client, config),
+    )
+    .sort(
+      /**
+       * 按更新时间降序输出最近会话列表。
+       * @param {Record<string, unknown>} a 前一项
+       * @param {Record<string, unknown>} b 后一项
+       * @returns {number} 排序差值
+       */
+      (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+    );
+
+  const enabledIdSet = new Set(
+    recentConversations.map(
+      /**
+       * 提取可见会话 ID 集合。
+       * @param {Record<string, unknown>} item 会话摘要
+       * @returns {string} 会话 ID
+       */
+      (item) => String(item.conversationId),
+    ),
   );
+  const latestConversationId = (index.latestConversationId && enabledIdSet.has(index.latestConversationId))
+    ? index.latestConversationId
+    : (recentConversations[0]?.conversationId || null);
 
   let targetId = null;
   if (typeof options.conversationId === 'string' && options.conversationId.trim()) {
-    targetId = validateConversationId(options.conversationId);
-  } else if (index.latestConversationId) {
-    targetId = index.latestConversationId;
-  } else if (recentConversations.length > 0) {
-    targetId = recentConversations[0].conversationId;
+    const requestedId = validateConversationId(options.conversationId);
+    const requestedThread = readThreadState(dataDir, requestedId);
+    const requestedHostState = requestedThread
+      ? inspectHostConversationState(requestedId, requestedThread)
+      : 'active';
+    if (requestedHostState === 'deleted') {
+      removeThreadState(dataDir, requestedId);
+    }
+    if (
+      archivedIds.has(requestedId)
+      || deletedIds.has(requestedId)
+      || requestedHostState !== 'active'
+      || (requestedThread && !isClientEnabled(requestedThread.client, config))
+    ) {
+      targetId = latestConversationId;
+    } else {
+      targetId = requestedId;
+    }
+  } else {
+    targetId = latestConversationId;
   }
 
   let active = null;
@@ -749,7 +937,7 @@ export function buildPanelPayload(dataDir, options = {}) {
   }
 
   return {
-    latestConversationId: index.latestConversationId || recentConversations[0]?.conversationId || null,
+    latestConversationId,
     active,
     recentConversations,
     settings: buildSettingsPayload(config, { env: options.env }),
@@ -769,7 +957,8 @@ export function buildPanelPayload(dataDir, options = {}) {
  * @returns {{ conversationId: string | null, matchedBy: 'explicit' | 'pane' | 'latest_cli' | 'latest' | 'none', recentConversations: Array<Record<string, unknown>> }} 解析结果
  */
 export function resolveTargetConversationId(dataDir, options = {}) {
-  const index = pruneIndex(readIndex(dataDir), MAX_RECENT_CONVERSATIONS);
+  const rawIndex = pruneIndex(readIndex(dataDir), MAX_RECENT_CONVERSATIONS);
+  const { activeIndex: index } = syncIndexWithHostState(dataDir, rawIndex);
   const recentConversations = Object.values(index.conversations).sort(
     /**
      * 按更新时间降序排列最近会话。

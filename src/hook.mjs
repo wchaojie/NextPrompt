@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { loadConfig, resolveDataDir } from './config.mjs';
+import { isClientEnabled, loadConfig, resolveDataDir } from './config.mjs';
 import {
   computeDynamicLockStaleMs,
   readThreadState,
@@ -82,7 +82,9 @@ const VALUE_FLAGS = new Set([
   'language',
   'days',
   'suggestion-count',
+  'enable-app',
   'enable-cli',
+  'enable-ide',
   'enabled',
   'overlay',
   'combined-title',
@@ -178,12 +180,15 @@ export function isRecursiveWorkerEnv(env = process.env) {
 }
 
 /**
- * 根据客户端类型与统一配置，决定本轮执行模式（提示词预测始终覆盖桌面端、IDE 与 CLI，自动命名保留 CLI 子开关）。
+ * 根据客户端类型与统一配置，决定本轮执行模式（先检查对应端总开关，再结合提示词与自动命名主从门控）。
  * @param {'desktop' | 'cli' | 'ide'} client 客户端类型
  * @param {Record<string, unknown>} config 插件配置对象
  * @returns {'combined' | 'suggest_only' | 'title_only' | 'skip'} 本轮执行模式
  */
 export function resolveExecutionMode(client, config) {
+  if (!isClientEnabled(client, config)) {
+    return 'skip';
+  }
   const titleMainEnabled = config?.titleEnabled !== undefined
     ? Boolean(config.titleEnabled)
     : config?.enableCombinedTitle !== false;
@@ -240,7 +245,7 @@ export function handleHookEvent(event, options) {
     return { dispatched: false, reason: 'worker_recursion' };
   }
   const dataDir = options.dataDir;
-  const config = loadConfig(dataDir);
+  const config = loadConfig(dataDir, { env });
   const titleMainEnabled = config.titleEnabled !== undefined
     ? Boolean(config.titleEnabled)
     : config.enableCombinedTitle !== false;
@@ -265,8 +270,8 @@ export function handleHookEvent(event, options) {
   }
 
   const allowCliDiscovery = Boolean(
-    config.enabled
-    || (titleMainEnabled && config.titleEnableCli !== false),
+    config.enableCli
+    && (config.enabled || (titleMainEnabled && config.titleEnableCli !== false)),
   );
   const targetAppDataDir = resolveHookAppDataDir(event, { enableCli: allowCliDiscovery, env });
   if (!targetAppDataDir) {
@@ -298,6 +303,10 @@ export function handleHookEvent(event, options) {
     }
   }
 
+  if (!isClientEnabled(client, config)) {
+    return { dispatched: false, reason: 'client_disabled' };
+  }
+
   const mode = resolveExecutionMode(client, config);
   if (mode === 'skip') {
     return { dispatched: false, reason: 'disabled' };
@@ -312,6 +321,9 @@ export function handleHookEvent(event, options) {
   );
 
   // 仅当需要产出下一步建议时才写入 threads/<cid>.json 与拉起悬浮窗；title_only 全程不触碰建议态
+  const createdPlaceholder = Boolean((mode === 'combined' || mode === 'suggest_only') && !existing);
+  const previousStatus = existing?.status || '';
+  const previousUpdatedAt = typeof existing?.updatedAt === 'number' ? existing.updatedAt : 0;
   if (mode === 'combined' || mode === 'suggest_only') {
     const preserveGenerating = Boolean(
       existing
@@ -355,6 +367,9 @@ export function handleHookEvent(event, options) {
     sourceAppName: terminalSource.name,
     tmuxPane: tmuxCtx.pane,
     tmuxSocket: tmuxCtx.socket,
+    createdPlaceholder,
+    previousStatus,
+    previousUpdatedAt,
     force: false,
     fromHook: true,
     terminationReason,
@@ -371,6 +386,52 @@ export function handleHookEvent(event, options) {
     }
   }
   return { dispatched: true, conversationId: cid, mode };
+}
+
+/**
+ * 客户端被关闭或暂停时安全处理预写入的 generating 占位状态：
+ * - 若本轮确认为新建空占位（createdPlaceholder=true 且无历史建议），或无旧记录标识的纯空占位，撤回清理；
+ * - 若该会话此前已有历史记录（无论原本是 ready 含建议，还是 skipped/idle/error 等空建议历史），恢复原状态并保留原记录，绝不删除历史。
+ * @param {string} dataDir 插件数据目录
+ * @param {string} cid 会话 UUID
+ * @param {Record<string, unknown> | null} existing 当前读取到的会话状态
+ * @param {'desktop' | 'cli' | 'ide'} client 客户端类型
+ * @param {Record<string, unknown>} config 当前插件配置
+ * @param {{ createdPlaceholder?: boolean, previousStatus?: string, previousUpdatedAt?: number }} [meta={}] 占位元信息
+ */
+function restoreOrDiscardDisabledClientPlaceholder(dataDir, cid, existing, client, config, meta = {}) {
+  if (!existing || existing.status !== 'generating') {
+    return;
+  }
+  const hasPreviousSuggestions = Array.isArray(existing.suggestions) && existing.suggestions.length > 0;
+  const hasExplicitPreviousRecord = meta.createdPlaceholder === false
+    || (typeof meta.previousStatus === 'string' && meta.previousStatus.length > 0 && meta.previousStatus !== 'generating');
+  const shouldRemove = !hasPreviousSuggestions && !hasExplicitPreviousRecord;
+
+  if (shouldRemove) {
+    removeThreadState(dataDir, cid);
+    return;
+  }
+
+  const restoredStatus = (typeof meta.previousStatus === 'string' && meta.previousStatus && meta.previousStatus !== 'generating')
+    ? meta.previousStatus
+    : (hasPreviousSuggestions ? 'ready' : 'idle');
+  const restoredUpdatedAt = (typeof meta.previousUpdatedAt === 'number' && meta.previousUpdatedAt > 0)
+    ? meta.previousUpdatedAt
+    : (typeof existing.updatedAt === 'number' && existing.updatedAt > 0 ? existing.updatedAt : Date.now());
+
+  saveThreadState(
+    dataDir,
+    cid,
+    {
+      client,
+      status: restoredStatus,
+      error: '',
+      skipReason: restoredStatus === 'skipped' ? (existing.skipReason || '') : '',
+      updatedAt: restoredUpdatedAt,
+    },
+    { updateLatest: false, defaultModel: config?.model },
+  );
 }
 
 /**
@@ -406,13 +467,17 @@ async function runTitleOnlyWorker(payload, options) {
         await sleepMs(delayMs);
       }
 
-      const latestConfig = loadConfig(dataDir);
+      const latestConfig = loadConfig(dataDir, { env });
       const appDataDir = (typeof payload?.appDataDir === 'string' && payload.appDataDir.trim())
         ? path.resolve(payload.appDataDir)
         : resolveConversationAppDataDir(cid, { enableCli: true, env });
       const client = (payload?.client === 'cli' || payload?.client === 'ide' || payload?.client === 'desktop')
         ? payload.client
         : detectClientKind(appDataDir);
+
+      if (fromHook && !isClientEnabled(client, latestConfig)) {
+        return { status: 'client_disabled', conversation_id: cid, client };
+      }
 
       // 过渡期旧 agy-title 精确退让校验：防止无锁并发双跑互锁
       if (fromHook) {
@@ -438,7 +503,9 @@ async function runTitleOnlyWorker(payload, options) {
       return processTitleOnlyConversation({
         conversationId: cid,
         dataDir: titleDataDir,
+        configDataDir: dataDir,
         appDataDir,
+        client,
         config: latestConfig,
         apply: true,
         fromHook,
@@ -448,27 +515,55 @@ async function runTitleOnlyWorker(payload, options) {
         initialTitleWaitMs: options.initialTitleWaitMs,
         sqliteAvailable: options.sqliteAvailable,
         /**
-         * 在全局并发槽位锁内执行纯标题模型调用（共享总 deadline）。
+         * 在全局并发槽位锁内执行纯标题模型调用（获取槽位后重读主配置，防排队期间关端或暂停仍触发调用）。
          * @param {Record<string, unknown>} context 标题上下文
-         * @returns {Promise<{ titleCandidate: Record<string, unknown>, usage?: Record<string, unknown>, modelUsed?: string }>} 标题模型结果
+         * @returns {Promise<{ titleCandidate?: Record<string, unknown>, usage?: Record<string, unknown>, modelUsed?: string, abortedStatus?: string }>} 标题模型结果
          */
         generateTitle: async (context) => {
           const slotRes = await withWorkerSlot(
             dataDir,
             latestConfig.maxParallelWorkers,
             /**
-             * 调用纯标题独立轻量模型。
-             * @returns {Promise<{ titleCandidate: Record<string, unknown>, usage?: Record<string, unknown>, modelUsed?: string }>} 标题预测结果
+             * 获取并发槽位后先复核最新主配置，再调用纯标题独立轻量模型。
+             * @returns {Promise<{ titleCandidate?: Record<string, unknown>, usage?: Record<string, unknown>, modelUsed?: string, abortedStatus?: string }>} 标题预测结果
              */
-            async () => titlePredictorFn({
-              conversationId: cid,
-              context,
-              config: latestConfig,
-              pluginRoot,
-              dataDir,
-              purpose: 'title_only',
-              deadline,
-            }),
+            async () => {
+              /**
+               * 在每次尝试调用或降级重试纯标题模型前，重读主配置检查客户端与命名开关。
+               * @returns {string | null} 需要中止时返回原因码，允许继续返回 null
+               */
+              const checkTitleAbort = () => {
+                if (!fromHook) {
+                  return null;
+                }
+                const liveCfg = loadConfig(dataDir, { env });
+                if (!isClientEnabled(client, liveCfg)) {
+                  return 'client_disabled';
+                }
+                if (!liveCfg.titleEnabled) {
+                  return 'disabled';
+                }
+                if (client === 'cli' && !liveCfg.titleEnableCli) {
+                  return 'cli_disabled';
+                }
+                return null;
+              };
+              const abortNow = checkTitleAbort();
+              if (abortNow) {
+                return { abortedStatus: abortNow };
+              }
+              const slotConfig = loadConfig(dataDir, { env });
+              return titlePredictorFn({
+                conversationId: cid,
+                context,
+                config: slotConfig,
+                pluginRoot,
+                dataDir,
+                purpose: 'title_only',
+                deadline,
+                shouldAbort: checkTitleAbort,
+              });
+            },
             { waitMs: slotWaitMs, staleMs },
           );
           if (!slotRes.acquired) {
@@ -512,7 +607,7 @@ export async function runWorker(payload, options = {}) {
   const titleDataDir = options.titleDataDir || resolveTitleDataDir(env, dataDir);
   const force = Boolean(payload?.force);
   const fromHook = Boolean(payload?.fromHook);
-  const config = loadConfig(dataDir);
+  const config = loadConfig(dataDir, { env });
 
   if (payload?.mode === 'title_only' && !force) {
     return runTitleOnlyWorker(payload, {
@@ -550,7 +645,7 @@ export async function runWorker(payload, options = {}) {
         await sleepMs(delayMs);
       }
 
-      const latestConfig = loadConfig(dataDir);
+      const latestConfig = loadConfig(dataDir, { env });
       const existing = readThreadState(dataDir, cid);
       const appDataDir = (typeof payload?.appDataDir === 'string' && payload.appDataDir.trim())
         ? path.resolve(payload.appDataDir)
@@ -565,6 +660,20 @@ export async function runWorker(payload, options = {}) {
         if (existing?.client === 'ide' || isIdeWorkspaceConversation(cid, { cwd, env })) {
           client = 'ide';
         }
+      }
+      const placeholderMeta = {
+        createdPlaceholder: payload?.createdPlaceholder,
+        previousStatus: typeof payload?.previousStatus === 'string' ? payload.previousStatus : '',
+        previousUpdatedAt: typeof payload?.previousUpdatedAt === 'number' ? payload.previousUpdatedAt : 0,
+      };
+      if (!force && !isClientEnabled(client, latestConfig)) {
+        restoreOrDiscardDisabledClientPlaceholder(dataDir, cid, existing, client, latestConfig, placeholderMeta);
+        return {
+          conversationId: cid,
+          client,
+          status: 'skipped',
+          skipReason: 'client_disabled',
+        };
       }
       const sourceAppBundleId = typeof payload?.sourceAppBundleId === 'string' && payload.sourceAppBundleId.trim()
         ? payload.sourceAppBundleId.trim()
@@ -738,18 +847,43 @@ export async function runWorker(payload, options = {}) {
         dataDir,
         latestConfig.maxParallelWorkers,
         /**
-         * 在全局并发槽位锁内执行单次独立轻量模型调用（同时产出标题与下一步建议）。
-         * @returns {Promise<Record<string, unknown>>} 模型预测结果
+         * 获取并发槽位后先重读最新配置复核客户端与总开关，并在主模型与 fallback 备用模型每次调用前持续校验。
+         * @returns {Promise<Record<string, unknown>>} 模型预测结果或提前中止标记
          */
-        async () => predictorFn({
-          conversationId: cid,
-          context: combinedContext,
-          config: latestConfig,
-          pluginRoot,
-          mode: titleEligible ? 'combined' : 'suggest_only',
-          dataDir,
-          deadline,
-        }),
+        async () => {
+          /**
+           * 每次尝试调用主模型或 fallback 备用模型前实时复核客户端与自动预测开关。
+           * @returns {string | null} 需中止时返回原因码，允许继续返回 null
+           */
+          const checkPredictAbort = () => {
+            if (force) {
+              return null;
+            }
+            const liveCfg = loadConfig(dataDir, { env });
+            if (!isClientEnabled(client, liveCfg)) {
+              return 'client_disabled';
+            }
+            if (!liveCfg.enabled) {
+              return 'disabled';
+            }
+            return null;
+          };
+          const abortNow = checkPredictAbort();
+          if (abortNow) {
+            return { __abortedReason: abortNow };
+          }
+          const slotConfig = loadConfig(dataDir, { env });
+          return predictorFn({
+            conversationId: cid,
+            context: combinedContext,
+            config: slotConfig,
+            pluginRoot,
+            mode: titleEligible ? 'combined' : 'suggest_only',
+            dataDir,
+            deadline,
+            shouldAbort: checkPredictAbort,
+          });
+        },
         { waitMs: slotWaitMs, staleMs },
       );
 
@@ -773,9 +907,28 @@ export async function runWorker(payload, options = {}) {
       }
 
       const prediction = slotRes.value;
-      // 模型耗时数秒期间 IDE 可能刚把新会话 ID 刷入 state.vscdb，落盘前再复核一次
+      // 模型耗时或槽位排队期间配置可能变更，或 IDE 刚把新会话 ID 刷入 state.vscdb，落盘前重读最新配置复核
+      const postConfig = loadConfig(dataDir, { env });
       if (client === 'desktop' && isIdeWorkspaceConversation(cid, { cwd: effectiveCwd, env })) {
         client = 'ide';
+      }
+      if (prediction?.__abortedReason === 'client_disabled' || (!force && !isClientEnabled(client, postConfig))) {
+        restoreOrDiscardDisabledClientPlaceholder(dataDir, cid, existing, client, postConfig, placeholderMeta);
+        return {
+          conversationId: cid,
+          client,
+          status: 'skipped',
+          skipReason: 'client_disabled',
+        };
+      }
+      if (prediction?.__abortedReason === 'disabled') {
+        restoreOrDiscardDisabledClientPlaceholder(dataDir, cid, existing, client, postConfig, placeholderMeta);
+        return {
+          conversationId: cid,
+          client,
+          status: 'skipped',
+          skipReason: 'disabled',
+        };
       }
 
       let effectiveTitle = title || existing?.title || '';
@@ -807,7 +960,13 @@ export async function runWorker(payload, options = {}) {
       );
 
       // 若本轮合并产出了标题候选，安全校验并双通道写回（标题异常绝不影响已落盘的建议）
-      if (titleEligible && prediction?.titleCandidate) {
+      const postTitleMainEnabled = postConfig.titleEnabled !== undefined
+        ? Boolean(postConfig.titleEnabled)
+        : postConfig.enableCombinedTitle !== false;
+      const postWantTitle = postTitleMainEnabled
+        && (force || isClientEnabled(client, postConfig))
+        && (client === 'cli' ? postConfig.titleEnableCli !== false : true);
+      if (titleEligible && postWantTitle && prediction?.titleCandidate) {
         try {
           const titleApplied = await applyCombinedTitleResult({
             conversationId: cid,
@@ -821,8 +980,31 @@ export async function runWorker(payload, options = {}) {
             fromHook,
             appDataDir,
             titleDataDir,
-            allowPbtxtFallback: latestConfig.titleAllowPbtxtFallback !== false,
+            allowPbtxtFallback: postConfig.titleAllowPbtxtFallback !== false,
             env,
+            /**
+             * 在重名查询与二次重试完成、即将执行标题写回前，最后一次重读主配置校验客户端与标题开关。
+             * @returns {string | null} 需中止写入返回原因码，允许写回返回 null
+             */
+            shouldAbortBeforeWrite: () => {
+              if (force) {
+                return null;
+              }
+              const writeCfg = loadConfig(dataDir, { env });
+              if (!isClientEnabled(client, writeCfg)) {
+                return 'client_disabled';
+              }
+              const writeTitleOn = writeCfg.titleEnabled !== undefined
+                ? Boolean(writeCfg.titleEnabled)
+                : writeCfg.enableCombinedTitle !== false;
+              if (!writeTitleOn) {
+                return 'disabled';
+              }
+              if (client === 'cli' && writeCfg.titleEnableCli === false) {
+                return 'cli_disabled';
+              }
+              return null;
+            },
             /**
              * 首轮联合模型仍产出重名标题时，在共享总 deadline 剩余时间充足时执行一次轻量重试。
              * @param {string[]} conflicts 冲突标题列表
@@ -834,24 +1016,54 @@ export async function runWorker(payload, options = {}) {
               }
               const retrySlot = await withWorkerSlot(
                 dataDir,
-                latestConfig.maxParallelWorkers,
+                postConfig.maxParallelWorkers,
                 /**
-                 * 调用纯标题模型完成重名避让。
-                 * @returns {Promise<Record<string, unknown>>} 模型返回
+                 * 获取槽位后先复核最新配置，再调用纯标题模型完成重名避让。
+                 * @returns {Promise<Record<string, unknown> | null>} 模型返回或中止空值
                  */
-                async () => titlePredictorFn({
-                  conversationId: cid,
-                  context: {
-                    ...titleSnap.context,
-                    conflicting_titles: conflicts,
-                    naming_feedback: '候选与已有会话重名。请用对话里真实的项目、模块或内容主题区分；无法区分就 keep，不编造编号。',
-                  },
-                  config: latestConfig,
-                  pluginRoot,
-                  dataDir,
-                  purpose: 'combined_conflict_retry',
-                  deadline,
-                }),
+                async () => {
+                  /**
+                   * 每次尝试调用或降级重试标题模型前复核最新配置。
+                   * @returns {string | null} 需中止返回原因码，否则返回 null
+                   */
+                  const checkRetryAbort = () => {
+                    if (force) {
+                      return null;
+                    }
+                    const liveCfg = loadConfig(dataDir, { env });
+                    if (!isClientEnabled(client, liveCfg)) {
+                      return 'client_disabled';
+                    }
+                    const liveTitleOn = liveCfg.titleEnabled !== undefined
+                      ? Boolean(liveCfg.titleEnabled)
+                      : liveCfg.enableCombinedTitle !== false;
+                    if (!liveTitleOn) {
+                      return 'disabled';
+                    }
+                    if (client === 'cli' && liveCfg.titleEnableCli === false) {
+                      return 'cli_disabled';
+                    }
+                    return null;
+                  };
+                  if (checkRetryAbort()) {
+                    return null;
+                  }
+                  const retryCfg = loadConfig(dataDir, { env });
+                  return titlePredictorFn({
+                    conversationId: cid,
+                    context: {
+                      ...titleSnap.context,
+                      conflicting_titles: conflicts,
+                      naming_feedback: '候选与已有会话重名。请用对话里真实的项目、模块或内容主题区分；无法区分就 keep，不编造编号。',
+                    },
+                    config: retryCfg,
+                    pluginRoot,
+                    dataDir,
+                    purpose: 'combined_conflict_retry',
+                    deadline,
+                    shouldAbort: checkRetryAbort,
+                  });
+                },
                 { waitMs: Math.max(1_000, deadline - Date.now()), staleMs },
               );
               return retrySlot.acquired ? retrySlot.value?.titleCandidate : null;

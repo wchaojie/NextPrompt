@@ -31,7 +31,7 @@ interface SuggestionItem {
 interface ConversationSummary {
   conversationId: string;
   title: string;
-  client: "desktop" | "cli";
+  client: "desktop" | "cli" | "ide";
   status: "idle" | "generating" | "ready" | "error" | "skipped";
   updatedAt: number;
   suggestionCount: number;
@@ -59,6 +59,9 @@ interface PluginSettings {
   systemLanguage?: string;
   availableLanguages?: Array<{ id: string; label: string }>;
   enabled: boolean;
+  enableApp?: boolean;
+  enableCli?: boolean;
+  enableIde?: boolean;
   overlayEnabled?: boolean;
   overlayGlassEnabled?: boolean;
   enableCombinedTitle?: boolean;
@@ -85,7 +88,7 @@ interface ShortcutActionMeta {
 
 /** 与 macOS 悬浮窗及后端完全一致的 15 项全局快捷键元数据 */
 const SHORTCUT_ACTION_LIST: readonly ShortcutActionMeta[] = [
-  { key: "fillSuggestion", labelKey: "common.shortcut.fillSuggestion", modifiersOnly: true, defaultValue: "cmd" },
+  { key: "fillSuggestion", labelKey: "common.shortcut.fillSuggestion", modifiersOnly: true, defaultValue: "rcmd" },
   { key: "sendSuggestion", labelKey: "common.shortcut.sendSuggestion", modifiersOnly: true, defaultValue: "rcmd+ropt" },
   { key: "tabApp", labelKey: "common.shortcut.tabApp", modifiersOnly: false, defaultValue: "rcmd+a" },
   { key: "tabCli", labelKey: "common.shortcut.tabCli", modifiersOnly: false, defaultValue: "rcmd+c" },
@@ -204,14 +207,17 @@ interface DomRefs {
   settingsDrawer: HTMLElement;
   settingLanguage: HTMLSelectElement;
   settingEnabled: HTMLInputElement;
+  settingEnableApp: HTMLInputElement;
+  settingEnableCli: HTMLInputElement;
+  settingEnableIde: HTMLInputElement;
   settingModel: HTMLSelectElement;
   settingCountGroup: HTMLElement;
   settingCombinedTitle: HTMLInputElement;
+  settingRowTitleEnableCli: HTMLElement;
   settingTitleEnableCli: HTMLInputElement;
   settingTitleModel: HTMLSelectElement;
   settingOverlayGlass: HTMLInputElement;
   settingQuotaRefresh: HTMLSelectElement;
-  settingEnableCli: HTMLInputElement;
   btnToggleShortcuts: HTMLButtonElement;
   settingShortcutsBadge: HTMLElement;
   btnResetShortcuts: HTMLButtonElement;
@@ -316,9 +322,13 @@ function queryDomRefs(): DomRefs {
     settingsDrawer: mustGet<HTMLElement>("settings-drawer"),
     settingLanguage: mustGet<HTMLSelectElement>("setting-language"),
     settingEnabled: mustGet<HTMLInputElement>("setting-enabled"),
+    settingEnableApp: mustGet<HTMLInputElement>("setting-enable-app"),
+    settingEnableCli: mustGet<HTMLInputElement>("setting-enable-cli"),
+    settingEnableIde: mustGet<HTMLInputElement>("setting-enable-ide"),
     settingModel: mustGet<HTMLSelectElement>("setting-model"),
     settingCountGroup: mustGet<HTMLElement>("setting-count-group"),
     settingCombinedTitle: mustGet<HTMLInputElement>("setting-combined-title"),
+    settingRowTitleEnableCli: mustGet<HTMLElement>("setting-row-title-enable-cli"),
     settingTitleEnableCli: mustGet<HTMLInputElement>("setting-title-enable-cli"),
     settingTitleModel: mustGet<HTMLSelectElement>("setting-title-model"),
     settingOverlayGlass: mustGet<HTMLInputElement>("setting-overlay-glass"),
@@ -860,7 +870,9 @@ function renderHeader(): void {
     for (const item of recent) {
       const opt = document.createElement("option");
       opt.value = item.conversationId;
-      const clientTag = item.client === "cli" ? "[CLI] " : "";
+      const clientTag = item.client === "cli"
+        ? "[CLI] "
+        : (item.client === "ide" ? "[IDE] " : "");
       const titleText = truncateText(item.title || t("common.unnamedConversation"), 24);
       const statusText = formatStatusLabel(item.status);
       opt.textContent = `${clientTag}${titleText} · ${statusText}`;
@@ -968,14 +980,37 @@ function renderSettingsDrawer(): void {
   dom.settingEnabled.checked = settings.enabled;
   dom.settingEnabled.disabled = uiState.settingsSaving || !uiState.connected;
 
+  const enableApp = settings.enableApp !== false;
+  const enableCli = Boolean(settings.enableCli);
+  const enableIde = Boolean(settings.enableIde);
+  const enabledClientCount = Number(enableApp) + Number(enableCli) + Number(enableIde);
+  const minOneTip = t("ui.settingClientMinOne");
+
+  dom.settingEnableApp.checked = enableApp;
+  const appLocked = enableApp && enabledClientCount <= 1;
+  dom.settingEnableApp.disabled = uiState.settingsSaving || !uiState.connected || appLocked;
+  dom.settingEnableApp.title = appLocked ? minOneTip : "";
+
+  dom.settingEnableCli.checked = enableCli;
+  const cliLocked = enableCli && enabledClientCount <= 1;
+  dom.settingEnableCli.disabled = uiState.settingsSaving || !uiState.connected || cliLocked;
+  dom.settingEnableCli.title = cliLocked ? minOneTip : "";
+
+  dom.settingEnableIde.checked = enableIde;
+  const ideLocked = enableIde && enabledClientCount <= 1;
+  dom.settingEnableIde.disabled = uiState.settingsSaving || !uiState.connected || ideLocked;
+  dom.settingEnableIde.title = ideLocked ? minOneTip : "";
+
   const titleEnabled = settings.titleEnabled !== undefined
     ? settings.titleEnabled
     : settings.enableCombinedTitle !== false;
   dom.settingCombinedTitle.checked = titleEnabled;
   dom.settingCombinedTitle.disabled = uiState.settingsSaving || !uiState.connected;
 
+  // CLI 总开关关闭时隐藏「CLI 自动命名」配置行，保持界面与生效规则一致
+  dom.settingRowTitleEnableCli.hidden = !enableCli;
   dom.settingTitleEnableCli.checked = settings.titleEnableCli !== false;
-  dom.settingTitleEnableCli.disabled = uiState.settingsSaving || !uiState.connected || !titleEnabled;
+  dom.settingTitleEnableCli.disabled = uiState.settingsSaving || !uiState.connected || !titleEnabled || !enableCli;
 
   const legacyWarning = uiState.payload?.legacyPluginWarning || "";
   dom.legacyPluginBanner.hidden = !legacyWarning;
@@ -1225,6 +1260,40 @@ function parseKeyboardEventToShortcut(event: KeyboardEvent, modifiersOnly: boole
 }
 
 /**
+ * 根据当前三端开关状态过滤设置页可见的快捷键条目：
+ * 开启客户端数 >= 2 时仅保留已启用端对应的 Tab 切换快捷键，仅开启 1 个端时隐藏全部 3 项 Tab 快捷键。
+ *
+ * @param {PluginSettings} settings 当前插件设置
+ * @returns {ShortcutActionMeta[]} 可见的快捷键元数据列表
+ */
+function getVisibleShortcutActions(settings: PluginSettings): ShortcutActionMeta[] {
+  const enableApp = settings.enableApp !== false;
+  const enableCli = Boolean(settings.enableCli);
+  const enableIde = Boolean(settings.enableIde);
+  const showTabs = (Number(enableApp) + Number(enableCli) + Number(enableIde)) >= 2;
+
+  return SHORTCUT_ACTION_LIST.filter(
+    /**
+     * 按客户端开启状态过滤 Tab 切换快捷键。
+     * @param {ShortcutActionMeta} meta 快捷键项定义
+     * @returns {boolean} 是否应在设置页展示
+     */
+    (meta) => {
+      if (meta.key === "tabApp") {
+        return showTabs && enableApp;
+      }
+      if (meta.key === "tabCli") {
+        return showTabs && enableCli;
+      }
+      if (meta.key === "tabIde") {
+        return showTabs && enableIde;
+      }
+      return true;
+    },
+  );
+}
+
+/**
  * 渲染插件管理面板设置抽屉底部的全局快捷键配置区块。
  *
  * @param {PluginSettings} settings 当前已加载的插件设置
@@ -1232,7 +1301,22 @@ function parseKeyboardEventToShortcut(event: KeyboardEvent, modifiersOnly: boole
  */
 function renderShortcutsSettings(settings: PluginSettings): void {
   const shortcuts = getEffectiveShortcuts(settings);
-  const modifiedCount = SHORTCUT_ACTION_LIST.filter(
+  const visibleActions = getVisibleShortcutActions(settings);
+  if (
+    uiState.recordingShortcutKey &&
+    !visibleActions.some(
+      /**
+       * 检查当前录制中的快捷键是否仍在可见列表中。
+       * @param {ShortcutActionMeta} meta 快捷键项定义
+       * @returns {boolean} 是否可见
+       */
+      (meta) => meta.key === uiState.recordingShortcutKey,
+    )
+  ) {
+    uiState.recordingShortcutKey = null;
+  }
+
+  const modifiedCount = visibleActions.filter(
     /**
      * 判断单条快捷键是否已偏离默认值。
      * @param {ShortcutActionMeta} meta 快捷键项定义
@@ -1251,7 +1335,15 @@ function renderShortcutsSettings(settings: PluginSettings): void {
     return;
   }
 
-  const sig = `${getActiveLocale()}|${JSON.stringify(shortcuts)}|rec=${uiState.recordingShortcutKey ?? ""}|dis=${uiState.settingsSaving || !uiState.connected}`;
+  const visibleKeySig = visibleActions.map(
+    /**
+     * 提取可见快捷键键名用于渲染缓存签名。
+     * @param {ShortcutActionMeta} meta 快捷键项定义
+     * @returns {string} 快捷键键名
+     */
+    (meta) => meta.key,
+  ).join(",");
+  const sig = `${getActiveLocale()}|v=${visibleKeySig}|${JSON.stringify(shortcuts)}|rec=${uiState.recordingShortcutKey ?? ""}|dis=${uiState.settingsSaving || !uiState.connected}`;
   if (sig === uiState.lastShortcutsSignature) {
     return;
   }
@@ -1260,7 +1352,7 @@ function renderShortcutsSettings(settings: PluginSettings): void {
   const disabled = uiState.settingsSaving || !uiState.connected;
   const fragment = document.createDocumentFragment();
 
-  for (const meta of SHORTCUT_ACTION_LIST) {
+  for (const meta of visibleActions) {
     const rawVal = shortcuts[meta.key] ?? meta.defaultValue;
     const isRecording = uiState.recordingShortcutKey === meta.key;
     const isModified = rawVal !== meta.defaultValue;
@@ -2348,6 +2440,9 @@ async function handleUpdateSettings(
       PluginSettings,
       | "language"
       | "enabled"
+      | "enableApp"
+      | "enableCli"
+      | "enableIde"
       | "overlayEnabled"
       | "overlayGlassEnabled"
       | "enableCombinedTitle"
@@ -2526,6 +2621,67 @@ function bindDomEvents(): void {
      */
     () => {
       void handleUpdateSettings({ enabled: dom.settingEnabled.checked });
+    },
+  );
+
+  /**
+   * 校验并提交单个客户端开关（APP / CLI / IDE）变更：仅发送本次点击的单字段补丁，
+   * 避免并发修改时用本地缓存覆盖悬浮窗刚刚保存的其他端开关；最终由后端校验至少保留 1 端。
+   *
+   * @param {"enableApp" | "enableCli" | "enableIde"} field 目标客户端配置字段
+   * @param {HTMLInputElement} input 对应的复选框元素
+   * @returns {void}
+   */
+  const handleClientSwitchChange = (
+    field: "enableApp" | "enableCli" | "enableIde",
+    input: HTMLInputElement,
+  ): void => {
+    const nextApp = field === "enableApp" ? input.checked : dom.settingEnableApp.checked;
+    const nextCli = field === "enableCli" ? input.checked : dom.settingEnableCli.checked;
+    const nextIde = field === "enableIde" ? input.checked : dom.settingEnableIde.checked;
+    if (!nextApp && !nextCli && !nextIde) {
+      input.checked = true;
+      showToast(t("ui.settingClientMinOne"), "error");
+      return;
+    }
+    void handleUpdateSettings({
+      [field]: input.checked,
+    });
+  };
+
+  dom.settingEnableApp.addEventListener(
+    "change",
+    /**
+     * 处理开启 APP 开关切换。
+     *
+     * @returns {void}
+     */
+    () => {
+      handleClientSwitchChange("enableApp", dom.settingEnableApp);
+    },
+  );
+
+  dom.settingEnableCli.addEventListener(
+    "change",
+    /**
+     * 处理开启 CLI 开关切换。
+     *
+     * @returns {void}
+     */
+    () => {
+      handleClientSwitchChange("enableCli", dom.settingEnableCli);
+    },
+  );
+
+  dom.settingEnableIde.addEventListener(
+    "change",
+    /**
+     * 处理开启 IDE 开关切换。
+     *
+     * @returns {void}
+     */
+    () => {
+      handleClientSwitchChange("enableIde", dom.settingEnableIde);
     },
   );
 

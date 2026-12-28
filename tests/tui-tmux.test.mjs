@@ -139,7 +139,7 @@ test('Stop Hook 与 Worker 透传持久化 tmuxPane/tmuxSocket，且面板输出
     'utf8',
   );
 
-  saveConfigPatch(dataDir, { enableCombinedTitle: false });
+  saveConfigPatch(dataDir, { enableCli: true, enableCombinedTitle: false });
 
   let capturedPayload = null;
   const hookEnv = {
@@ -439,15 +439,25 @@ test('parseCliArgs、runInjectCommand 与 config/doctor CLI 子命令工作正�
   assert.equal(invalidPaneOut.ok, false);
   assert.match(String(invalidPaneOut.error), /非法/);
 
-  // 通过子进程验证 config 与 doctor 子命令
+  // 通过子进程验证 config 与 doctor 子命令（含三端开关命令行参数）
   const cfgProc = spawnSync(
     process.execPath,
-    [HOOK_SCRIPT, 'config', '--data-dir', dataDir, '--overlay', 'false', '--suggestion-count', '2'],
+    [
+      HOOK_SCRIPT,
+      'config',
+      '--data-dir', dataDir,
+      '--enable-cli', 'true',
+      '--enable-ide', 'true',
+      '--overlay', 'false',
+      '--suggestion-count', '2',
+    ],
     { encoding: 'utf8', env: { ...process.env, AGY_NEXT_PROMPT_DISABLE_OVERLAY: '1' } },
   );
   assert.equal(cfgProc.status, 0, cfgProc.stderr);
   const cfgOut = JSON.parse(cfgProc.stdout);
-  assert.equal('enableCli' in cfgOut.config, false);
+  assert.equal(cfgOut.config.enableApp, true);
+  assert.equal(cfgOut.config.enableCli, true);
+  assert.equal(cfgOut.config.enableIde, true);
   assert.equal(cfgOut.config.overlayEnabled, false);
   assert.equal(cfgOut.config.suggestionCount, 2);
 

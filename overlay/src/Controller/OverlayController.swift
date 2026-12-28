@@ -36,6 +36,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var unreadTabs: Set<ClientFilterTab> = []
     /// 各端最新会话指纹基线（用于判断哪个端产生了新建议更新，首次启动仅建基线不误亮）
     var lastObservedTabKeys: [ClientFilterTab: String] = [:]
+    /// 各端上一次观察到的最新会话 ID（用于区分新建议到达与归档/删除引起的次新回退）
+    var lastObservedTabNewestIds: [ClientFilterTab: String] = [:]
     /// 上一次渲染的客户端筛选 Tab，用于判断何时播放 Tab 滑动与内容切换过渡动画
     var lastRenderedClientTab: ClientFilterTab? = nil
     /// 完整模式下常驻的 Tab 下方内容区容器，用于切换 Tab 时承载原生 CATransition 交叉淡入淡出
@@ -44,6 +46,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastBuiltHorizontalLayout: Bool? = nil
     /// 上一次构建内容区时采用的整体缩放比例（变化时重建 tabContentContainer 以更新边距约束）
     var lastBuiltScale: CGFloat? = nil
+    /// 上一次构建内容区时是否显示了 Tab 切换栏（变化时重建 tabContentContainer 以更新顶部/左侧约束）
+    var lastBuiltShowClientTabBar: Bool? = nil
     /// 是否正在展示悬浮窗内嵌设置页
     var showingSettings: Bool = false
     /// 竖向完整模式下最多直接展示的最近会话标题数量
@@ -58,8 +62,18 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     weak var settingsScaleSlider: NSSlider?
     /// 上一次观察到的全局最新会话键（用于判断何时触发自动切换 Tab 并回到最新）
     var lastObservedGlobalLatestKey: String? = nil
-    /// 上一次观察到的 Antigravity APP 聚焦窗口标题（仅在标题实际变化时同步浮窗会话）
+    /// 上一次观察到的全局最新会话 ID（用于识别因归档/删除触发的静默回退）
+    var lastObservedGlobalLatestId: String? = nil
+    /// 单会话宿主目录与状态缓存（按 threads/<cid>.json mtime 失效，避免轮询重复解码）
+    var threadHostMetaCache: [String: CachedThreadHostMeta] = [:]
+    /// 单会话 annotations/<cid>.pbtxt 归档状态缓存（按 mtime + size 失效，文件未变时不重读）
+    var pbtxtArchiveCache: [String: CachedArchiveCheck] = [:]
+    /// 上一轮同步处于宿主归档隐藏态的会话 ID 集合（用于识别取消归档后的静默恢复）
+    var lastArchivedConversationIds: Set<String> = []
+    /// 上一次观察到的 Antigravity APP 聚焦窗口标题（仅在标题实际变化或同名会话切换时同步浮窗）
     var lastObservedAppWindowTitle: String? = nil
+    /// 上一次观察到的 Antigravity APP 聚焦会话 ID（用于同名 fork 会话间按查看时间精准切换）
+    var lastObservedAppFocusedCid: String? = nil
     /// 主动点击浮窗切换 APP 会话时的短暂同步抑制截止时间，避免 APP 尚未完成切换时旧标题把浮窗抢回
     var suppressAppTitleSyncUntil: Date = .distantPast
     /// 当前 Tab 下按最近更新时间降序排列的历史会话 ID 列表（索引 0 为该端最新会话）
@@ -71,6 +85,60 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var currentLanguage: String = "auto"
     /// 自动预测总开关（与 config.json 的 enabled 双向同步）
     var autoPredictEnabled: Bool = true
+    /// 三端平等客户端开关（与 config.json 的 enableApp / enableCli / enableIde 双向同步，至少开启 1 项）
+    var enableApp: Bool = true
+    var enableCli: Bool = false
+    var enableIde: Bool = false
+
+    /// 当前已启用的客户端 Tab 列表（固定按 APP / CLI / IDE 顺序排列，至少包含 1 项）
+    var enabledClientTabs: [ClientFilterTab] {
+        var tabs: [ClientFilterTab] = []
+        if enableApp { tabs.append(.app) }
+        if enableCli { tabs.append(.cli) }
+        if enableIde { tabs.append(.ide) }
+        return tabs.isEmpty ? [.app] : tabs
+    }
+
+    /// 是否展示客户端 Tab 切换条（开启的客户端数 >= 2 时才显示）
+    var shouldShowClientTabBar: Bool {
+        enabledClientTabs.count >= 2
+    }
+
+    /// 设置页快捷键列表当前应展示的动作键（开启客户端数 < 2 时隐藏全部 3 项 Tab 快捷键；否则仅展示已启用端）
+    var visibleShortcutKeys: [ShortcutActionKey] {
+        let showTabs = shouldShowClientTabBar
+        return ShortcutActionKey.allCases.filter { key in
+            switch key {
+            case .tabApp: return showTabs && enableApp
+            case .tabCli: return showTabs && enableCli
+            case .tabIde: return showTabs && enableIde
+            default: return true
+            }
+        }
+    }
+
+    /// 首次无三端配置时按本机已安装应用推导默认单开端（与后端 config.mjs 规则完全一致）：
+    /// 装了 Antigravity.app -> 仅开 APP；未装 APP 但装了 Antigravity IDE.app -> 仅开 IDE；两者均无 -> 仅开 CLI
+    /// - Returns: 推导出的三端开关三元组
+    static func detectDefaultClientSwitches() -> (app: Bool, cli: Bool, ide: Bool) {
+        let fm = FileManager.default
+        let homeApps = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications")
+        let appCandidates = [
+            "/Applications/Antigravity.app",
+            homeApps.appendingPathComponent("Antigravity.app").path,
+        ]
+        if appCandidates.contains(where: { fm.fileExists(atPath: $0) }) {
+            return (true, false, false)
+        }
+        let ideCandidates = [
+            "/Applications/Antigravity IDE.app",
+            homeApps.appendingPathComponent("Antigravity IDE.app").path,
+        ]
+        if ideCandidates.contains(where: { fm.fileExists(atPath: $0) }) {
+            return (false, false, true)
+        }
+        return (false, true, false)
+    }
     /// 悬浮窗外层底色不透明度（对应 config.json 的 overlayOpacity，范围 0.3～1.0，支持热更新）
     var overlayOpacity: CGFloat = 0.85
     /// 悬浮窗整体缩放比例（对应 config.json 的 overlayScale，范围 0.8～1.2，步进 0.1；内部 +0.2 换算实际倍率）
@@ -79,6 +147,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var overlayGlassEnabled: Bool = true
     /// 是否跟随 Antigravity APP 聚焦窗口自动切换会话（对应 config.json 的 overlaySyncFocusedConversation）
     var overlaySyncFocusedConversation: Bool = true
+    /// 多 Tab 跨端预测加载中是否立即切换 Tab（对应 config.json 的 overlaySwitchTabWhileGenerating，默认关闭）
+    var overlaySwitchTabWhileGenerating: Bool = false
     /// 当前生效的全局快捷键配置（对应 config.json 的 overlayShortcuts，支持热更新与设置页录制）
     var overlayShortcuts: OverlayShortcutConfig = .defaults
     /// 设置页当前正在录制的快捷键动作键；非 nil 时临时暂停全局热键拦截
@@ -143,7 +213,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     weak var usageRefreshButton: HoverIconButton?
     var termSignalSource: DispatchSourceSignal?
     var intSignalSource: DispatchSourceSignal?
-    /// 全局快捷键管理器（左/右 Command + 1/2/3 填入，右 Command + A/C/I/R/H/P/M/L/D/T/←/→/⌫ 工具控制）
+    /// 全局快捷键管理器（右 Command + 1/2/3 填入，右 Command + 右 Option + 1/2/3 发送，右 Command + A/C/I/R/H/P/M/L/D/T/←/→/⌫ 工具控制）
     var hotkeyManager: GlobalHotkeyManager?
     var toastMessage: String?
     /// 当前轻提示归属的建议卡片 ID；为 nil 时作为全局提示展示
@@ -166,8 +236,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastAccessibilityTrusted: Bool = false
     /// Antigravity 全局插件目录中 Next Prompt 插件的安装状态
     var pluginInstallStatus: PluginInstallStatus = PluginInstaller.inspect()
-    /// 是否正在执行内置离线插件包的一键安装
+    /// 是否正在执行内置离线插件包的一键安装或更新
     var isInstallingPlugin: Bool = false
+    /// 本次启动是否已执行过插件自动版本检查与升级（每个进程周期仅自动触发一次，失败时静默降级为手动更新）
+    var hasAttemptedAutoPluginUpdate: Bool = false
     /// 上一次观察到的状态变更键，用于判断最小化时是否弹出气泡或自动展开
     var lastObservedStatusKey: String? = nil
     /// 上一次应用到桌面独立小怪兽的动画状态键（避免 0.9s 轮询重建中断正在播放的动画）
@@ -224,15 +296,16 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let height = CGFloat(visibleRows) * rowH + CGFloat(max(0, visibleRows - 1)) * rowGap
         return height + dividerSpan
     }
-    /// 当前展开态窗口视觉高度（设置页与主页面完全同步，无论主页面当前为几条标题或横/竖向均保持等高）
+    /// 当前展开态窗口视觉高度（设置页与主页面完全同步；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
     var activeExpandedHeight: CGFloat {
         if windowState.horizontalLayout {
             return UsageQuotaLoader.isAvailable
                 ? (horizontalExpandedHeight + horizontalUsageFooterHeight)
                 : horizontalExpandedHeight
         }
-        // expandedHeight(360) 含原先单行标题(20) + 间距(8) = 28pt，此处统一按当前主页面内容高度计算
-        let baseBody = OverlayScale.s(332) + verticalTitleAreaHeight
+        // expandedHeight(360) 含原先单行标题(20) + 间距(8) = 28pt，隐藏 Tab 栏时再同步扣减 Tab(24) + 间距(8) = 32pt
+        let tabBarDeduction: CGFloat = shouldShowClientTabBar ? 0 : OverlayScale.s(32)
+        let baseBody = OverlayScale.s(332) - tabBarDeduction + verticalTitleAreaHeight
         return UsageQuotaLoader.isAvailable ? (baseBody + usageFooterHeight) : baseBody
     }
     var compactExpandedHeight: CGFloat {
@@ -255,8 +328,13 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         self.pluginRoot = pluginRoot
         self.nodeBin = nodeBin
         self.windowState = OverlayController.loadWindowState(dataDir: dataDir)
+        let detected = OverlayController.detectDefaultClientSwitches()
+        self.enableApp = detected.app
+        self.enableCli = detected.cli
+        self.enableIde = detected.ide
         I18n.shared.configure(pluginRoot: pluginRoot, language: nil)
         super.init()
+        self.activeClientTab = self.enabledClientTabs[0]
     }
 
     /// 应用启动完成：预加载配置、写入 PID 文件、构建悬浮窗、监听前台应用与数据变化
@@ -296,6 +374,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             refreshUsageQuota()
             rescheduleUsageTimer()
         }
+
+        // 启动时静默检查一次已安装插件版本，落后于当前 .app 内置版本时自动原子升级
+        autoUpdatePluginOnLaunchIfNeeded()
     }
 
     /// 按当前 quotaRefreshMinutes 重建配额自动刷新定时器
@@ -422,9 +503,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 按当前 overlayShortcuts 配置注册全局快捷键监听器
+    /// 按当前 overlayShortcuts 配置及可见快捷键集合注册全局快捷键监听器（未启用/隐藏的 Tab 快捷键直接放行）
     func setupGlobalHotkeys() {
-        let manager = GlobalHotkeyManager(shortcuts: overlayShortcuts) { [weak self] action in
+        let manager = GlobalHotkeyManager(
+            shortcuts: overlayShortcuts,
+            enabledKeys: Set(visibleShortcutKeys)
+        ) { [weak self] action in
             guard let self = self else { return }
             switch action {
             case .fillSuggestion(let index):
@@ -432,6 +516,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             case .sendSuggestion(let index):
                 self.performFillByHotkey(index: index, autoSend: true)
             case .selectClientTab(let tab):
+                guard self.shouldShowClientTabBar, self.enabledClientTabs.contains(tab) else { return }
                 self.handleSelectClientTab(tab)
                 if self.windowState.collapsed {
                     self.setCollapsed(false, animated: true)
@@ -746,6 +831,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         } else if bid == "com.google.antigravity-ide" {
             targetTab = .ide
         } else {
+            guard enableCli else { return }
             let cliIds = historyIds(for: .cli)
             // 优先匹配已记录在该终端 sourceAppBundleId 下的最新一条 CLI 会话（兼容 VS Code/Cursor 内置终端及多终端）
             let matchedCliCid = cliIds.first { cid in
@@ -763,6 +849,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 return
             }
         }
+
+        // 未启用的客户端禁止自动切换
+        guard enabledClientTabs.contains(targetTab) else { return }
 
         let targetIds = historyIds(for: targetTab)
         // 方案 A：目标分类暂无记录时跳过，避免切换到 0/0 空态
@@ -791,11 +880,49 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         refreshData(forceRender: true)
     }
 
-    /// 判断 Antigravity 主窗口当前是否在任意显示器的活跃 Space 上可见
-    /// - Returns: 可见返回 true；已最小化、隐藏、退出或切走 Space 时返回 false
+    /// 判断当前已启用的目标客户端是否在任意显示器的活跃 Space 上可见（取消全局置顶图钉时驱动自动显隐）：
+    /// - 开启 APP 时检测 Antigravity 桌面端窗口；
+    /// - 开启 IDE 时同步检测 Antigravity IDE 窗口；
+    /// - 仅开启 CLI（未开 APP/IDE）时保底保持可见，避免纯 CLI 用户取消图钉后悬浮窗消失；
+    /// - 多端同时开启 CLI 时，前台处于已知终端或已记录来源终端也保持可见。
+    /// - Returns: 可见返回 true，否则返回 false
     func checkIsAntigravityVisibleOnScreen() -> Bool {
-        if findAntigravityMainWindowFrame() != nil {
+        if enableApp && findAntigravityDesktopWindowFrame() != nil {
             return true
+        }
+        if enableIde && findAntigravityIdeWindowFrame() != nil {
+            return true
+        }
+        if enableCli {
+            if !enableApp && !enableIde {
+                return true
+            }
+            if isFrontmostKnownOrTrackedTerminal() {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 判断当前前台应用是否为已知终端或曾记录过 CLI 会话的来源终端
+    /// - Returns: 命中终端返回 true
+    private func isFrontmostKnownOrTrackedTerminal() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              let bid = front.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !bid.isEmpty else {
+            return false
+        }
+        if Self.knownTerminalBundleIds.contains(bid) {
+            return true
+        }
+        for cid in historyIds(for: .cli).prefix(10) {
+            if let thread = loadThreadState(conversationId: cid),
+               let sourceBid = thread.sourceAppBundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !sourceBid.isEmpty,
+               sourceBid == bid {
+                return true
+            }
         }
         return false
     }

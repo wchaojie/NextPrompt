@@ -11,13 +11,14 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { loadConfig, resolveDataDir, saveConfigPatch } from './config.mjs';
+import { isClientEnabled, loadConfig, resolveDataDir, saveConfigPatch } from './config.mjs';
 import {
   buildPanelPayload,
   dismissThreadSuggestions,
   readIndex,
   readThreadState,
   saveThreadState,
+  syncIndexWithHostState,
   validateConversationId,
 } from './storage.mjs';
 import { detectClientKind, resolveConversationAppDataDir, resolveTranscriptPath } from './transcript.mjs';
@@ -181,7 +182,7 @@ export function createNextPromptServer(options) {
    */
   const getCurrentLocale = () => {
     try {
-      const cfg = loadConfig(dataDir);
+      const cfg = loadConfig(dataDir, { env });
       return resolveLocale(cfg.language, { env });
     } catch {
       return resolveLocale('auto', { env });
@@ -319,10 +320,41 @@ export function createNextPromptServer(options) {
      * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
      */
     async (args) => {
-      const index = readIndex(dataDir);
-      const rawTarget = (typeof args?.conversationId === 'string' && args.conversationId.trim())
+      const config = loadConfig(dataDir, { env });
+      const rawIndex = readIndex(dataDir);
+      let rawTarget = (typeof args?.conversationId === 'string' && args.conversationId.trim())
         ? args.conversationId.trim()
-        : (index.latestConversationId || '');
+        : '';
+      if (!rawTarget) {
+        // 与 buildPanelPayload 保持一致：先过滤宿主已归档与已删除会话，再从已开启客户端中选最新活跃目标
+        const { activeIndex } = syncIndexWithHostState(dataDir, rawIndex);
+        const enabledRecent = Object.values(activeIndex.conversations)
+          .filter(
+            /**
+             * 仅在已开启客户端的活跃历史会话中选取默认重算目标。
+             * @param {Record<string, unknown>} item 索引会话摘要
+             * @returns {boolean} 对应端已启用返回 true
+             */
+            (item) => isClientEnabled(item.client, config),
+          )
+          .sort(
+            /**
+             * 按更新时间降序排列候选会话。
+             * @param {Record<string, unknown>} a 前一项
+             * @param {Record<string, unknown>} b 后一项
+             * @returns {number} 排序差值
+             */
+            (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+          );
+        const latestEntry = activeIndex.latestConversationId
+          ? activeIndex.conversations[activeIndex.latestConversationId]
+          : null;
+        if (latestEntry && isClientEnabled(latestEntry.client, config)) {
+          rawTarget = activeIndex.latestConversationId;
+        } else {
+          rawTarget = enabledRecent[0]?.conversationId || '';
+        }
+      }
       if (!rawTarget) {
         const payload = buildPayloadWithWarnings();
         return {
@@ -332,7 +364,6 @@ export function createNextPromptServer(options) {
       }
 
       const cid = validateConversationId(rawTarget);
-      const config = loadConfig(dataDir);
       const existing = readThreadState(dataDir, cid);
       const appDataDir = existing?.appDataDir || resolveConversationAppDataDir(cid, { enableCli: true, env });
       const client = existing?.client || detectClientKind(appDataDir);
@@ -385,6 +416,9 @@ export function createNextPromptServer(options) {
       inputSchema: {
         language: z.string().optional(),
         enabled: z.boolean().optional(),
+        enableApp: z.boolean().optional(),
+        enableCli: z.boolean().optional(),
+        enableIde: z.boolean().optional(),
         overlayEnabled: z.boolean().optional(),
         overlayGlassEnabled: z.boolean().optional(),
         enableCombinedTitle: z.boolean().optional(),
@@ -406,13 +440,16 @@ export function createNextPromptServer(options) {
     },
     /**
      * 校验并保存配置补丁，随后同步桌面悬浮窗状态并返回更新后的 PanelPayload。
-     * @param {{ language?: string, enabled?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
+     * @param {{ language?: string, enabled?: boolean, enableApp?: boolean, enableCli?: boolean, enableIde?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
      * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
      */
     async (args) => {
       const updated = saveConfigPatch(dataDir, {
         language: args?.language,
         enabled: args?.enabled,
+        enableApp: args?.enableApp,
+        enableCli: args?.enableCli,
+        enableIde: args?.enableIde,
         overlayEnabled: args?.overlayEnabled,
         overlayGlassEnabled: args?.overlayGlassEnabled,
         enableCombinedTitle: args?.enableCombinedTitle,
@@ -424,7 +461,7 @@ export function createNextPromptServer(options) {
         suggestionCount: args?.suggestionCount,
         quotaRefreshMinutes: args?.quotaRefreshMinutes,
         overlayShortcuts: args?.overlayShortcuts,
-      });
+      }, { env });
       if (typeof args?.overlayEnabled === 'boolean') {
         try {
           overlaySync(dataDir, pluginRoot, updated, { env });

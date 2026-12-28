@@ -47,7 +47,7 @@ export const AVAILABLE_MODELS = Object.freeze([
 
 /** macOS 悬浮窗默认全局快捷键映射（空字符串表示禁用） */
 export const DEFAULT_OVERLAY_SHORTCUTS = Object.freeze({
-  fillSuggestion: 'cmd',
+  fillSuggestion: 'rcmd',
   sendSuggestion: 'rcmd+ropt',
   tabApp: 'rcmd+a',
   tabCli: 'rcmd+c',
@@ -105,6 +105,9 @@ const FUNCTION_KEY_TOKENS = new Set([
 export const DEFAULT_CONFIG = Object.freeze({
   language: 'auto',
   enabled: true,
+  enableApp: true,
+  enableCli: false,
+  enableIde: false,
   overlayEnabled: true,
   enableCombinedTitle: true,
   titleEnabled: true,
@@ -122,6 +125,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   overlayScale: 1.0,
   overlayGlassEnabled: true,
   overlaySyncFocusedConversation: true,
+  overlaySwitchTabWhileGenerating: false,
   overlayShortcuts: DEFAULT_OVERLAY_SHORTCUTS,
 });
 
@@ -129,6 +133,9 @@ export const DEFAULT_CONFIG = Object.freeze({
 const ALLOWED_CONFIG_KEYS = new Set([
   'language',
   'enabled',
+  'enableApp',
+  'enableCli',
+  'enableIde',
   'overlayEnabled',
   'enableCombinedTitle',
   'titleEnabled',
@@ -146,6 +153,7 @@ const ALLOWED_CONFIG_KEYS = new Set([
   'overlayScale',
   'overlayGlassEnabled',
   'overlaySyncFocusedConversation',
+  'overlaySwitchTabWhileGenerating',
   'overlayShortcuts',
   'agyBin',
 ]);
@@ -453,16 +461,154 @@ export function validateOverlayShortcuts(raw) {
 }
 
 /**
+ * 判断配置中是否启用了指定客户端（desktop/app、cli、ide）。
+ * @param {string | undefined} client 客户端类型标识
+ * @param {Record<string, unknown> | undefined} config 插件配置对象
+ * @returns {boolean} 对应客户端处于开启状态返回 true
+ */
+export function isClientEnabled(client, config) {
+  const norm = String(client || 'desktop').trim().toLowerCase();
+  if (norm === 'cli') {
+    return Boolean(config?.enableCli);
+  }
+  if (norm === 'ide') {
+    return Boolean(config?.enableIde);
+  }
+  return config?.enableApp !== false;
+}
+
+/**
+ * 解析环境变量或默认平台路径列表，供客户端安装探测使用。
+ * @param {string | undefined} envValue 环境变量原始值（按 path.delimiter 分隔）
+ * @param {string[]} fallbackPaths 默认候选路径列表
+ * @returns {string[]} 解析后的非空路径列表
+ */
+function resolveDetectPaths(envValue, fallbackPaths) {
+  if (envValue !== undefined) {
+    const trimmed = String(envValue).trim();
+    if (!trimmed) {
+      return [];
+    }
+    return trimmed
+      .split(path.delimiter)
+      .map(
+        /**
+         * 清理并展开候选路径中的波浪号。
+         * @param {string} item 单个路径片段
+         * @returns {string} 展开后的路径
+         */
+        (item) => expandHome(item),
+      )
+      .filter(Boolean);
+  }
+  return fallbackPaths;
+}
+
+/**
+ * 检查候选路径列表中是否至少存在一个本机文件或目录。
+ * @param {string[]} candidates 待检测的绝对路径列表
+ * @returns {boolean} 命中任意已存在路径返回 true
+ */
+function hasAnyExistingPath(candidates) {
+  for (const target of candidates) {
+    if (!target) {
+      continue;
+    }
+    try {
+      if (fs.existsSync(target)) {
+        return true;
+      }
+    } catch {
+      // 忽略权限或文件系统异常
+    }
+  }
+  return false;
+}
+
+/**
+ * 首次初始化且未显式配置三端开关时，按本机安装的客户端推导默认开启端（保底单开其一）：
+ * 1) 检测到 Antigravity APP -> 仅开 APP；
+ * 2) 未装 APP 但检测到 Antigravity IDE -> 仅开 IDE；
+ * 3) 两者均未检测到 -> 仅开 CLI。
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, appInstalled?: boolean, ideInstalled?: boolean, appPaths?: string[], idePaths?: string[] }} [options={}] 探测选项与测试注入项
+ * @returns {{ enableApp: boolean, enableCli: boolean, enableIde: boolean }} 推导得到的三端默认开关
+ */
+export function detectDefaultClientSwitches(options = {}) {
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const home = os.homedir();
+
+  let defaultAppPaths = [];
+  let defaultIdePaths = [];
+  if (platform === 'darwin') {
+    defaultAppPaths = [
+      '/Applications/Antigravity.app',
+      path.join(home, 'Applications', 'Antigravity.app'),
+    ];
+    defaultIdePaths = [
+      '/Applications/Antigravity IDE.app',
+      path.join(home, 'Applications', 'Antigravity IDE.app'),
+    ];
+  } else if (platform === 'win32') {
+    const localAppData = env?.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const programFiles = env?.ProgramFiles || 'C:\\Program Files';
+    defaultAppPaths = [
+      path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+      path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+    ];
+    defaultIdePaths = [
+      path.join(localAppData, 'Programs', 'Antigravity IDE', 'Antigravity IDE.exe'),
+      path.join(programFiles, 'Antigravity IDE', 'Antigravity IDE.exe'),
+    ];
+  } else {
+    defaultAppPaths = ['/opt/Antigravity/antigravity', '/usr/bin/antigravity'];
+    defaultIdePaths = ['/opt/Antigravity IDE/antigravity-ide', '/usr/bin/antigravity-ide'];
+  }
+
+  const appPaths = Array.isArray(options.appPaths)
+    ? options.appPaths
+    : resolveDetectPaths(env?.AGY_NEXT_PROMPT_DETECT_APP_PATHS, defaultAppPaths);
+  const idePaths = Array.isArray(options.idePaths)
+    ? options.idePaths
+    : resolveDetectPaths(env?.AGY_NEXT_PROMPT_DETECT_IDE_PATHS, defaultIdePaths);
+
+  const appInstalled = typeof options.appInstalled === 'boolean'
+    ? options.appInstalled
+    : hasAnyExistingPath(appPaths);
+  if (appInstalled) {
+    return { enableApp: true, enableCli: false, enableIde: false };
+  }
+
+  const ideInstalled = typeof options.ideInstalled === 'boolean'
+    ? options.ideInstalled
+    : hasAnyExistingPath(idePaths);
+  if (ideInstalled) {
+    return { enableApp: false, enableCli: false, enableIde: true };
+  }
+
+  return { enableApp: false, enableCli: true, enableIde: false };
+}
+
+/**
  * 将原始配置与默认配置合并并执行完整字段校验。
  * @param {Record<string, unknown>} [raw={}] 原始配置对象
+ * @param {{ detectedClients?: { enableApp: boolean, enableCli: boolean, enableIde: boolean } }} [options={}] 可选探测默认值注入
  * @returns {Record<string, unknown>} 校验通过的规范配置对象
- * @throws {Error} 任意字段类型或范围不合法时抛出异常
+ * @throws {Error} 任意字段类型、范围不合法或三端全部关闭时抛出异常
  */
-export function validateConfig(raw = {}) {
+export function validateConfig(raw = {}, options = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(t('backend.config.mustBeObject'));
   }
   const merged = { ...DEFAULT_CONFIG };
+  const hasAnyClientField = raw.enableApp !== undefined
+    || raw.enableCli !== undefined
+    || raw.enableIde !== undefined;
+  if (!hasAnyClientField && options?.detectedClients) {
+    merged.enableApp = Boolean(options.detectedClients.enableApp);
+    merged.enableCli = Boolean(options.detectedClients.enableCli);
+    merged.enableIde = Boolean(options.detectedClients.enableIde);
+  }
   for (const [key, value] of Object.entries(raw)) {
     if (ALLOWED_CONFIG_KEYS.has(key) && value !== undefined) {
       merged[key] = value;
@@ -482,6 +628,9 @@ export function validateConfig(raw = {}) {
 
   const boolFields = [
     'enabled',
+    'enableApp',
+    'enableCli',
+    'enableIde',
     'overlayEnabled',
     'enableCombinedTitle',
     'titleEnabled',
@@ -489,6 +638,7 @@ export function validateConfig(raw = {}) {
     'titleAllowPbtxtFallback',
     'overlayGlassEnabled',
     'overlaySyncFocusedConversation',
+    'overlaySwitchTabWhileGenerating',
   ];
   for (const field of boolFields) {
     if (typeof merged[field] !== 'boolean') {
@@ -496,9 +646,17 @@ export function validateConfig(raw = {}) {
     }
   }
 
+  // 三端平等开关硬约束：至少保留一个已开启的客户端，避免插件静默全停
+  if (!merged.enableApp && !merged.enableCli && !merged.enableIde) {
+    throw new Error(t('backend.config.atLeastOneClient'));
+  }
+
   const normalized = {
     language: validateLanguage(merged.language),
     enabled: merged.enabled,
+    enableApp: merged.enableApp,
+    enableCli: merged.enableCli,
+    enableIde: merged.enableIde,
     overlayEnabled: merged.overlayEnabled,
     enableCombinedTitle: merged.titleEnabled,
     titleEnabled: merged.titleEnabled,
@@ -507,6 +665,7 @@ export function validateConfig(raw = {}) {
     titleAllowPbtxtFallback: merged.titleAllowPbtxtFallback,
     overlayGlassEnabled: merged.overlayGlassEnabled,
     overlaySyncFocusedConversation: merged.overlaySyncFocusedConversation,
+    overlaySwitchTabWhileGenerating: merged.overlaySwitchTabWhileGenerating,
     model: validateModelId(merged.model),
     suggestionCount: validateIntRange(merged.suggestionCount, 'suggestionCount', 1, 3),
     recentTurns: validateIntRange(merged.recentTurns, 'recentTurns', 2, 8),
@@ -598,59 +757,147 @@ export function configFilePath(dataDir) {
 }
 
 /**
- * 从数据目录加载并校验插件配置；配置文件不存在时返回默认配置。
+ * 从数据目录加载并校验插件配置；配置文件不存在或未显式写入三端开关时自动按本机安装情况探测默认客户端。
  * @param {string} dataDir 插件数据目录
+ * @param {{ env?: NodeJS.ProcessEnv, detectClients?: boolean, platform?: NodeJS.Platform, appInstalled?: boolean, ideInstalled?: boolean, appPaths?: string[], idePaths?: string[] }} [options={}] 加载与探测选项
  * @returns {Record<string, unknown>} 校验后的完整配置对象
  */
-export function loadConfig(dataDir) {
+export function loadConfig(dataDir, options = {}) {
   const filePath = configFilePath(dataDir);
+  const shouldDetect = options.detectClients !== false;
   if (!fs.existsSync(filePath)) {
+    const detected = shouldDetect ? detectDefaultClientSwitches(options) : null;
     return {
       ...DEFAULT_CONFIG,
+      ...(detected || {}),
       overlayShortcuts: { ...DEFAULT_OVERLAY_SHORTCUTS },
     };
   }
   const raw = readJsonObjectSync(filePath, {});
-  return validateConfig(raw);
+  const hasAnyClientField = raw.enableApp !== undefined
+    || raw.enableCli !== undefined
+    || raw.enableIde !== undefined;
+  const detectedClients = (!hasAnyClientField && shouldDetect)
+    ? detectDefaultClientSwitches(options)
+    : undefined;
+  return validateConfig(raw, { detectedClients });
 }
 
 /**
- * 将部分配置补丁合并到现有配置，校验通过后原子落盘。
+ * 使用与 macOS 悬浮窗共享的 `<dataDir>/locks/config.lock` 串行化 config.json 的读改写临界区，
+ * 避免 Node（侧边栏/CLI）与 Swift 悬浮窗并发修改配置时发生跨字段覆盖或写坏三端全关。
+ * @template T
+ * @param {string} dataDir 插件数据目录
+ * @param {() => T} fn 受保护的同步读改写回调
+ * @returns {T} 回调返回值
+ */
+function withConfigFileLockSync(dataDir, fn) {
+  const locksDir = path.join(dataDir, 'locks');
+  fs.mkdirSync(locksDir, { recursive: true });
+  const lockPath = path.join(locksDir, 'config.lock');
+  const staleMs = 10_000;
+  const spinDeadline = Date.now() + 800;
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token });
+        fs.writeFileSync(fd, `${payload}\n`, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') {
+        throw err;
+      }
+      // 仅在锁文件超过过期阈值时尝试清理死锁
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // 锁文件已被对方释放时立即重试
+        continue;
+      }
+      if (Date.now() >= spinDeadline) {
+        break;
+      }
+      Atomics.wait(waitBuf, 0, 0, 15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.token === token) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // 忽略锁释放时的瞬态异常
+      }
+    }
+  }
+}
+
+/**
+ * 将部分配置补丁合并到现有配置，在共享 config.lock 保护下校验并原子落盘。
  * @param {string} dataDir 插件数据目录
  * @param {Record<string, unknown>} patch 需要更新的配置字段
+ * @param {{ env?: NodeJS.ProcessEnv, detectClients?: boolean, platform?: NodeJS.Platform, appInstalled?: boolean, ideInstalled?: boolean, appPaths?: string[], idePaths?: string[] }} [options={}] 加载与探测选项
  * @returns {Record<string, unknown>} 更新后的完整配置对象
  */
-export function saveConfigPatch(dataDir, patch) {
+export function saveConfigPatch(dataDir, patch, options = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error(t('backend.config.patchMustBeObject'));
   }
-  const current = loadConfig(dataDir);
-  const nextRaw = { ...current };
-  const hasPatchTitleEnabled = patch.titleEnabled !== undefined;
-  const hasPatchCombinedTitle = patch.enableCombinedTitle !== undefined;
-  for (const [key, value] of Object.entries(patch)) {
-    if (!ALLOWED_CONFIG_KEYS.has(key) || value === undefined) {
-      continue;
-    }
-    if (key === 'overlayShortcuts' && value && typeof value === 'object' && !Array.isArray(value)) {
-      nextRaw.overlayShortcuts = {
-        ...DEFAULT_OVERLAY_SHORTCUTS,
-        ...(current.overlayShortcuts || {}),
-        ...value,
-      };
-    } else {
-      nextRaw[key] = value;
-    }
-  }
-  // 按本次 patch 显式传入的键定向同步 titleEnabled 与兼容别名 enableCombinedTitle，避免旧值反向覆写
-  if (hasPatchTitleEnabled) {
-    nextRaw.enableCombinedTitle = nextRaw.titleEnabled;
-  } else if (hasPatchCombinedTitle) {
-    nextRaw.titleEnabled = nextRaw.enableCombinedTitle;
-  }
-  const validated = validateConfig(nextRaw);
-  atomicWriteJsonSync(configFilePath(dataDir), validated);
-  return validated;
+  return withConfigFileLockSync(
+    dataDir,
+    /**
+     * 在 config.lock 临界区内完成最新配置读取、补丁合并、校验与原子落盘。
+     * @returns {Record<string, unknown>} 落盘后的规范配置
+     */
+    () => {
+      const current = loadConfig(dataDir, options);
+      const nextRaw = { ...current };
+      const hasPatchTitleEnabled = patch.titleEnabled !== undefined;
+      const hasPatchCombinedTitle = patch.enableCombinedTitle !== undefined;
+      for (const [key, value] of Object.entries(patch)) {
+        if (!ALLOWED_CONFIG_KEYS.has(key) || value === undefined) {
+          continue;
+        }
+        if (key === 'overlayShortcuts' && value && typeof value === 'object' && !Array.isArray(value)) {
+          nextRaw.overlayShortcuts = {
+            ...DEFAULT_OVERLAY_SHORTCUTS,
+            ...(current.overlayShortcuts || {}),
+            ...value,
+          };
+        } else {
+          nextRaw[key] = value;
+        }
+      }
+      // 按本次 patch 显式传入的键定向同步 titleEnabled 与兼容别名 enableCombinedTitle，避免旧值反向覆写
+      if (hasPatchTitleEnabled) {
+        nextRaw.enableCombinedTitle = nextRaw.titleEnabled;
+      } else if (hasPatchCombinedTitle) {
+        nextRaw.titleEnabled = nextRaw.enableCombinedTitle;
+      }
+      const validated = validateConfig(nextRaw);
+      atomicWriteJsonSync(configFilePath(dataDir), validated);
+      return validated;
+    },
+  );
 }
 
 /**
@@ -701,8 +948,12 @@ export function buildSettingsPayload(config, options = {}) {
       }),
     ),
     enabled: Boolean(config.enabled),
+    enableApp: config.enableApp !== false,
+    enableCli: Boolean(config.enableCli),
+    enableIde: Boolean(config.enableIde),
     overlayEnabled: config.overlayEnabled !== false,
     overlayGlassEnabled: config.overlayGlassEnabled !== false,
+    overlaySwitchTabWhileGenerating: Boolean(config.overlaySwitchTabWhileGenerating),
     enableCombinedTitle: titleEnabled,
     titleEnabled,
     titleEnableCli: config.titleEnableCli !== false,

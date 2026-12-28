@@ -31,7 +31,7 @@ extension OverlayController {
             candidateFrame = frame
         }
 
-        let clamped = clampFrameToVisibleScreen(candidateFrame)
+        let clamped = clampFrameToVisibleScreen(candidateFrame, topClearance: dockedPetTopClearance)
         panel.setFrame(clamped, display: true, animate: false)
         shadowCardView.needsLayout = true
         borderOverlayView.needsDisplay = true
@@ -40,9 +40,15 @@ extension OverlayController {
         }
     }
 
-    /// 查询当前屏幕上面积最大的 Antigravity 主窗口（layer == 0）并换算为 AppKit 坐标系矩形
-    /// - Returns: Antigravity 主窗口在 AppKit 坐标系下的 frame，未找到时返回 nil
-    func findAntigravityMainWindowFrame() -> NSRect? {
+    /// 通用屏幕主窗口探测：查询指定进程（或回退进程名集合）面积最大的 layer == 0 窗口并换算为 AppKit 坐标系矩形
+    /// - Parameters:
+    ///   - targetApp: 运行中的目标应用实例
+    ///   - fallbackOwnerNames: 进程未匹配时兜底比对的窗口归属名称（全小写）
+    /// - Returns: AppKit 坐标系下的主窗口矩形，未找到返回 nil
+    private func findMainWindowFrame(
+        for targetApp: NSRunningApplication?,
+        fallbackOwnerNames: Set<String>
+    ) -> NSRect? {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -55,19 +61,19 @@ extension OverlayController {
         var bestArea: CGFloat = 0
 
         let selfPid = ProcessInfo.processInfo.processIdentifier
-        let desktopPid = findRunningAntigravityApp()?.processIdentifier
+        let targetPid = targetApp?.processIdentifier
         for item in list {
             let ownerPid = item[kCGWindowOwnerPID as String] as? pid_t ?? -1
             if ownerPid == selfPid { continue }
             let layer = item[kCGWindowLayer as String] as? Int ?? -1
             guard layer == 0 else { continue }
-            if let expectedPid = desktopPid {
+            if let expectedPid = targetPid {
                 guard ownerPid == expectedPid else { continue }
             } else {
                 let owner = (item[kCGWindowOwnerName as String] as? String ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
-                guard owner == "antigravity" else { continue }
+                guard fallbackOwnerNames.contains(owner) else { continue }
             }
             guard let boundsDict = item[kCGWindowBounds as String] as? NSDictionary,
                   let cgRect = CGRect(dictionaryRepresentation: boundsDict),
@@ -85,6 +91,30 @@ extension OverlayController {
         return bestRect
     }
 
+    /// 查询当前屏幕上面积最大的 Antigravity 桌面端（APP）主窗口矩形
+    /// - Returns: APP 主窗口在 AppKit 坐标系下的 frame，未找到时返回 nil
+    func findAntigravityDesktopWindowFrame() -> NSRect? {
+        findMainWindowFrame(for: findRunningAntigravityApp(), fallbackOwnerNames: ["antigravity"])
+    }
+
+    /// 查询当前屏幕上面积最大的 Antigravity IDE 主窗口矩形
+    /// - Returns: IDE 主窗口在 AppKit 坐标系下的 frame，未找到时返回 nil
+    func findAntigravityIdeWindowFrame() -> NSRect? {
+        findMainWindowFrame(for: findRunningAntigravityIdeApp(), fallbackOwnerNames: ["antigravity ide"])
+    }
+
+    /// 查询用于定位锚点的主窗口矩形（按已开启客户端优先级探测 APP 或 IDE 主窗口）
+    /// - Returns: 目标主窗口在 AppKit 坐标系下的 frame，未找到时返回 nil
+    func findAntigravityMainWindowFrame() -> NSRect? {
+        if enableApp, let desktopFrame = findAntigravityDesktopWindowFrame() {
+            return desktopFrame
+        }
+        if enableIde, let ideFrame = findAntigravityIdeWindowFrame() {
+            return ideFrame
+        }
+        return findAntigravityDesktopWindowFrame() ?? findAntigravityIdeWindowFrame()
+    }
+
     /// 获取用于计算默认位置的基准矩形（优先 Antigravity 主窗口，否则主屏可见工作区）
     /// - Returns: 基准矩形
     func resolveAnchorBounds() -> NSRect {
@@ -95,23 +125,41 @@ extension OverlayController {
         return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
-    /// 计算展开态窗口默认坐标：卡片视觉右边缘与 Overview 对齐，纵向位于窗口偏下不遮挡输入框区域
+    /// 获取用于计算首次默认位置的屏幕可见工作区（优先 Antigravity 主窗口所在屏幕，其次主屏幕）
+    /// - Returns: 目标屏幕的 visibleFrame
+    func resolveDefaultScreenVisibleFrame() -> NSRect {
+        if let agFrame = findAntigravityMainWindowFrame(),
+           let agScreen = resolveScreen(for: agFrame) {
+            return agScreen.visibleFrame
+        }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    /// 按屏幕可用高度计算首次默认展开位置距屏幕底部的留白（pt），避开底部输入框与 Dock
+    /// - Parameter visibleHeight: 屏幕可见工作区高度
+    /// - Returns: 建议的底部留白高度（120～168pt）
+    private func defaultExpandedBottomOffset(for visibleHeight: CGFloat) -> CGFloat {
+        min(168.0, max(120.0, round(visibleHeight * 0.15)))
+    }
+
+    /// 计算首次安装展开态窗口默认坐标：紧贴目标屏幕最右侧吸附线，下方距离屏幕底部保留舒适空间
     /// - Parameter size: 含透明阴影边距的展开态窗口尺寸
     /// - Returns: 默认展开窗口原点
     func computeDefaultExpandedOrigin(for size: NSSize) -> NSPoint {
-        let anchorFrame = resolveAnchorBounds()
-        let alignedX = anchorFrame.maxX - overviewRightInset - size.width + shadowInset
-        let alignedY = anchorFrame.minY + 148 - shadowInset
+        let visible = resolveDefaultScreenVisibleFrame()
+        let alignedX = visible.maxX - edgeSnapGap - size.width + shadowInset
+        let alignedY = visible.minY + defaultExpandedBottomOffset(for: visible.height) - shadowInset
         return NSPoint(x: alignedX, y: alignedY)
     }
 
-    /// 计算最小化图标默认坐标：默认趴在聊天提示框右上角边框上
+    /// 计算最小化图标默认坐标：与首次展开窗口保持一致，贴靠目标屏幕最右侧并距底留出空间
     /// - Parameter size: 含透明阴影边距的最小化图标窗口尺寸
     /// - Returns: 默认最小化图标原点
     func computeDefaultCollapsedOrigin(for size: NSSize) -> NSPoint {
-        let anchorFrame = resolveAnchorBounds()
-        let alignedX = anchorFrame.maxX - overviewRightInset - size.width + shadowInset
-        let alignedY = anchorFrame.minY + 116 - shadowInset
+        let visible = resolveDefaultScreenVisibleFrame()
+        let alignedX = visible.maxX - edgeSnapGap - size.width + shadowInset
+        let alignedY = visible.minY + defaultExpandedBottomOffset(for: visible.height) - shadowInset
         return NSPoint(x: alignedX, y: alignedY)
     }
 
@@ -135,11 +183,11 @@ extension OverlayController {
         )
     }
 
-    /// 初始化建议小窗口到其独立保存位置（或默认与 Overview 右对齐位置）
+    /// 初始化建议小窗口到其独立保存位置（或首次默认右下角靠右位置）
     /// - Parameter size: 初始窗口尺寸
     func applySavedOrDefaultExpandedPosition(size: NSSize) {
         let origin = savedOrDefaultOrigin(for: size, collapsed: false)
-        let clamped = clampFrameToVisibleScreen(NSRect(origin: origin, size: size))
+        let clamped = clampFrameToVisibleScreen(NSRect(origin: origin, size: size), topClearance: dockedPetTopClearance)
         panel.setFrame(clamped, display: false)
     }
 
@@ -210,9 +258,11 @@ extension OverlayController {
 
     /// 按卡片视觉边缘将目标矩形限制在所属屏幕或主屏幕的可见工作区范围内，
     /// 允许四周透明阴影外边距贴近屏边，避免将右对齐位置强行向左挤偏
-    /// - Parameter frame: 候选窗口矩形
+    /// - Parameters:
+    ///   - frame: 候选窗口矩形
+    ///   - topClearance: 可选顶部额外留白（如桌宠吸附在卡片上沿时的可视高度）
     /// - Returns: 安全可见的窗口矩形
-    func clampFrameToVisibleScreen(_ frame: NSRect) -> NSRect {
+    func clampFrameToVisibleScreen(_ frame: NSRect, topClearance: CGFloat = 0) -> NSRect {
         guard let visible = resolveScreen(for: frame)?.visibleFrame else {
             return frame
         }
@@ -221,7 +271,7 @@ extension OverlayController {
         let minX = visible.minX + cardMargin - shadowInset
         let maxX = max(minX, visible.maxX - next.width + shadowInset - cardMargin)
         let minY = visible.minY + cardMargin - shadowInset
-        let maxY = max(minY, visible.maxY - next.height + shadowInset - cardMargin)
+        let maxY = max(minY, visible.maxY - next.height + shadowInset - cardMargin - topClearance)
         next.origin.x = min(max(next.origin.x, minX), maxX)
         next.origin.y = min(max(next.origin.y, minY), maxY)
         return next
@@ -233,7 +283,7 @@ extension OverlayController {
     /// 计算像素宠物吸附在指定悬浮窗矩形上沿时的窗口原点（并夹紧到卡片圆角内与屏幕可见区）
     /// - Parameters:
     ///   - targetPanelFrame: 目标悬浮窗外框矩形（含四周透明阴影边距）
-    ///   - preferredOffsetX: 期望的宠物水平中心相对卡片真实左边缘偏移；nil 时沿用已保存偏移或靠右默认位置
+    ///   - preferredOffsetX: 期望的宠物水平中心相对卡片真实左边缘偏移；nil 时沿用已保存偏移或顶部偏左默认位置
     /// - Returns: 经夹紧后的 petPanel 目标左下角原点
     func computeDockedPetOrigin(for targetPanelFrame: NSRect, preferredOffsetX: CGFloat? = nil) -> NSPoint {
         let cardMinX = targetPanelFrame.minX + shadowInset
@@ -241,9 +291,10 @@ extension OverlayController {
         let cardWidth = max(OverlayScale.s(64.0), cardMaxX - cardMinX)
         let cardTopY = targetPanelFrame.maxY - shadowInset
         let edgeInset: CGFloat = OverlayScale.s(32.0)
+        let defaultDockOffsetX = OverlayScale.s(62.0)
         let rawOffset = preferredOffsetX
             ?? windowState.petDockOffsetX.map { CGFloat($0) }
-            ?? max(edgeInset, cardWidth - OverlayScale.s(52.0))
+            ?? defaultDockOffsetX
         let clampedOffset = min(max(rawOffset, edgeInset), max(edgeInset, cardWidth - edgeInset))
         let petWidth = petPanel.frame.width
         let targetOrigin = NSPoint(

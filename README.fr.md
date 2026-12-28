@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | **Français** | [Deutsch](./README.de.md)
 
-Un plugin d'assistance unifié pour Antigravity Desktop, l'IDE et `agy` CLI (ID du plugin : `next-prompt`, `v0.2.0`). Il réunit dans un seul plugin Node.js la **prédiction des suggestions de prompt suivant** et le **nommage automatique des conversations en arrière-plan** (y compris le registre d'utilisation et la Skill intégrée `agy-title`). Après chaque tour de conversation, un unique hook `Stop` route dynamiquement entre le **mode combiné (suggestions + titre)**, le **mode suggestions uniquement** et le **mode titre uniquement**, accompagné d'un panneau latéral MCP App, d'une double fenêtre flottante native macOS (`NextPrompt.app`) et d'une TUI compagnon pour `tmux` en terminal.
+Un plugin d'assistance unifié pour Antigravity Desktop, l'IDE et `agy` CLI (ID du plugin : `next-prompt`, `v0.3.2`). Il réunit dans un seul plugin Node.js la **prédiction des suggestions de prompt suivant** et le **nommage automatique des conversations en arrière-plan** (y compris le registre d'utilisation et la Skill intégrée `agy-title`). Après chaque tour de conversation, un unique hook `Stop` route dynamiquement entre le **mode combiné (suggestions + titre)**, le **mode suggestions uniquement** et le **mode titre uniquement**, accompagné d'un panneau latéral MCP App, d'une double fenêtre flottante native macOS (`NextPrompt.app`) et d'une TUI compagnon pour `tmux` en terminal.
 
 ## Fonctionnalités clés
 
@@ -31,11 +31,11 @@ Conçue avec une esthétique verre gris indigo plat assortie à la barre Overvie
 
 #### Raccourcis globaux (fenêtre flottante macOS)
 
-La fenêtre flottante utilise Quartz `CGEvent.tapCreate` pour distinguer les touches matérielles `Command` gauche et droite. Tous les raccourcis par défaut peuvent être personnalisés par enregistrement direct dans les réglages. Par défaut, `1 / 2 / 3` acceptent **`Command` gauche ou droite**, tandis que les raccourcis de contrôle n'interceptent que **`Command` droite**, laissant intacts les raccourcis standards avec `Command` gauche (`A / C / I / R / H`) :
+La fenêtre flottante utilise Quartz `CGEvent.tapCreate` pour distinguer les touches matérielles `Command` gauche et droite. Tous les raccourcis par défaut peuvent être personnalisés par enregistrement direct dans les réglages. Par défaut, tous les raccourcis n'interceptent que **`Command` droite**, laissant intacts les raccourcis standards avec `Command` gauche (`1 / 2 / 3 / A / C / I / R / H`) :
 
 | Raccourci | Command actif | Action | Comportement du côté non intercepté |
 | :--- | :--- | :--- | :--- |
-| `Cmd + 1 / 2 / 3` | **`Command` gauche ou droite** | Insérer la suggestion `1 / 2 / 3` (laisse ouvert, sans envoi auto) | — |
+| `Cmd droite + 1 / 2 / 3` | `Command` droite uniquement | Insérer la suggestion `1 / 2 / 3` (laisse ouvert, sans envoi auto) | `Cmd gauche + 1 / 2 / 3` inchangé |
 | `Cmd droite + A / C / I` | `Command` droite uniquement | Basculer vers l'onglet `APP / CLI / IDE` (déplie si replié) | `Cmd gauche + A / C / I` inchangé |
 | `Cmd droite + ← / →` | `Command` droite uniquement | Parcourir l'historique plus ancien / récent de l'onglet actif | `Cmd gauche + ← / →` début/fin de ligne |
 | `Cmd droite + Delete (⌫)` | `Command` droite uniquement | Ouvrir la bulle de confirmation pour effacer l'historique de l'onglet | `Cmd gauche + ⌫` supprimer la ligne |
@@ -70,7 +70,7 @@ Prérequis :
 Téléchargez depuis [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) :
 
 - **macOS (Apple Silicon et Intel Universal)** :
-  1. Téléchargez `NextPrompt-v0.2.0-macos-universal.dmg` (ou `.zip`) et glissez `NextPrompt.app` dans `/Applications`.
+  1. Téléchargez `NextPrompt-v0.3.2-macos-universal.dmg` (ou `.zip`) et glissez `NextPrompt.app` dans `/Applications`.
   2. La version open source n'étant pas notariée par Apple, supprimez l'attribut de quarantaine au premier lancement si Gatekeeper bloque l'application :
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Téléchargez depuis [GitHub Releases](https://github.com/wchaojie/NextPrompt/re
 - **Linux / Debian (`tmux`) ou déploiement hors ligne manuel** :
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.2.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.3.2.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

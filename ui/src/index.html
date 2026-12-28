@@ -124,6 +124,39 @@
       </div>
 
       <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-label" data-i18n="ui.settingEnableApp">开启 APP</span>
+          <span class="setting-desc" data-i18n="ui.settingEnableAppDesc">监听 Antigravity 桌面端对话并生成建议与标题</span>
+        </div>
+        <label class="toggle-switch">
+          <input id="setting-enable-app" type="checkbox" checked />
+          <span class="toggle-track" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-label" data-i18n="ui.settingEnableCli">开启 CLI</span>
+          <span class="setting-desc" data-i18n="ui.settingEnableCliDesc">监听 agy CLI 终端对话并显示 CLI 切换标签</span>
+        </div>
+        <label class="toggle-switch">
+          <input id="setting-enable-cli" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-label" data-i18n="ui.settingEnableIde">开启 IDE</span>
+          <span class="setting-desc" data-i18n="ui.settingEnableIdeDesc">监听 Antigravity IDE 对话并显示 IDE 切换标签</span>
+        </div>
+        <label class="toggle-switch">
+          <input id="setting-enable-ide" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
         <label class="setting-label" for="setting-model" data-i18n="ui.settingModel">预测模型</label>
         <div class="select-wrap setting-select-wrap">
           <select id="setting-model" class="setting-select">
@@ -155,7 +188,7 @@
         </label>
       </div>
 
-      <div class="setting-row">
+      <div id="setting-row-title-enable-cli" class="setting-row">
         <div class="setting-info">
           <span class="setting-label" data-i18n="ui.settingTitleEnableCli">CLI 自动命名</span>
           <span class="setting-desc" data-i18n="ui.settingTitleEnableCliDesc">为 agy CLI 终端会话自动维护「emoji 对象｜目标」标题</span>

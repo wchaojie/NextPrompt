@@ -134,16 +134,29 @@ test('主从门控公式与 saveConfigPatch 定向同步杜绝 CLI 假暂停与�
   const root = makeTempDir(t);
   const dataDir = path.join(root, 'data');
 
-  // 1. 默认配置：桌面端、IDE 与 CLI 全部走 combined（CLI 监听始终随 enabled 生效）
-  const defCfg = loadConfig(dataDir);
+  // 1. 静态默认配置：仅开启 APP 时 desktop 走 combined，未开启的 IDE 与 CLI 均彻底跳过
+  const defCfg = loadConfig(dataDir, { detectClients: false });
   assert.equal(resolveExecutionMode('desktop', defCfg), 'combined');
-  assert.equal(resolveExecutionMode('ide', defCfg), 'combined');
-  assert.equal(resolveExecutionMode('cli', defCfg), 'combined');
+  assert.equal(resolveExecutionMode('ide', defCfg), 'skip');
+  assert.equal(resolveExecutionMode('cli', defCfg), 'skip');
 
-  // 2. 暂停提示词主开关 enabled=false 时，桌面端与 CLI 均真正暂停提示词（不假暂停），仅保留 title_only
+  // 1.5. 三端均开启时，桌面端、IDE 与 CLI 均走 combined
+  const allClientsCfg = saveConfigPatch(dataDir, { enableApp: true, enableCli: true, enableIde: true });
+  assert.equal(resolveExecutionMode('desktop', allClientsCfg), 'combined');
+  assert.equal(resolveExecutionMode('ide', allClientsCfg), 'combined');
+  assert.equal(resolveExecutionMode('cli', allClientsCfg), 'combined');
+
+  // 2. 暂停提示词主开关 enabled=false 时，已开启端均真正暂停提示词（不假暂停），仅保留 title_only
   const pausedSuggest = saveConfigPatch(dataDir, { enabled: false });
   assert.equal(resolveExecutionMode('cli', pausedSuggest), 'title_only');
   assert.equal(resolveExecutionMode('desktop', pausedSuggest), 'title_only');
+  assert.equal(resolveExecutionMode('ide', pausedSuggest), 'title_only');
+
+  // 2.5. 关闭某端总开关后（即使开启自动命名），该端彻底跳过（不预测也不自动命名）
+  const cliOffCfg = saveConfigPatch(dataDir, { enabled: true, enableCli: false, titleEnabled: true, titleEnableCli: true });
+  assert.equal(resolveExecutionMode('cli', cliOffCfg), 'skip');
+  assert.equal(resolveExecutionMode('desktop', cliOffCfg), 'combined');
+  saveConfigPatch(dataDir, { enableCli: true });
 
   // 3. 标题主开关 titleEnabled=false 时即使 titleEnableCli=true，CLI 自动命名也必须暂停（不复活）
   const pausedTitle = saveConfigPatch(dataDir, { enabled: true, titleEnabled: false, titleEnableCli: true });
@@ -349,6 +362,27 @@ test('安全懒迁移覆盖 4 类老用户配置生效态、非生产目录隔�
   assert.equal(loadConfig(renamedTargetDir).model, 'gemini-helium-medium');
   assert.equal(fs.existsSync(path.join(renamedTargetDir, 'overlay-state.json')), true);
   assert.equal(readTitleThreadState(renamedTargetDir, cid).locked, true);
+
+  // 5. 验证无三端字段的旧配置迁移时沿用本机安装探测（仅装 IDE -> 仅开 IDE；APP/IDE 均无 -> 仅开 CLI）
+  const fakeIdeBundle = path.join(root, 'Antigravity IDE.app');
+  fs.mkdirSync(fakeIdeBundle, { recursive: true });
+  const ideOnlyMerged = mergeLegacyConfigs(
+    { enabled: true, enableCombinedTitle: true },
+    null,
+    { env: { AGY_NEXT_PROMPT_DETECT_APP_PATHS: '', AGY_NEXT_PROMPT_DETECT_IDE_PATHS: fakeIdeBundle } },
+  );
+  assert.equal(ideOnlyMerged.enableApp, false);
+  assert.equal(ideOnlyMerged.enableCli, false);
+  assert.equal(ideOnlyMerged.enableIde, true);
+
+  const cliOnlyMerged = mergeLegacyConfigs(
+    null,
+    { enabled: true, enable_cli: true },
+    { env: { AGY_NEXT_PROMPT_DETECT_APP_PATHS: '', AGY_NEXT_PROMPT_DETECT_IDE_PATHS: '' } },
+  );
+  assert.equal(cliOnlyMerged.enableApp, false);
+  assert.equal(cliOnlyMerged.enableCli, true);
+  assert.equal(cliOnlyMerged.enableIde, false);
 });
 
 test('title_only 全链路隔离不写 threads/index.json，且支持纯确认跳过、重名重试与 sqlite fail-closed', async (t) => {
@@ -361,8 +395,8 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
     { user: '帮我重构支付回调的幂等校验逻辑', assistant: '好的，我先查看支付回调模块。' },
   ]);
 
-  // 1. 停用提示词预测（enabled=false）后，Stop Hook 路由至 title_only，且绝不写 threads/ 和 index.json
-  saveConfigPatch(dataDir, { enabled: false });
+  // 1. 开启 CLI 且停用提示词预测（enabled=false）后，Stop Hook 路由至 title_only，且绝不写 threads/ 和 index.json
+  saveConfigPatch(dataDir, { enabled: false, enableCli: true });
   const spawned = [];
   const hookRes = handleHookEvent(
     { hookEventName: 'Stop', conversationId: cid, transcriptPath, cwd: '/work/pay-service' },
@@ -471,6 +505,61 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
   assert.equal(confirmRes.status, 'kept');
   assert.equal(confirmRes.skip_reason, 'confirmation_only');
   assert.equal(modelCalls, confirmCallsBefore);
+
+  // 4.5. 验证 AGY_TITLE_DATA 独立标题目录时，写入前复核从主 configDataDir 读取配置（即使本机装有 APP 也不因标题目录缺配置误判 CLI 关闭）
+  const splitTitleDir = path.join(root, 'split-title-data');
+  const fakeAppBundle = path.join(root, 'Antigravity.app');
+  fs.mkdirSync(fakeAppBundle, { recursive: true });
+  const splitCid = '77777777-3333-4444-8555-666666666666';
+  const splitTranscript = writeConversationFixtures(appDataDir, splitCid, [
+    { user: '排查分仓配置目录读取异常', assistant: '已定位并准备修复。' },
+  ]);
+  const splitRes = await processTitleOnlyConversation({
+    conversationId: splitCid,
+    dataDir: splitTitleDir,
+    configDataDir: dataDir,
+    appDataDir,
+    client: 'cli',
+    config: loadConfig(dataDir),
+    apply: true,
+    fromHook: true,
+    transcriptPath: splitTranscript,
+    cwd: '/work/split-title',
+    env: { AGY_NEXT_PROMPT_DETECT_APP_PATHS: fakeAppBundle, AGY_NEXT_PROMPT_DETECT_IDE_PATHS: '' },
+    initialTitleWaitMs: 0,
+    sqliteAvailable: true,
+    /**
+     * 模拟纯标题模型返回合规新标题。
+     * @returns {Promise<Record<string, unknown>>} 模拟标题结果
+     */
+    generateTitle: async () => ({
+      titleCandidate: { action: 'rename', title: '🧩 配置目录｜修复分仓复核', reason: '分仓测试' },
+      modelUsed: DEFAULT_TITLE_MODEL,
+      usage: { total_tokens: 30 },
+    }),
+  });
+  assert.equal(splitRes.status, 'renamed');
+  assert.equal(splitRes.title, '🧩 配置目录｜修复分仓复核');
+
+  // 4.6. 关闭 CLI 总开关后，即使 titleEnabled/titleEnableCli 为 true，Hook 触发的纯标题流程也返回 client_disabled
+  const cliDisabledRes = await processTitleOnlyConversation({
+    conversationId: cid,
+    dataDir,
+    appDataDir,
+    client: 'cli',
+    config: { ...loadConfig(dataDir), enableCli: false, titleEnabled: true, titleEnableCli: true },
+    apply: true,
+    fromHook: true,
+    cwd: '/work/pay-service',
+    env: {},
+    initialTitleWaitMs: 0,
+    sqliteAvailable: true,
+    /** 关闭客户端时不应触发模型调用。 */
+    generateTitle: async () => {
+      throw new Error('CLI 关闭时不应调用命名模型');
+    },
+  });
+  assert.equal(cliDisabledRes.status, 'client_disabled');
 
   // 5. 纯问候检测辅助函数验证
   assert.equal(

@@ -1,13 +1,8 @@
 {
   "name": "next-prompt",
-  "version": "0.2.0",
-  "license": "GPL-3.0-only",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/wchaojie/NextPrompt.git"
-  },
   "engines": {
     "node": ">=22.13.0"
   },

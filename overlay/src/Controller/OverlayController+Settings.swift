@@ -257,9 +257,13 @@ private struct OverlaySettingsSnapshot {
     var language: String
     var model: String
     var suggestionCount: Int
+    var enableApp: Bool
+    var enableCli: Bool
+    var enableIde: Bool
     var quotaRefreshMinutes: Int
     var overlayGlassEnabled: Bool
     var overlaySyncFocusedConversation: Bool
+    var overlaySwitchTabWhileGenerating: Bool
     var overlayOpacity: Double
     var overlayScale: Double
     var overlayShortcuts: OverlayShortcutConfig
@@ -292,23 +296,67 @@ extension OverlayController {
         ))
     }
 
-    /// 原子合并写入 config.json 中的一个或多个字段（保留其他未涉及配置项并同步 mtime）
-    /// - Parameter patch: 需要更新的键值字典
-    func updateConfigValues(_ patch: [String: Any]) {
-        guard !patch.isEmpty else { return }
+    /// 使用与 Node 后端（config.mjs）共享的 `<dataDir>/locks/config.lock` 串行化 config.json 的读改写临界区，
+    /// 避免侧边栏（Node）与悬浮窗（Swift）并发写配置时出现跨端覆盖或写坏三端全关。
+    /// - Parameter body: 受保护的同步读写闭包
+    /// - Returns: 闭包返回值
+    @discardableResult
+    private func withConfigFileLock<T>(_ body: () -> T) -> T {
+        let fm = FileManager.default
+        let locksDir = dataDir.appendingPathComponent("locks")
+        try? fm.createDirectory(at: locksDir, withIntermediateDirectories: true)
+        let lockURL = locksDir.appendingPathComponent("config.lock")
+        let token = "\(ProcessInfo.processInfo.processIdentifier)-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8))"
+        let deadline = Date().addingTimeInterval(0.8)
+        let staleSeconds: TimeInterval = 10.0
+        var acquired = false
+
+        while !acquired {
+            let fd = open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            if fd >= 0 {
+                let payload = "{\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"createdAt\":\(Int(Date().timeIntervalSince1970 * 1000)),\"token\":\"\(token)\"}\n"
+                payload.withCString { cstr in
+                    _ = Darwin.write(fd, cstr, strlen(cstr))
+                }
+                Darwin.close(fd)
+                acquired = true
+                break
+            }
+            if errno != EEXIST {
+                break
+            }
+            // 超时死锁清理
+            if let attrs = try? fm.attributesOfItem(atPath: lockURL.path),
+               let mtime = attrs[.modificationDate] as? Date,
+               Date().timeIntervalSince(mtime) > staleSeconds {
+                try? fm.removeItem(at: lockURL)
+                continue
+            }
+            if Date() >= deadline {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
+        defer {
+            if acquired,
+               let raw = try? Data(contentsOf: lockURL),
+               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+               (obj["token"] as? String) == token {
+                try? fm.removeItem(at: lockURL)
+            }
+        }
+        return body()
+    }
+
+    /// 在持有 config.lock 临界区内完成 config.json 的原子写盘并同步 lastConfigMtime（内部调用）
+    /// - Parameter dict: 准备落盘的完整配置字典
+    private func writeConfigDictLocked(_ dict: [String: Any]) {
         let cfgURL = dataDir.appendingPathComponent("config.json")
-        var dict: [String: Any] = [:]
-        if let data = try? Data(contentsOf: cfgURL),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            dict = obj
-        }
-        for (key, value) in patch {
-            dict[key] = value
-        }
         guard let out = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) else {
             return
         }
-        let tmpURL = dataDir.appendingPathComponent(".config.overlay.\(ProcessInfo.processInfo.processIdentifier).tmp")
+        let tmpURL = dataDir.appendingPathComponent(".config.overlay.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(6)).tmp")
         do {
             try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
             try out.write(to: tmpURL, options: .atomic)
@@ -327,6 +375,24 @@ extension OverlayController {
         }
     }
 
+    /// 原子合并写入 config.json 中的一个或多个字段（通过共享 config.lock 保护读改写临界区并同步 mtime）
+    /// - Parameter patch: 需要更新的键值字典
+    func updateConfigValues(_ patch: [String: Any]) {
+        guard !patch.isEmpty else { return }
+        withConfigFileLock {
+            let cfgURL = dataDir.appendingPathComponent("config.json")
+            var dict: [String: Any] = [:]
+            if let data = try? Data(contentsOf: cfgURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                dict = obj
+            }
+            for (key, value) in patch {
+                dict[key] = value
+            }
+            writeConfigDictLocked(dict)
+        }
+    }
+
     /// 从 config.json 读取最新设置快照（缺失字段按 src/config.mjs 默认值兜底）
     /// - Returns: 设置页展示用快照
     private func loadSettingsSnapshot() -> OverlaySettingsSnapshot {
@@ -340,10 +406,25 @@ extension OverlayController {
         let model = ((raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? currentModel
         let rawCount = (raw["suggestionCount"] as? Int) ?? 3
         let suggestionCount = max(1, min(3, rawCount))
+        let hasAnyClientField = (raw["enableApp"] != nil)
+            || (raw["enableCli"] != nil)
+            || (raw["enableIde"] != nil)
+        let resolvedClients: (app: Bool, cli: Bool, ide: Bool)
+        if !hasAnyClientField {
+            resolvedClients = (enableApp, enableCli, enableIde)
+        } else {
+            let candApp = (raw["enableApp"] as? Bool) ?? true
+            let candCli = (raw["enableCli"] as? Bool) ?? false
+            let candIde = (raw["enableIde"] as? Bool) ?? false
+            resolvedClients = (!candApp && !candCli && !candIde)
+                ? Self.detectDefaultClientSwitches()
+                : (candApp, candCli, candIde)
+        }
         let rawMinutes = (raw["quotaRefreshMinutes"] as? Int) ?? quotaRefreshMinutes
         let quotaMinutes = max(1, min(60, rawMinutes))
         let glass = (raw["overlayGlassEnabled"] as? Bool) ?? overlayGlassEnabled
         let syncFocused = (raw["overlaySyncFocusedConversation"] as? Bool) ?? overlaySyncFocusedConversation
+        let switchTabWhileGen = (raw["overlaySwitchTabWhileGenerating"] as? Bool) ?? overlaySwitchTabWhileGenerating
         let rawOpacity = (raw["overlayOpacity"] as? Double)
             ?? (raw["overlayOpacity"] as? Int).map { Double($0) }
             ?? Double(overlayOpacity)
@@ -357,9 +438,13 @@ extension OverlayController {
             language: language,
             model: model,
             suggestionCount: suggestionCount,
+            enableApp: resolvedClients.app,
+            enableCli: resolvedClients.cli,
+            enableIde: resolvedClients.ide,
             quotaRefreshMinutes: quotaMinutes,
             overlayGlassEnabled: glass,
             overlaySyncFocusedConversation: syncFocused,
+            overlaySwitchTabWhileGenerating: switchTabWhileGen,
             overlayOpacity: opacity,
             overlayScale: scale,
             overlayShortcuts: shortcuts
@@ -580,17 +665,53 @@ extension OverlayController {
             contentStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -padH),
         ])
 
-        // 3. 构建配置行（语言/建议条数/预测模型 + 显示与外观含界面缩放 + 数据管理）
-        // 注：「自动预测」「合并维护会话标题」「启用 CLI 预测」统一在 Antigravity 插件管理中设置
+        // 3. 构建配置行（语言/建议条数/预测模型/三端开关 + 显示与外观含界面缩放 + 数据管理）
+        // 注：「自动预测」「合并维护会话标题」统一在 Antigravity 插件管理中设置
+        let enabledClientCount = (snapshot.enableApp ? 1 : 0)
+            + (snapshot.enableCli ? 1 : 0)
+            + (snapshot.enableIde ? 1 : 0)
+        let minOneTip = L("overlay.settings.clientMinOneTip")
+        let appLocked = snapshot.enableApp && enabledClientCount <= 1
+        let cliLocked = snapshot.enableCli && enabledClientCount <= 1
+        let ideLocked = snapshot.enableIde && enabledClientCount <= 1
+
         let languageRow = makeSettingsLanguageRow(selectedLanguage: snapshot.language)
         let countRow = makeSettingsCountRow(selectedCount: snapshot.suggestionCount)
         let modelRow = makeSettingsModelRow(selectedModel: snapshot.model)
+        let enableAppRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.enableApp"),
+            isOn: snapshot.enableApp,
+            action: #selector(handleSettingEnableAppChanged(_:)),
+            isEnabled: !appLocked,
+            toolTip: appLocked ? minOneTip : nil
+        )
+        let enableCliRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.enableCli"),
+            isOn: snapshot.enableCli,
+            action: #selector(handleSettingEnableCliChanged(_:)),
+            isEnabled: !cliLocked,
+            toolTip: cliLocked ? minOneTip : nil
+        )
+        let enableIdeRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.enableIde"),
+            isOn: snapshot.enableIde,
+            action: #selector(handleSettingEnableIdeChanged(_:)),
+            isEnabled: !ideLocked,
+            toolTip: ideLocked ? minOneTip : nil
+        )
         let refreshRow = makeSettingsQuotaRefreshRow(selectedMinutes: snapshot.quotaRefreshMinutes)
         let syncConvRow = makeSettingsSwitchRow(
             title: L("overlay.settings.syncFocused"),
             isOn: snapshot.overlaySyncFocusedConversation,
             action: #selector(handleSettingSyncConversationChanged(_:))
         )
+        let switchTabOnGenRawRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.switchTabWhileGenerating"),
+            isOn: snapshot.overlaySwitchTabWhileGenerating,
+            action: #selector(handleSettingSwitchTabWhileGeneratingChanged(_:))
+        )
+        let switchTabOnGenRow = HoverTooltipContainerView(contentView: switchTabOnGenRawRow)
+        switchTabOnGenRow.tooltipText = L("overlay.settings.switchTabWhileGeneratingTip")
         let glassRow = makeSettingsSwitchRow(
             title: L("overlay.settings.glass"),
             isOn: snapshot.overlayGlassEnabled,
@@ -602,8 +723,8 @@ extension OverlayController {
         let clearAllRow = makeSettingsClearAllDataRow()
 
         if isHorizontal {
-            // 横向模式下采用左右双列均衡排布（左列语言/条数/模型/刷新，右列同步会话/磨砂/透明度/缩放），底部追加数据管理整行
-            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, refreshRow])
+            // 横向模式下采用左右双列均衡排布（左列语言/条数/模型/刷新/APP/CLI，右列 IDE/同步会话/加载中切 Tab/磨砂/透明度/缩放），底部追加数据管理整行
+            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, refreshRow, enableAppRow, enableCliRow])
             leftCol.orientation = .vertical
             leftCol.alignment = .leading
             leftCol.spacing = OverlayScale.s(8)
@@ -618,10 +739,10 @@ extension OverlayController {
             colDivider.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 colDivider.widthAnchor.constraint(equalToConstant: 1),
-                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(112)),
+                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(156)),
             ])
 
-            let rightCol = NSStackView(views: [syncConvRow, glassRow, opacityRow, scaleRow])
+            let rightCol = NSStackView(views: [enableIdeRow, syncConvRow, switchTabOnGenRow, glassRow, opacityRow, scaleRow])
             rightCol.orientation = .vertical
             rightCol.alignment = .leading
             rightCol.spacing = OverlayScale.s(8)
@@ -703,10 +824,14 @@ extension OverlayController {
                 groupPredictLabel,
                 countRow,
                 modelRow,
+                enableAppRow,
+                enableCliRow,
+                enableIdeRow,
                 midDivider,
                 groupOverlayLabel,
                 refreshRow,
                 syncConvRow,
+                switchTabOnGenRow,
                 glassRow,
                 opacityRow,
                 scaleRow,
@@ -717,7 +842,7 @@ extension OverlayController {
                 shortcutDivider,
                 shortcutHeader,
             ]
-            for key in ShortcutActionKey.allCases {
+            for key in visibleShortcutKeys {
                 rows.append(makeSettingsShortcutRow(for: key))
             }
             rows.append(makeSettingsVersionFooter())
@@ -733,28 +858,64 @@ extension OverlayController {
         }
     }
 
-    /// 创建配置页面最底部的居中版本号页脚（形如 `~ v0.2.0 ~`，动态读取当前应用版本）
+    /// 创建配置页面最底部的居中版本号页脚（正式版显示 `~ v0.2.0 ~`，本地开发版显示 `~ v0.2.0+dev.1228-1201 ~`，悬停展示完整编译时间与短 commit）
     /// - Returns: 居中版本号容器视图
     private func makeSettingsVersionFooter() -> NSView {
         let rawVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let version = (rawVersion?.isEmpty == false) ? rawVersion! : "0.2.0"
 
+        let rawChannel = (Bundle.main.object(forInfoDictionaryKey: "NextPromptBuildChannel") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let isDevBuild = (rawChannel == "dev")
+
+        let rawBuildStamp = (Bundle.main.object(forInfoDictionaryKey: "NextPromptBuildStamp") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBuildTime = (Bundle.main.object(forInfoDictionaryKey: "NextPromptBuildTime") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBuildCommit = (Bundle.main.object(forInfoDictionaryKey: "NextPromptBuildCommit") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let displayVersion: String
+        if isDevBuild && !rawBuildStamp.isEmpty {
+            displayVersion = "\(version)+dev.\(rawBuildStamp)"
+        } else {
+            displayVersion = version
+        }
+
+        let channelLabel = isDevBuild
+            ? L("overlay.version.channelDev")
+            : L("overlay.version.channelRelease")
+        var tipLines: [String] = [
+            L("overlay.version.tipVersion", ["version": version, "channel": channelLabel]),
+        ]
+        if !rawBuildTime.isEmpty {
+            tipLines.append(L("overlay.version.tipBuiltAt", ["time": rawBuildTime]))
+        }
+        if !rawBuildCommit.isEmpty {
+            tipLines.append(L("overlay.version.tipCommit", ["commit": rawBuildCommit]))
+        }
+        let tooltipText = tipLines.joined(separator: "\n")
+
         let wrap = NSView()
         wrap.translatesAutoresizingMaskIntoConstraints = false
         wrap.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let label = NSTextField(labelWithString: "~ v\(version) ~")
+        let label = NSTextField(labelWithString: "~ v\(displayVersion) ~")
         label.font = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .regular)
         label.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.62)
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
-        wrap.addSubview(label)
+
+        let hoverTarget = HoverTooltipContainerView(contentView: label)
+        hoverTarget.tooltipText = tooltipText
+        wrap.addSubview(hoverTarget)
 
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: wrap.topAnchor, constant: OverlayScale.s(8)),
-            label.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -OverlayScale.s(4)),
-            label.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+            hoverTarget.topAnchor.constraint(equalTo: wrap.topAnchor, constant: OverlayScale.s(8)),
+            hoverTarget.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -OverlayScale.s(4)),
+            hoverTarget.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
         ])
         return wrap
     }
@@ -829,16 +990,26 @@ extension OverlayController {
         return makeSettingsRow(title: L("overlay.settings.language"), control: popup)
     }
 
-    /// 创建开关类设置行（随缩放匹配原生控件尺寸档位）
+    /// 创建开关类设置行（随缩放匹配原生控件尺寸档位，支持禁用与悬停提示）
     /// - Parameters:
     ///   - title: 设置项名称
     ///   - isOn: 初始开关状态
     ///   - action: 值变化时的控制器方法
+    ///   - isEnabled: 开关是否允许交互（默认 true）
+    ///   - toolTip: 可选悬停提示文案
     /// - Returns: 完整设置行
-    private func makeSettingsSwitchRow(title: String, isOn: Bool, action: Selector) -> NSStackView {
+    private func makeSettingsSwitchRow(
+        title: String,
+        isOn: Bool,
+        action: Selector,
+        isEnabled: Bool = true,
+        toolTip: String? = nil
+    ) -> NSStackView {
         let toggle = NSSwitch()
         toggle.controlSize = OverlayScale.controlSize()
         toggle.state = isOn ? .on : .off
+        toggle.isEnabled = isEnabled
+        toggle.toolTip = toolTip
         toggle.target = self
         toggle.action = action
         toggle.setContentHuggingPriority(.required, for: .horizontal)
@@ -1003,12 +1174,39 @@ extension OverlayController {
         return makeSettingsRow(title: L("overlay.settings.scale"), control: rightWrap, rowHeight: 28)
     }
 
-    /// 创建「Antigravity 插件」安装状态行（已安装展示版本，未安装提供一键离线安装按钮）
+    /// 创建「Antigravity 插件」安装状态行（支持检测落后版本展示手动一键更新按钮，最新态提供轻量手动同步图标，未安装提供一键离线安装）
     /// - Returns: 完整设置行
     private func makeSettingsPluginStatusRow() -> NSStackView {
         switch pluginInstallStatus {
-        case .installed(_, let version, let isSymlink):
+        case .installed(_, let version, let bundledVersion, let isSymlink):
             let verText = version.map { "v\($0)" } ?? L("overlay.plugin.statusReady")
+            if !isSymlink, pluginInstallStatus.needsUpdate, let targetVer = bundledVersion {
+                let currentLabel = NSTextField(labelWithString: verText)
+                currentLabel.font = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .medium)
+                currentLabel.textColor = NSColor.systemOrange
+                currentLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+                let updateBtn = NSButton(
+                    title: isInstallingPlugin
+                        ? L("overlay.plugin.updatingShort")
+                        : L("overlay.plugin.updateBtnShort", ["ver": "v\(targetVer)"]),
+                    target: self,
+                    action: #selector(handleUpdatePluginTap)
+                )
+                updateBtn.bezelStyle = .rounded
+                updateBtn.controlSize = OverlayScale.controlSize()
+                updateBtn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
+                updateBtn.isEnabled = !isInstallingPlugin
+                updateBtn.setContentHuggingPriority(.required, for: .horizontal)
+
+                let rightWrap = NSStackView(views: [currentLabel, updateBtn])
+                rightWrap.orientation = .horizontal
+                rightWrap.alignment = .centerY
+                rightWrap.spacing = OverlayScale.s(6)
+                rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+                return makeSettingsRow(title: L("overlay.plugin.settingsTitle"), control: rightWrap)
+            }
+
             let desc = isSymlink
                 ? L("overlay.plugin.statusInstalledSymlink", ["ver": verText])
                 : L("overlay.plugin.statusInstalled", ["ver": verText])
@@ -1016,7 +1214,32 @@ extension OverlayController {
             badge.font = OverlayScale.font(ofSize: 11.0, weight: .medium)
             badge.textColor = NSColor.systemGreen
             badge.setContentHuggingPriority(.required, for: .horizontal)
-            return makeSettingsRow(title: L("overlay.plugin.settingsTitle"), control: badge)
+
+            guard !isSymlink, let targetVer = bundledVersion else {
+                return makeSettingsRow(title: L("overlay.plugin.settingsTitle"), control: badge)
+            }
+
+            // 非软链接且内置包可用时，附带紧凑的手动重新同步按钮，便于随时一键手动更新
+            let syncBtn = HoverIconButton(
+                symbolName: "arrow.triangle.2.circlepath",
+                tooltip: isInstallingPlugin
+                    ? L("overlay.plugin.updatingShort")
+                    : L("overlay.plugin.reinstallTip", ["ver": "v\(targetVer)"]),
+                tint: OverviewTheme.secondaryText(),
+                width: OverlayScale.s(20),
+                height: OverlayScale.s(20),
+                symbolPointSize: OverlayScale.s(10.5)
+            )
+            syncBtn.target = self
+            syncBtn.action = #selector(handleUpdatePluginTap)
+            syncBtn.isEnabled = !isInstallingPlugin
+
+            let rightWrap = NSStackView(views: [badge, syncBtn])
+            rightWrap.orientation = .horizontal
+            rightWrap.alignment = .centerY
+            rightWrap.spacing = OverlayScale.s(4)
+            rightWrap.setContentHuggingPriority(.required, for: .horizontal)
+            return makeSettingsRow(title: L("overlay.plugin.settingsTitle"), control: rightWrap)
         case .notInstalled(_, let bundleAvailable):
             let btn = NSButton(
                 title: isInstallingPlugin ? L("overlay.plugin.installingShort") : L("overlay.plugin.installBtnShort"),
@@ -1156,8 +1379,13 @@ extension OverlayController {
         currentThread = nil
         latestThread = nil
         lastObservedTabKeys = [:]
+        lastObservedTabNewestIds = [:]
         lastObservedGlobalLatestKey = "none|idle|0|0"
+        lastObservedGlobalLatestId = nil
         lastObservedStatusKey = "none|idle|0|0"
+        threadHostMetaCache.removeAll()
+        pbtxtArchiveCache.removeAll()
+        lastArchivedConversationIds.removeAll()
 
         if deleteFailed {
             showToast(L("overlay.toast.clearAllPartial"), showPermissionAction: true)
@@ -1215,6 +1443,129 @@ extension OverlayController {
         rescheduleUsageTimer()
     }
 
+    /// 三端开关状态发生变更后统一同步热键规则、活跃 Tab、观察基线、可见性与窗口布局
+    /// （正常切换与全关拒绝后从磁盘回同步分支均经此出口，防止残留隐藏热键或误弹状态气泡）
+    /// - Parameter prevShowTabs: 变更前是否显示 Tab 栏
+    private func syncAfterClientSwitchesUpdated(prevShowTabs: Bool) {
+        hotkeyManager?.updateEnabledKeys(Set(visibleShortcutKeys))
+        let enabledSet = Set(enabledClientTabs)
+        unreadTabs = unreadTabs.intersection(enabledSet)
+        if !enabledSet.contains(activeClientTab) {
+            activeClientTab = enabledClientTabs[0]
+            selectedConversationId = nil
+        }
+        if !enableApp {
+            lastObservedAppWindowTitle = nil
+            lastObservedAppFocusedCid = nil
+        }
+        if let recKey = recordingShortcutKey, !visibleShortcutKeys.contains(recKey) {
+            stopShortcutRecording()
+        }
+        lastObservedGlobalLatestKey = nil
+        lastObservedStatusKey = nil
+        lastDataSignature = ""
+        refreshAntigravityVisibility(force: true)
+
+        // 竖向模式下若 Tab 栏显隐发生变化，同步平滑调整窗口高度（32pt 收紧或展开）
+        if !windowState.horizontalLayout && prevShowTabs != shouldShowClientTabBar {
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ))
+        } else {
+            rebuildUI()
+        }
+    }
+
+    /// 统一处理单个客户端开关（APP / CLI / IDE）变更：
+    /// 在共享 config.lock 临界区内一次性完成“读最新磁盘配置 -> 单字段合并 -> 防三端全关校验 -> 原子落盘”，
+    /// 随后无论落盘成功还是因并发被拒绝回退，均通过统一出口刷新热键、观察基线与界面。
+    /// - Parameters:
+    ///   - field: 本次变更的配置键（enableApp / enableCli / enableIde）
+    ///   - value: 本次切换后的布尔目标值
+    ///   - sender: 触发事件的开关控件（被拒绝时用于回弹）
+    private func applyClientSwitchChange(field: String, value: Bool, sender: NSSwitch) {
+        let prevShowTabs = shouldShowClientTabBar
+        let prevClients = (enableApp, enableCli, enableIde)
+
+        let outcome: (rejected: Bool, finalClients: (app: Bool, cli: Bool, ide: Bool)) = withConfigFileLock {
+            let cfgURL = dataDir.appendingPathComponent("config.json")
+            var diskRaw: [String: Any] = [:]
+            if let data = try? Data(contentsOf: cfgURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                diskRaw = obj
+            }
+            let diskHasAnyClientField = (diskRaw["enableApp"] != nil)
+                || (diskRaw["enableCli"] != nil)
+                || (diskRaw["enableIde"] != nil)
+            let baseClients: (app: Bool, cli: Bool, ide: Bool)
+            if diskHasAnyClientField {
+                baseClients = (
+                    (diskRaw["enableApp"] as? Bool) ?? true,
+                    (diskRaw["enableCli"] as? Bool) ?? false,
+                    (diskRaw["enableIde"] as? Bool) ?? false
+                )
+            } else {
+                baseClients = (enableApp, enableCli, enableIde)
+            }
+
+            let nextApp = (field == "enableApp") ? value : baseClients.app
+            let nextCli = (field == "enableCli") ? value : baseClients.cli
+            let nextIde = (field == "enableIde") ? value : baseClients.ide
+            if !nextApp && !nextCli && !nextIde {
+                return (true, baseClients)
+            }
+
+            if diskHasAnyClientField {
+                diskRaw[field] = value
+            } else {
+                diskRaw["enableApp"] = nextApp
+                diskRaw["enableCli"] = nextCli
+                diskRaw["enableIde"] = nextIde
+            }
+            writeConfigDictLocked(diskRaw)
+            return (false, (nextApp, nextCli, nextIde))
+        }
+
+        enableApp = outcome.finalClients.app
+        enableCli = outcome.finalClients.cli
+        enableIde = outcome.finalClients.ide
+
+        if outcome.rejected {
+            sender.state = .on
+            let clientsActuallyChanged = (enableApp != prevClients.0)
+                || (enableCli != prevClients.1)
+                || (enableIde != prevClients.2)
+            if clientsActuallyChanged {
+                syncAfterClientSwitchesUpdated(prevShowTabs: prevShowTabs)
+            } else {
+                rebuildUI()
+            }
+            showSettingsInlineToast(L("overlay.settings.clientMinOneTip"), isWarning: true)
+            return
+        }
+
+        syncAfterClientSwitchesUpdated(prevShowTabs: prevShowTabs)
+    }
+
+    /// 响应「开启 APP」开关切换
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingEnableAppChanged(_ sender: NSSwitch) {
+        applyClientSwitchChange(field: "enableApp", value: sender.state == .on, sender: sender)
+    }
+
+    /// 响应「开启 CLI」开关切换
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingEnableCliChanged(_ sender: NSSwitch) {
+        applyClientSwitchChange(field: "enableCli", value: sender.state == .on, sender: sender)
+    }
+
+    /// 响应「开启 IDE」开关切换
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingEnableIdeChanged(_ sender: NSSwitch) {
+        applyClientSwitchChange(field: "enableIde", value: sender.state == .on, sender: sender)
+    }
+
     /// 响应「同步聚焦 APP 会话」开关切换，开启时重置标题基线以在下一次回到主界面后立即对齐
     /// - Parameter sender: 开关控件
     @objc private func handleSettingSyncConversationChanged(_ sender: NSSwitch) {
@@ -1222,8 +1573,17 @@ extension OverlayController {
         overlaySyncFocusedConversation = enabled
         if enabled {
             lastObservedAppWindowTitle = nil
+            lastObservedAppFocusedCid = nil
         }
         updateConfigValues(["overlaySyncFocusedConversation": enabled])
+    }
+
+    /// 响应「加载中立即切 Tab」开关切换：开启后跨端进入预测加载态立即切换，关闭则等成功或失败后再切换
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingSwitchTabWhileGeneratingChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        overlaySwitchTabWhileGenerating = enabled
+        updateConfigValues(["overlaySwitchTabWhileGenerating": enabled])
     }
 
     /// 响应「实时磨砂玻璃」开关切换并立即刷新玻璃底层显隐
@@ -1286,7 +1646,7 @@ extension OverlayController {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let resetBtn = NSButton(title: L("overlay.settings.resetShortcuts"), target: self, action: #selector(handleResetAllShortcuts))
+        let resetBtn = NSButton(title: L("overlay.settings.resetShortcuts"), target: self, action: #selector(handleResetAllShortcuts(_:)))
         resetBtn.isBordered = false
         resetBtn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
         resetBtn.contentTintColor = OverviewTheme.accent()
@@ -1305,10 +1665,10 @@ extension OverlayController {
         return row
     }
 
-    /// 构建横向模式下的双列快捷键网格（左列 8 项，右列 7 项，均衡排布）
+    /// 构建横向模式下的双列快捷键网格（按当前可见快捷键均匀分列）
     /// - Returns: 双列水平容器
     private func makeHorizontalShortcutGrid() -> NSStackView {
-        let allKeys = ShortcutActionKey.allCases
+        let allKeys = visibleShortcutKeys
         let splitIdx = (allKeys.count + 1) / 2
         let leftKeys = Array(allKeys[..<splitIdx])
         let rightKeys = Array(allKeys[splitIdx...])
@@ -1521,8 +1881,30 @@ extension OverlayController {
         applyShortcutChange(for: key, canonical: "")
     }
 
-    /// 响应分组右侧「恢复默认」按钮，重置全部 15 项快捷键并落盘
-    @objc private func handleResetAllShortcuts() {
+    /// 响应分组右侧「恢复默认」按钮，弹出二次确认气泡以防误重置已自定义快捷键
+    /// - Parameter sender: 触发事件的「恢复默认」按钮
+    @objc private func handleResetAllShortcuts(_ sender: Any?) {
+        stopShortcutRecording()
+        guard !overlayShortcuts.isAllDefault else { return }
+        guard let anchor = (sender as? NSView) ?? shortcutResetAllButton else {
+            performResetAllShortcuts()
+            return
+        }
+        if ConfirmBubblePresenter.shared.isVisible(for: anchor) {
+            ConfirmBubblePresenter.shared.hide()
+            return
+        }
+        ConfirmBubblePresenter.shared.show(
+            message: L("overlay.confirm.resetShortcuts"),
+            anchor: anchor,
+            onConfirm: { [weak self] in
+                self?.performResetAllShortcuts()
+            }
+        )
+    }
+
+    /// 执行重置全部 15 项快捷键为默认配置、写入 config.json 并原地刷新设置页展示
+    private func performResetAllShortcuts() {
         stopShortcutRecording()
         guard !overlayShortcuts.isAllDefault else { return }
         overlayShortcuts = .defaults
@@ -1561,9 +1943,9 @@ extension OverlayController {
         showSettingsInlineToast(desc, isWarning: false)
     }
 
-    /// 原地刷新设置页内全部快捷键按钮、清除图标、「恢复默认」按钮及顶栏折叠按钮 Hover 提示（保持滚动位置不变）
+    /// 原地刷新设置页内全部可见快捷键按钮、清除图标、「恢复默认」按钮及顶栏折叠按钮 Hover 提示（保持滚动位置不变）
     private func refreshShortcutSettingsUI() {
-        for key in ShortcutActionKey.allCases {
+        for key in visibleShortcutKeys {
             if let btn = shortcutRecorderButtons[key] as? ShortcutRecorderButton {
                 btn.apply(config: overlayShortcuts, recording: recordingShortcutKey == key)
             }

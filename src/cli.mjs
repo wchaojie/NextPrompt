@@ -92,7 +92,7 @@ function countTrackedTitleStates(titleDataDir) {
  */
 export async function runDoctor(dataDir, conversationId, options = {}) {
   const env = options.env || process.env;
-  const config = loadConfig(dataDir);
+  const config = loadConfig(dataDir, { env });
   let agyBin = '';
   let agyError = '';
   try {
@@ -170,9 +170,12 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
   const rest = subPositional.slice(1);
 
   if (subCmd === 'status') {
-    const config = loadConfig(dataDir);
+    const config = loadConfig(dataDir, { env });
     const out = {
       config: {
+        enableApp: config.enableApp,
+        enableCli: config.enableCli,
+        enableIde: config.enableIde,
         titleEnabled: config.titleEnabled,
         titleEnableCli: config.titleEnableCli,
         titleModel: config.titleModel,
@@ -352,7 +355,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   }
 
   if (command === 'status') {
-    const config = loadConfig(dataDir);
+    const config = loadConfig(dataDir, { env });
     const index = readIndex(dataDir);
     const titleDataDir = resolveTitleDataDir(env, dataDir);
     stdout.write(`${JSON.stringify({
@@ -458,6 +461,15 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.enabled !== undefined) {
       patch.enabled = parseBooleanFlagValue(flags.enabled, 'enabled');
     }
+    if (flags['enable-app'] !== undefined) {
+      patch.enableApp = parseBooleanFlagValue(flags['enable-app'], 'enable-app');
+    }
+    if (flags['enable-cli'] !== undefined) {
+      patch.enableCli = parseBooleanFlagValue(flags['enable-cli'], 'enable-cli');
+    }
+    if (flags['enable-ide'] !== undefined) {
+      patch.enableIde = parseBooleanFlagValue(flags['enable-ide'], 'enable-ide');
+    }
     if (flags.overlay !== undefined) {
       patch.overlayEnabled = parseBooleanFlagValue(flags.overlay, 'overlay');
     }
@@ -489,8 +501,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       patch.suggestionCount = Number.parseInt(String(flags['suggestion-count']), 10);
     }
     const result = Object.keys(patch).length > 0
-      ? saveConfigPatch(dataDir, patch)
-      : loadConfig(dataDir);
+      ? saveConfigPatch(dataDir, patch, { env })
+      : loadConfig(dataDir, { env });
     if (typeof patch.overlayEnabled === 'boolean') {
       try {
         syncOverlayWithConfig(dataDir, PLUGIN_ROOT, result);

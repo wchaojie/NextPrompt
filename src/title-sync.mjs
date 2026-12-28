@@ -10,11 +10,13 @@ import {
   atomicWriteJsonSync,
   defaultProductionDataDir,
   expandHome,
+  isClientEnabled,
   loadConfig,
   readJsonObjectSync,
 } from './config.mjs';
 import {
   computeDynamicLockStaleMs,
+  isPbtxtArchived,
   validateConversationId,
   withConversationLock,
 } from './storage.mjs';
@@ -715,7 +717,7 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
         if (!title) {
           title = parsePbtxtTitle(raw);
         }
-        if (/(?:^|\s)archived:\s*true\b/.test(raw)) {
+        if (isPbtxtArchived(raw)) {
           archived = true;
         }
       } catch {
@@ -1169,6 +1171,14 @@ export async function applyCombinedTitleResult(params) {
     }
   }
 
+  // 在重名查询与重试全部异步步骤完成后、即将写回标题前最后一次复核配置开关
+  if (typeof params.shouldAbortBeforeWrite === 'function') {
+    const abortReason = params.shouldAbortBeforeWrite();
+    if (abortReason) {
+      return { status: abortReason, title: params.currentTitle };
+    }
+  }
+
   // 写入 pending_title 后落盘，并通过读回核验保证一致性
   const pendingState = {
     ...state,
@@ -1240,13 +1250,19 @@ function delayMs(ms) {
 export async function processTitleOnlyConversation(params) {
   const cid = validateConversationId(params.conversationId);
   const dataDir = params.dataDir;
+  const configDataDir = params.configDataDir || dataDir;
   const appDataDir = params.appDataDir;
   const env = params.env || process.env;
-  const config = params.config || loadConfig(dataDir);
+  const config = params.config || loadConfig(configDataDir, { env });
   const apply = Boolean(params.apply);
   const fromHook = Boolean(params.fromHook);
-  const clientKind = detectClientKind(appDataDir);
+  const clientKind = (params.client === 'cli' || params.client === 'ide' || params.client === 'desktop')
+    ? params.client
+    : detectClientKind(appDataDir);
 
+  if (fromHook && !isClientEnabled(clientKind, config)) {
+    return { status: 'client_disabled', conversation_id: cid };
+  }
   if (fromHook && !config.titleEnabled) {
     return { status: 'disabled', conversation_id: cid };
   }
@@ -1344,6 +1360,9 @@ export async function processTitleOnlyConversation(params) {
       ...(existingForPrompt.size > 0 ? { conflicting_titles: Array.from(existingForPrompt).slice(0, 50) } : {}),
     };
     const firstCall = await params.generateTitle(firstContext);
+    if (firstCall?.abortedStatus) {
+      return { status: firstCall.abortedStatus, conversation_id: cid };
+    }
     usage = { ...(firstCall?.usage || {}) };
     const normalizedFirst = normalizeTitleProjectPrefix(firstCall?.titleCandidate, before.context.project_hint);
     candidate = validateTitleCandidate(normalizedFirst, before.title);
@@ -1357,6 +1376,9 @@ export async function processTitleOnlyConversation(params) {
         ...firstContext,
         naming_feedback: '当前标题不符合「类别 emoji + 空格 + 对象｜目标」规范；如主线明确，请完成格式迁移返回 rename，不要借迁移缩成局部步骤。',
       });
+      if (retryCall?.abortedStatus) {
+        return { status: retryCall.abortedStatus, conversation_id: cid };
+      }
       if (retryCall?.usage) {
         for (const [k, v] of Object.entries(retryCall.usage)) {
           if (typeof v === 'number') {
@@ -1385,6 +1407,9 @@ export async function processTitleOnlyConversation(params) {
           conflicting_titles: Array.from(existingTitles).slice(0, 50),
           naming_feedback: '候选与已有会话重名。请用对话里真实的项目、模块或内容主题区分；无法区分就 keep，不编造编号。',
         });
+        if (conflictRetry?.abortedStatus) {
+          return { status: conflictRetry.abortedStatus, conversation_id: cid };
+        }
         if (conflictRetry?.usage) {
           for (const [k, v] of Object.entries(conflictRetry.usage)) {
             if (typeof v === 'number') {
@@ -1430,8 +1455,11 @@ export async function processTitleOnlyConversation(params) {
     return result;
   }
 
-  // 写入前再次复核开关、锁定、归档与对话/标题是否已变化，防竞态覆写
-  const latestCfg = loadConfig(dataDir);
+  // 写入前再次复核主配置目录中的开关、锁定、归档与对话/标题是否已变化，防竞态覆写及 AGY_TITLE_DATA 分仓误判
+  const latestCfg = loadConfig(configDataDir, { env });
+  if (fromHook && !isClientEnabled(clientKind, latestCfg)) {
+    return { status: 'client_disabled', conversation_id: cid };
+  }
   if (fromHook && !latestCfg.titleEnabled) {
     return { status: 'disabled', conversation_id: cid };
   }
@@ -1464,6 +1492,18 @@ export async function processTitleOnlyConversation(params) {
     return staleOut;
   }
 
+  // afterMeta RPC 异步等待结束后、即将实际写回标题前，再重读一次主配置防止等待期间关闭客户端或命名开关
+  const preWriteCfg = loadConfig(configDataDir, { env });
+  if (fromHook && !isClientEnabled(clientKind, preWriteCfg)) {
+    return { status: 'client_disabled', conversation_id: cid };
+  }
+  if (fromHook && !preWriteCfg.titleEnabled) {
+    return { status: 'disabled', conversation_id: cid };
+  }
+  if (fromHook && clientKind === 'cli' && !preWriteCfg.titleEnableCli) {
+    return { status: 'cli_disabled', conversation_id: cid };
+  }
+
   const nextState = {
     ...state,
     last_seen_title: before.title,
@@ -1480,7 +1520,7 @@ export async function processTitleOnlyConversation(params) {
 
     const writeBackend = await writeConversationTitle(cid, candidate.title, appDataDir, {
       env,
-      allowPbtxtFallback: latestCfg.titleAllowPbtxtFallback !== false,
+      allowPbtxtFallback: preWriteCfg.titleAllowPbtxtFallback !== false,
     });
 
     const verifiedMeta = await readConversationMetaForTitle(cid, appDataDir, env, {

@@ -101,6 +101,12 @@ extension OverlayController {
 
         // 3. 同步更新内存状态与全局基线；若当前仍停留在目标分类则切为空态
         allHistorySummaries.removeAll { removeSet.contains($0.conversationId) || ClientFilterTab.fromClient($0.client) == resolvedTab }
+        for cid in resolvedIds {
+            threadHostMetaCache.removeValue(forKey: cid)
+            pbtxtArchiveCache.removeValue(forKey: cid)
+            lastArchivedConversationIds.remove(cid)
+        }
+        lastObservedTabNewestIds.removeValue(forKey: resolvedTab)
         unreadTabs.remove(resolvedTab)
         if activeClientTab == resolvedTab {
             recentConversationIds = []
@@ -113,6 +119,7 @@ extension OverlayController {
         let nextVisual = OverlayVisualStatus.resolve(from: remainingLatest)
         let nextCount = remainingLatest?.suggestions?.count ?? 0
         lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
+        lastObservedGlobalLatestId = remainingLatest?.conversationId
         lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
         showToast(L("overlay.toast.clearTabDone", ["tab": tabLabel, "count": "\(resolvedIds.count)"]), showPermissionAction: false)
     }
@@ -200,6 +207,9 @@ extension OverlayController {
 
         let wasViewingDeleted = (currentThread?.conversationId == conversationId || selectedConversationId == conversationId)
         allHistorySummaries.removeAll { $0.conversationId == conversationId }
+        threadHostMetaCache.removeValue(forKey: conversationId)
+        pbtxtArchiveCache.removeValue(forKey: conversationId)
+        lastArchivedConversationIds.remove(conversationId)
         recentConversationIds = historyIds(for: activeClientTab)
         if wasViewingDeleted {
             selectedConversationId = nil
@@ -208,14 +218,17 @@ extension OverlayController {
 
         // 重建各端指纹基线，防止删除最新一条后后续轮询误报新建议红点
         var refreshedTabKeys: [ClientFilterTab: String] = [:]
+        var refreshedTabNewestIds: [ClientFilterTab: String] = [:]
         for tab in ClientFilterTab.allCases {
             if let newest = allHistorySummaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }) {
                 refreshedTabKeys[tab] = "\(newest.conversationId)|\(newest.status)|\(Int(newest.updatedAt))|\(newest.suggestionCount)"
+                refreshedTabNewestIds[tab] = newest.conversationId
             } else {
                 refreshedTabKeys[tab] = "none"
             }
         }
         lastObservedTabKeys = refreshedTabKeys
+        lastObservedTabNewestIds = refreshedTabNewestIds
 
         let remainingLatest = nextLatestCid.flatMap { loadThreadState(conversationId: $0) }
             ?? allHistorySummaries.first.flatMap { loadThreadState(conversationId: $0.conversationId) }
@@ -223,6 +236,7 @@ extension OverlayController {
         let nextVisual = OverlayVisualStatus.resolve(from: remainingLatest)
         let nextCount = remainingLatest?.suggestions?.count ?? 0
         lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
+        lastObservedGlobalLatestId = remainingLatest?.conversationId
         lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
         showToast(L("overlay.toast.deleteOneDone"), showPermissionAction: false)
     }
@@ -280,6 +294,7 @@ extension OverlayController {
             if isAppTab {
                 suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
                 lastObservedAppWindowTitle = nil
+                lastObservedAppFocusedCid = conversationId
             }
             lastDataSignature = ""
             refreshData(forceRender: true)
@@ -288,6 +303,7 @@ extension OverlayController {
         if isAppTab {
             suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
             lastObservedAppWindowTitle = nil
+            lastObservedAppFocusedCid = conversationId
             activateAntigravityConversation(conversationId: conversationId, title: targetTitle)
         } else if isIdeTab || wasAlreadySelected {
             performFocusAntigravity()
@@ -998,6 +1014,7 @@ extension OverlayController {
     /// 响应顶部胶囊 Tab 切换（APP / CLI / IDE），自动展示所选端最新一条会话
     /// - Parameter tab: 目标客户端 Tab
     func handleSelectClientTab(_ tab: ClientFilterTab) {
+        guard enabledClientTabs.contains(tab) else { return }
         ConfirmBubblePresenter.shared.hide()
         let clearedUnread = (unreadTabs.remove(tab) != nil)
         if activeClientTab == tab && selectedConversationId == nil {
@@ -1059,17 +1076,40 @@ extension OverlayController {
         showToast(L("overlay.toast.accessibilityGuide"), showPermissionAction: false)
     }
 
+    /// 应用启动完成后执行一次后台插件版本检查：仅当非软链接且已安装版本低于内置版本时自动原子更新
+    func autoUpdatePluginOnLaunchIfNeeded() {
+        guard !hasAttemptedAutoPluginUpdate else { return }
+        hasAttemptedAutoPluginUpdate = true
+        guard pluginInstallStatus.needsUpdate, !isInstallingPlugin else { return }
+        performPluginInstallOrUpdate(isUpdate: true, isAutomatic: true)
+    }
+
     /// 异步将 .app 内置离线插件包一键安装到 Antigravity 全局插件目录（~/.gemini/config/plugins/next-prompt）
     @objc func handleInstallPluginTap() {
+        performPluginInstallOrUpdate(isUpdate: false, isAutomatic: false)
+    }
+
+    /// 异步将 .app 内置离线插件包一键更新/覆盖同步到 Antigravity 全局插件目录
+    @objc func handleUpdatePluginTap() {
+        performPluginInstallOrUpdate(isUpdate: true, isAutomatic: false)
+    }
+
+    /// 统一执行内置离线插件包的后台原子安装或更新，避免启动自动更新与手动点击并发写同一目录
+    /// - Parameters:
+    ///   - isUpdate: true 表示更新已有插件，false 表示首次安装
+    ///   - isAutomatic: true 表示启动时自动触发（失败静默降级保留手动更新按钮，不弹打扰性报错）
+    private func performPluginInstallOrUpdate(isUpdate: Bool, isAutomatic: Bool) {
         guard !isInstallingPlugin else { return }
-        ConfirmBubblePresenter.shared.hide()
+        if !isAutomatic {
+            ConfirmBubblePresenter.shared.hide()
+        }
         isInstallingPlugin = true
         lastDataSignature = ""
         refreshData(forceRender: true)
 
         let targetDataDir = dataDir
         let preferredNode = nodeBin
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: isAutomatic ? .utility : .userInitiated).async { [weak self] in
             let result = PluginInstaller.installEmbeddedPlugin(
                 preferredNodeBin: preferredNode,
                 dataDir: targetDataDir
@@ -1084,9 +1124,21 @@ extension OverlayController {
                 switch result {
                 case .success(let info):
                     if let firstWarn = info.warnings.first {
-                        self.showToast(L("overlay.toast.pluginInstalledWarn", ["ver": info.version, "warn": firstWarn]), showPermissionAction: false)
+                        let toastKey: String
+                        if isUpdate {
+                            toastKey = isAutomatic ? "overlay.toast.pluginAutoUpdatedWarn" : "overlay.toast.pluginUpdatedWarn"
+                        } else {
+                            toastKey = "overlay.toast.pluginInstalledWarn"
+                        }
+                        self.showToast(L(toastKey, ["ver": info.version, "warn": firstWarn]), showPermissionAction: false)
                         if self.showingSettings {
                             self.showSettingsInlineToast(L("overlay.toast.pluginInstalledInlineWarn", ["warn": firstWarn]), isWarning: true)
+                        }
+                    } else if isUpdate {
+                        let toastKey = isAutomatic ? "overlay.toast.pluginAutoUpdated" : "overlay.toast.pluginUpdated"
+                        self.showToast(L(toastKey, ["ver": info.version]), showPermissionAction: false)
+                        if self.showingSettings {
+                            self.showSettingsInlineToast(L("overlay.toast.pluginUpdatedInline", ["ver": info.version]), isWarning: false)
                         }
                     } else {
                         self.showToast(L("overlay.toast.pluginInstalled", ["ver": info.version]), showPermissionAction: false)
@@ -1095,6 +1147,8 @@ extension OverlayController {
                         }
                     }
                 case .failure(let err):
+                    // 启动自动更新失败时静默降级，保留设置页手动更新按钮供用户重试并查看错误
+                    guard !isAutomatic else { return }
                     let msg = err.localizedDescription
                     self.showToast(msg, showPermissionAction: false)
                     if self.showingSettings {

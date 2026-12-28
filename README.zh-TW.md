@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | **繁體中文** | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity 桌面版、IDE 與 `agy` CLI 的統一對話輔助外掛（外掛 ID：`next-prompt`，`v0.2.0`），已完整整合原 `agy-title` 的背景自動命名引擎、用量帳本與 `agy-title` Skill。每輪對話結束後，透過單一 `Stop` Hook 依主從開關自動路由**合併模式（提示詞 + 標題）／純提示詞模式／純標題模式**，並提供右側輔助欄 MCP App 面板、macOS 原生雙獨立懸浮視窗（`NextPrompt.app`）與純終端機 `tmux` 伴生 TUI。
+Antigravity 桌面版、IDE 與 `agy` CLI 的統一對話輔助外掛（外掛 ID：`next-prompt`，`v0.3.2`），已完整整合原 `agy-title` 的背景自動命名引擎、用量帳本與 `agy-title` Skill。每輪對話結束後，透過單一 `Stop` Hook 依主從開關自動路由**合併模式（提示詞 + 標題）／純提示詞模式／純標題模式**，並提供右側輔助欄 MCP App 面板、macOS 原生雙獨立懸浮視窗（`NextPrompt.app`）與純終端機 `tmux` 伴生 TUI。
 
 ## 核心特性
 
@@ -31,11 +31,11 @@ Antigravity 桌面版、IDE 與 `agy` CLI 的統一對話輔助外掛（外掛 I
 
 #### 全域快捷鍵（macOS 懸浮視窗）
 
-懸浮視窗透過 Quartz `CGEvent.tapCreate` 區分左右硬體 `Command` 修飾鍵。以下為預設快捷鍵（全部支援於設定頁內自訂錄製修改），其中 `1 / 2 / 3` 預設支援**左或右 `Command`** 觸發，其餘控制鍵僅攔截**右側 `Command`**，左側常用系統快捷鍵維持原樣放行：
+懸浮視窗透過 Quartz `CGEvent.tapCreate` 區分左右硬體 `Command` 修飾鍵。以下為預設快捷鍵（全部支援於設定頁內自訂錄製修改），預設統一僅攔截**右側 `Command`**，左側常用系統快捷鍵（`左 Cmd + 1 / 2 / 3 / A / C / I / R / H` 等）全部維持原樣放行：
 
 | 快捷鍵 | 適用 Command | 動作 | 未攔截側行為 |
 | :--- | :--- | :--- | :--- |
-| `Cmd + 1 / 2 / 3` | **左或右 `Command`** | 填入目前清單第 `1 / 2 / 3` 筆（不自動送出，維持展開） | — |
+| `右 Cmd + 1 / 2 / 3` | 僅右 `Command` | 填入目前清單第 `1 / 2 / 3` 筆（不自動送出，維持展開） | 左 `Cmd + 1 / 2 / 3` 維持原樣 |
 | `右 Cmd + A / C / I` | 僅右 `Command` | 切換至 `APP / CLI / IDE` 分頁（收合時自動展開） | 左 `Cmd + A / C / I` 維持原樣 |
 | `右 Cmd + ← / →` | 僅右 `Command` | 瀏覽目前分類較舊／較新的歷史紀錄 | 左 `Cmd + ← / →` 行首／行尾 |
 | `右 Cmd + Delete (⌫)` | 僅右 `Command` | 彈出清空目前分類歷史的確認氣泡（需再次確認） | 左 `Cmd + ⌫` 刪除整行 |
@@ -70,7 +70,7 @@ Antigravity 桌面版、IDE 與 `agy` CLI 的統一對話輔助外掛（外掛 I
 前往 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) 下載對應平台發行檔：
 
 - **macOS（Apple Silicon & Intel 通用版）**：
-  1. 下載 `NextPrompt-v0.2.0-macos-universal.dmg`（或 `.zip`），開啟後將 `NextPrompt.app` 拖入 `/Applications`。
+  1. 下載 `NextPrompt-v0.3.2-macos-universal.dmg`（或 `.zip`），開啟後將 `NextPrompt.app` 拖入 `/Applications`。
   2. 開源發行版尚未經 Apple 公證，首次開啟若出現「無法驗證開發者」或「已損毀」提示，可先移除下載隔離屬性再啟動：
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Antigravity 桌面版、IDE 與 `agy` CLI 的統一對話輔助外掛（外掛 I
 - **Linux / Debian（`tmux`）或手動離線部署**：
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.2.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.3.2.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

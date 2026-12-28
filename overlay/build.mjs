@@ -85,11 +85,151 @@ function readProjectVersion() {
 }
 
 /**
+ * 转义 XML 文本节点中的特殊字符，防止异常环境变量或版本号破坏 Info.plist 结构。
+ * @param {string} value 原始字符串
+ * @returns {string} 转义后的安全 XML 文本
+ */
+function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * 采集当前 Git 提交哈希、工作区脏状态与精确发版标签匹配结果（无 Git 环境时安全降级）。
+ * @param {string} appVersion 当前语义化版本号（如 0.2.0）
+ * @returns {{ shortCommit: string, dirty: boolean, matchesReleaseTag: boolean }} Git 构建元数据
+ */
+function collectGitBuildInfo(appVersion) {
+  const execOpts = {
+    cwd: PLUGIN_PROJECT_ROOT,
+    encoding: 'utf8',
+    timeout: 3000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  };
+  let shortCommit = '';
+  let dirty = false;
+  let matchesReleaseTag = false;
+
+  try {
+    shortCommit = execFileSync('/usr/bin/git', ['rev-parse', '--short=7', 'HEAD'], execOpts).trim();
+  } catch {
+    return { shortCommit: '', dirty: false, matchesReleaseTag: false };
+  }
+
+  try {
+    // 仅检查当前插件目录（含构建脚本与前端源码）是否存在未提交改动
+    const statusOut = execFileSync('/usr/bin/git', ['status', '--porcelain', '--', '.'], execOpts).trim();
+    dirty = statusOut.length > 0;
+  } catch {
+    dirty = false;
+  }
+
+  try {
+    const tagsOut = execFileSync('/usr/bin/git', ['tag', '--points-at', 'HEAD'], execOpts);
+    const tags = tagsOut
+      .split(/\r?\n/)
+      .map(
+        /**
+         * 清理每行标签名首尾空白。
+         * @param {string} line 原始行
+         * @returns {string} 清理后的标签名
+         */
+        (line) => line.trim(),
+      )
+      .filter(Boolean);
+    const expectedTags = new Set([`next-prompt/v${appVersion}`, `v${appVersion}`]);
+    matchesReleaseTag = tags.some(
+      /**
+       * 判断标签是否精确命中当前版本的正式发版标签。
+       * @param {string} tag Git 标签名
+       * @returns {boolean} 是否命中
+       */
+      (tag) => expectedTags.has(tag),
+    );
+  } catch {
+    matchesReleaseTag = false;
+  }
+
+  return { shortCommit, dirty, matchesReleaseTag };
+}
+
+/**
+ * 解析本次编译的发布通道（release / dev）：
+ * 优先尊重 OVERLAY_BUILD_CHANNEL / NEXT_PROMPT_RELEASE_BUILD 环境变量；
+ * 未显式指定时，仅在 HEAD 精确命中当前版本发版标签且插件目录工作区干净时判定为 release，否则为 dev。
+ * @param {string} appVersion 当前版本号
+ * @param {{ shortCommit: string, dirty: boolean, matchesReleaseTag: boolean }} gitInfo Git 探测结果
+ * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
+ * @returns {'release' | 'dev'} 构建通道标识
+ */
+function resolveBuildChannel(appVersion, gitInfo, env = process.env) {
+  const explicit = String(env?.OVERLAY_BUILD_CHANNEL || '').trim().toLowerCase();
+  if (explicit === 'release' || explicit === 'dev') {
+    return explicit;
+  }
+  const releaseFlag = String(env?.NEXT_PROMPT_RELEASE_BUILD || '').trim().toLowerCase();
+  if (releaseFlag === '1' || releaseFlag === 'true') {
+    return 'release';
+  }
+  if (releaseFlag === '0' || releaseFlag === 'false') {
+    return 'dev';
+  }
+  return gitInfo.matchesReleaseTag && !gitInfo.dirty ? 'release' : 'dev';
+}
+
+/**
+ * 汇总本次构建的时间戳、发布通道与 Git 提交信息，供 Info.plist 与日志输出使用。
+ * @param {string} appVersion 当前语义化版本号
+ * @param {Date} [date=new Date()] 编译时间点
+ * @returns {{ channel: 'release' | 'dev', devStamp: string, fullTime: string, bundleVersion: string, commitDisplay: string, displayVersion: string }} 构建元数据对象
+ */
+function collectBuildMetadata(appVersion, date = new Date()) {
+  /**
+   * 将整数补齐为两位十进制字符串。
+   * @param {number} n 待格式化整数
+   * @returns {string} 两位数字字符串
+   */
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const yyyy = String(date.getFullYear());
+  const yy = pad2(date.getFullYear() % 100);
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const mi = pad2(date.getMinutes());
+
+  const gitInfo = collectGitBuildInfo(appVersion);
+  const channel = resolveBuildChannel(appVersion, gitInfo);
+  const devStamp = `${mm}${dd}-${hh}${mi}`;
+  const fullTime = `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  const bundleVersion = `${yy}${mm}${dd}${hh}${mi}`;
+  const commitDisplay = gitInfo.shortCommit
+    ? `${gitInfo.shortCommit}${gitInfo.dirty ? '*' : ''}`
+    : '';
+  const displayVersion = channel === 'release'
+    ? `v${appVersion}`
+    : `v${appVersion}+dev.${devStamp}`;
+
+  return {
+    channel,
+    devStamp,
+    fullTime,
+    bundleVersion,
+    commitDisplay,
+    displayVersion,
+  };
+}
+
+/**
  * 生成 macOS .app 所需的 Info.plist 内容（启用 LSUIElement 避免占用 Dock 图标）。
  * @param {string} appVersion 当前软件版本号
+ * @param {{ channel: 'release' | 'dev', devStamp: string, fullTime: string, bundleVersion: string, commitDisplay: string }} buildMeta 本次构建元数据
  * @returns {string} XML 格式的 Info.plist 字符串
  */
-function buildInfoPlist(appVersion) {
+function buildInfoPlist(appVersion, buildMeta) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -122,9 +262,17 @@ function buildInfoPlist(appVersion) {
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${appVersion}</string>
+  <string>${escapeXml(appVersion)}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${escapeXml(buildMeta.bundleVersion)}</string>
+  <key>NextPromptBuildChannel</key>
+  <string>${escapeXml(buildMeta.channel)}</string>
+  <key>NextPromptBuildStamp</key>
+  <string>${escapeXml(buildMeta.devStamp)}</string>
+  <key>NextPromptBuildTime</key>
+  <string>${escapeXml(buildMeta.fullTime)}</string>
+  <key>NextPromptBuildCommit</key>
+  <string>${escapeXml(buildMeta.commitDisplay)}</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>LSUIElement</key>
@@ -304,21 +452,19 @@ async function buildOverlayApp() {
   const outBin = path.join(macosDir, 'NextPrompt');
   const plistPath = path.join(contentsDir, 'Info.plist');
   const appVersion = readProjectVersion();
+  const buildMeta = collectBuildMetadata(appVersion, new Date());
 
   fs.mkdirSync(macosDir, { recursive: true });
   fs.mkdirSync(resourcesDir, { recursive: true });
-  fs.writeFileSync(plistPath, buildInfoPlist(appVersion), 'utf8');
+  fs.writeFileSync(plistPath, buildInfoPlist(appVersion, buildMeta), 'utf8');
 
-  // 将反重力单色模板 Logo 与应用图标打包进 .app Resources
-  const logoSrc = path.join(__dirname, 'assets', 'antigravity-logo-template.png');
-  const logoDst = path.join(resourcesDir, 'antigravity-logo-template.png');
-  if (fs.existsSync(logoSrc)) {
-    fs.copyFileSync(logoSrc, logoDst);
-  }
-  const iconSrc = path.join(__dirname, 'assets', 'AppIcon.icns');
-  const iconDst = path.join(resourcesDir, 'AppIcon.icns');
-  if (fs.existsSync(iconSrc)) {
-    fs.copyFileSync(iconSrc, iconDst);
+  // 将反重力官方彩色 Logo、单色模板 Logo 与应用图标打包进 .app Resources
+  for (const assetName of ['antigravity-logo.png', 'antigravity-logo-template.png', 'AppIcon.icns']) {
+    const assetSrc = path.join(__dirname, 'assets', assetName);
+    const assetDst = path.join(resourcesDir, assetName);
+    if (fs.existsSync(assetSrc)) {
+      fs.copyFileSync(assetSrc, assetDst);
+    }
   }
 
   // 同步复制多语言词条目录至 .app Resources/locales，供原生 Swift 悬浮窗运行时热加载
@@ -371,8 +517,9 @@ async function buildOverlayApp() {
   const signNote = isAdhoc
     ? '签名方式：ad-hoc（未检测到本机固定证书，每次重编译需刷新辅助功能授权）'
     : `签名方式：固定证书 "${identity}"`;
+  const commitSuffix = buildMeta.commitDisplay ? ` · ${buildMeta.commitDisplay}` : '';
   process.stdout.write(
-    `[build:overlay] 已编译 ${swiftFiles.length} 个 Swift 文件并安装至 ${OVERLAY_APP_DIR} (${kib} KiB，内置 MCP 包 ${mcpSizeKiB} KiB) | ${signNote}\n`,
+    `[build:overlay] 已编译 ${swiftFiles.length} 个 Swift 文件并安装至 ${OVERLAY_APP_DIR} (${buildMeta.displayVersion} [${buildMeta.channel}${commitSuffix}]，${kib} KiB，内置 MCP 包 ${mcpSizeKiB} KiB) | ${signNote}\n`,
   );
 }
 

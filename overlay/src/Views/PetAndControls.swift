@@ -174,7 +174,7 @@ private final class ClientTabItemView: NSView {
             updateDot.heightAnchor.constraint(equalToConstant: dotSize),
         ])
 
-        let rowViews: [NSView] = hasUpdate ? [titleLabel, countBadge, updateDot] : [titleLabel, countBadge]
+        let rowViews: [NSView] = hasUpdate ? [updateDot, titleLabel, countBadge] : [titleLabel, countBadge]
         let row = NSStackView(views: rowViews)
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -308,13 +308,15 @@ final class ClientTabBarView: NSView {
 
     /// 初始化分段胶囊切换条
     /// - Parameters:
+    ///   - tabs: 需要显示的已启用端列表（默认三端全显；仅开启两项时自动两等分排布）
     ///   - activeTab: 当前选中 Tab
-    ///   - previousTab: 上一次选中的 Tab（与 activeTab 不同时自动播放滑块过渡动画）
+    ///   - previousTab: 上一次选中的 Tab（与 activeTab 不同且位于 tabs 内时自动播放滑块过渡动画）
     ///   - counts: 各 Tab 会话数量映射
     ///   - unreadTabs: 有新更新待查看的 Tab 集合
     ///   - orientation: 排列方向（默认 .horizontal；横向悬浮窗传 .vertical）
     ///   - onSelect: 切换回调
     init(
+        tabs: [ClientFilterTab] = ClientFilterTab.allCases,
         activeTab: ClientFilterTab,
         previousTab: ClientFilterTab? = nil,
         counts: [ClientFilterTab: Int],
@@ -322,9 +324,15 @@ final class ClientTabBarView: NSView {
         orientation: NSUserInterfaceLayoutOrientation = .horizontal,
         onSelect: @escaping (ClientFilterTab) -> Void
     ) {
-        self.activeTab = activeTab
+        let effectiveTabs = tabs.isEmpty ? ClientFilterTab.allCases : tabs
+        let resolvedActive = effectiveTabs.contains(activeTab) ? activeTab : effectiveTabs[0]
+        self.activeTab = resolvedActive
         self.orientation = orientation
-        self.pendingPreviousTab = (previousTab != activeTab) ? previousTab : nil
+        if let prev = previousTab, prev != resolvedActive, effectiveTabs.contains(prev) {
+            self.pendingPreviousTab = prev
+        } else {
+            self.pendingPreviousTab = nil
+        }
         super.init(frame: .zero)
         self.translatesAutoresizingMaskIntoConstraints = false
         self.wantsLayer = true
@@ -338,7 +346,7 @@ final class ClientTabBarView: NSView {
         indicatorView.wantsLayer = true
         indicatorView.layer?.cornerRadius = OverlayScale.s(10)
         indicatorView.layer?.cornerCurve = (orientation == .vertical) ? .continuous : .circular
-        indicatorView.layer?.backgroundColor = (self.pendingPreviousTab ?? activeTab).activeColor.cgColor
+        indicatorView.layer?.backgroundColor = (self.pendingPreviousTab ?? resolvedActive).activeColor.cgColor
         addSubview(indicatorView)
 
         stack.orientation = orientation
@@ -348,11 +356,11 @@ final class ClientTabBarView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
-        for tab in ClientFilterTab.allCases {
+        for tab in effectiveTabs {
             let item = ClientTabItemView(
                 tab: tab,
                 count: counts[tab] ?? 0,
-                isSelected: tab == activeTab,
+                isSelected: tab == resolvedActive,
                 hasUpdate: unreadTabs.contains(tab),
                 onSelect: onSelect
             )

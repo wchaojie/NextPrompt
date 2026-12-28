@@ -45,12 +45,53 @@ struct ThreadState: Codable, Equatable {
     let sourceAppName: String?
     /// 会话所属工作区目录路径（用于 IDE 多窗口按项目目录名精准抬升）
     let cwd: String?
+    /// 会话所属 Antigravity 宿主数据目录（用于同步检测归档与删除状态）
+    let appDataDir: String?
+    /// 会话原始对话记录文件路径（作为删除判定的补充兜底凭证）
+    let transcriptPath: String?
+}
+
+/// 宿主（Antigravity）侧会话存活与归档状态
+enum HostConversationSyncState: Equatable {
+    /// 活跃会话（或无可靠宿主目录时安全默认值）
+    case active
+    /// 已归档（仅在悬浮窗动态隐藏，取消归档后自动恢复）
+    case archived
+    /// 已删除（同步清理本地索引与建议缓存）
+    case deleted
+}
+
+/// 单会话宿主元信息轻量缓存（基于 threads/<cid>.json 的 mtime 与文件大小，避免 0.9s 轮询重复解码 JSON）
+struct CachedThreadHostMeta: Equatable {
+    let mtime: Date
+    let fileSize: UInt64
+    let appDataDir: String
+    let transcriptPath: String
+    let status: String
+}
+
+/// 单会话 annotations/<cid>.pbtxt 元信息缓存（同时缓存归档标记与 last_user_view_time，文件未变化时零读取）
+struct CachedArchiveCheck: Equatable {
+    let path: String
+    let mtime: Date
+    let fileSize: UInt64
+    let isArchived: Bool
+    /// pbtxt 中 last_user_view_time 的秒级时间戳（无字段时为 0）
+    let lastViewSeconds: Int64
+    /// pbtxt 中 last_user_view_time 的纳秒时间戳（无字段时为 0）
+    let lastViewNanos: Int64
 }
 
 /// 插件配置结构（仅读取悬浮窗关注字段）
 struct PluginConfig: Codable {
     let language: String?
     let enabled: Bool?
+    /// 三端平等开关：是否启用 Antigravity 桌面端（APP）
+    let enableApp: Bool?
+    /// 三端平等开关：是否启用 agy CLI 终端会话
+    let enableCli: Bool?
+    /// 三端平等开关：是否启用 Antigravity IDE 会话
+    let enableIde: Bool?
     let overlayEnabled: Bool?
     let model: String?
     let quotaRefreshMinutes: Int?
@@ -61,6 +102,8 @@ struct PluginConfig: Codable {
     let overlayGlassEnabled: Bool?
     /// 是否跟随 Antigravity APP 聚焦窗口自动切换会话
     let overlaySyncFocusedConversation: Bool?
+    /// 多 Tab 跨端预测加载中是否立即切换到目标 Tab（关闭时等待成功或失败后再切换）
+    let overlaySwitchTabWhileGenerating: Bool?
     /// 自定义全局快捷键映射（键名 -> 规范快捷键字符串，空串表示禁用）
     let overlayShortcuts: [String: String]?
 }
@@ -208,7 +251,7 @@ struct OverlayWindowState: Codable {
     ///   - compactMode: 是否开启精简模式（仅显示 1 条候选）
     ///   - mascotKind: 桌面像素宠物种标识（默认为 nil 即 clawd）
     ///   - appearanceMode: 外观模式（默认为 nil 即跟随系统）
-    ///   - petDockedToTop: 是否吸附在悬浮窗上沿
+    ///   - petDockedToTop: 是否吸附在悬浮窗上沿（首次安装默认 true，老版本 JSON 缺省解码保持 false）
     ///   - petDockOffsetX: 吸附时的水平中心相对偏移（pt）
     ///   - positionLocked: 是否锁定悬浮窗位置（默认 false 允许拖动）
     ///   - horizontalLayout: 是否启用横向布局（默认 false 保持竖向布局）
@@ -222,7 +265,7 @@ struct OverlayWindowState: Codable {
         compactMode: Bool = false,
         mascotKind: String? = nil,
         appearanceMode: String? = nil,
-        petDockedToTop: Bool = false,
+        petDockedToTop: Bool = true,
         petDockOffsetX: Double? = nil,
         positionLocked: Bool = false,
         horizontalLayout: Bool = false

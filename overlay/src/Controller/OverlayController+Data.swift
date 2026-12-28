@@ -4,6 +4,15 @@ import Foundation
 // MARK: - 数据轮询与历史索引管理
 
 extension OverlayController {
+    /// 匹配 pbtxt 中双引号字符串字面量的复用正则（用于剔除标题文本，防止标题含 archived:true 误判）
+    private static let pbtxtQuotedStringRegex = try! NSRegularExpression(pattern: "\"(?:\\\\.|[^\"\\\\])*\"")
+    /// 匹配 pbtxt 顶层 archived:true 字段的复用正则
+    private static let pbtxtArchivedTrueRegex = try! NSRegularExpression(pattern: "(?:^|\\s)archived:\\s*true(?=$|\\s)")
+    /// 匹配 pbtxt 顶层 last_user_view_time:{seconds:... nanos:...} 字段的复用正则
+    private static let pbtxtLastViewTimeRegex = try! NSRegularExpression(
+        pattern: "last_user_view_time:\\s*\\{\\s*seconds:\\s*(\\d+)(?:\\s+nanos:\\s*(\\d+))?"
+    )
+
     /// 定时轮询：检查配置开关、权限状态变化及建议文件更新
     func tickPoll() {
         checkConfigForShutdown()
@@ -121,13 +130,17 @@ extension OverlayController {
             overlaySyncFocusedConversation = syncConv
             if syncConv {
                 lastObservedAppWindowTitle = nil
+                lastObservedAppFocusedCid = nil
             }
+        }
+        if let switchOnGen = cfg.overlaySwitchTabWhileGenerating, switchOnGen != overlaySwitchTabWhileGenerating {
+            overlaySwitchTabWhileGenerating = switchOnGen
         }
         let nextShortcuts = OverlayShortcutConfig.from(rawMap: cfg.overlayShortcuts)
         if nextShortcuts != overlayShortcuts {
             overlayShortcuts = nextShortcuts
             OverlayShortcutConfig.current = nextShortcuts
-            hotkeyManager?.updateShortcuts(nextShortcuts)
+            hotkeyManager?.updateShortcuts(nextShortcuts, enabledKeys: Set(visibleShortcutKeys))
             lastDataSignature = ""
             if isUiReady {
                 if showingSettings {
@@ -145,6 +158,55 @@ extension OverlayController {
             lastDataSignature = ""
             if isUiReady {
                 rebuildUI()
+            }
+        }
+
+        // 同步三端平等开关（配置文件未显式包含任意一端字段时，回落至首次安装探测结果）
+        let nextClients: (app: Bool, cli: Bool, ide: Bool)
+        if cfg.enableApp == nil && cfg.enableCli == nil && cfg.enableIde == nil {
+            nextClients = Self.detectDefaultClientSwitches()
+        } else {
+            let candApp = cfg.enableApp ?? true
+            let candCli = cfg.enableCli ?? false
+            let candIde = cfg.enableIde ?? false
+            if !candApp && !candCli && !candIde {
+                nextClients = Self.detectDefaultClientSwitches()
+            } else {
+                nextClients = (candApp, candCli, candIde)
+            }
+        }
+        let clientsChanged = (nextClients.app != enableApp)
+            || (nextClients.cli != enableCli)
+            || (nextClients.ide != enableIde)
+        if clientsChanged {
+            enableApp = nextClients.app
+            enableCli = nextClients.cli
+            enableIde = nextClients.ide
+            hotkeyManager?.updateEnabledKeys(Set(visibleShortcutKeys))
+            let enabledSet = Set(enabledClientTabs)
+            unreadTabs = unreadTabs.intersection(enabledSet)
+            if !enabledSet.contains(activeClientTab) {
+                activeClientTab = enabledClientTabs[0]
+                selectedConversationId = nil
+            }
+            if !enableApp {
+                lastObservedAppWindowTitle = nil
+                lastObservedAppFocusedCid = nil
+            }
+            // 客户端集合变化时静默重置全局与状态观察基线，避免回退到另一端旧建议时误触发折叠态自动弹出或气泡
+            lastObservedGlobalLatestKey = nil
+            lastObservedStatusKey = nil
+            lastDataSignature = ""
+            if isUiReady {
+                refreshAntigravityVisibility(force: true)
+                if showingSettings {
+                    if let recKey = recordingShortcutKey, !visibleShortcutKeys.contains(recKey) {
+                        stopShortcutRecording()
+                    }
+                    rebuildUI()
+                } else {
+                    refreshData(forceRender: true)
+                }
             }
         }
         if cfg.overlayEnabled == false {
@@ -230,12 +292,12 @@ extension OverlayController {
         return s
     }
 
-    /// 将 Antigravity 主窗口标题匹配到 index.json 中已知的桌面端会话 ID
+    /// 将 Antigravity 主窗口标题匹配到 index.json 中已知的全部同层级桌面端候选会话 ID（支持 fork 同名会话）
     /// - Parameter windowTitle: Antigravity 主窗口标题
-    /// - Returns: 命中的会话 ID；未命中返回 nil
-    private func matchDesktopConversationId(forWindowTitle windowTitle: String) -> String? {
+    /// - Returns: 命中的候选会话 ID 数组（按 allHistorySummaries 降序排列）；未命中返回空数组
+    private func matchDesktopConversationIds(forWindowTitle windowTitle: String) -> [String] {
         let rawTitle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawTitle.isEmpty else { return nil }
+        guard !rawTitle.isEmpty else { return [] }
 
         // 剥离末尾 " - <项目名> ..." 后缀，保留原始串与剥离串双重候选
         let strippedTitle: String
@@ -248,55 +310,118 @@ extension OverlayController {
         let cleanPrefix = stripTrailingEllipsis(strippedTitle)
 
         let desktopSummaries = allHistorySummaries.filter { ClientFilterTab.fromClient($0.client) == .app }
-        guard !desktopSummaries.isEmpty else { return nil }
+        guard !desktopSummaries.isEmpty else { return [] }
 
-        // 1. 精确匹配（allHistorySummaries 已按 updatedAt 降序，首条即最新）
+        // 1. 精确匹配（收集所有同名会话，供后续按 last_user_view_time 精准消歧）
+        var exactMatches: [String] = []
         for item in desktopSummaries {
             let cand = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cand.isEmpty else { continue }
             if strippedTitle == cand || rawTitle == cand {
-                return item.conversationId
+                exactMatches.append(item.conversationId)
             }
         }
+        if !exactMatches.isEmpty {
+            return exactMatches
+        }
 
-        // 2. 窗口标题以完整会话标题开头（取最长标题防短前缀误匹配）
-        var bestFullMatch: (id: String, length: Int)? = nil
+        // 2. 窗口标题以完整会话标题开头（取最长标题长度并保留全部等长同名候选）
+        var bestFullLen = 0
+        var fullMatches: [String] = []
         for item in desktopSummaries {
             let cand = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cand.isEmpty, rawTitle.hasPrefix(cand) else { continue }
             let tail = rawTitle.dropFirst(cand.count)
             let validBoundary = tail.isEmpty || tail.hasPrefix(" - ") || tail.hasPrefix(" ") || tail.hasPrefix("…") || tail.hasPrefix("...")
             guard validBoundary else { continue }
-            if bestFullMatch == nil || cand.count > bestFullMatch!.length {
-                bestFullMatch = (item.conversationId, cand.count)
+            if cand.count > bestFullLen {
+                bestFullLen = cand.count
+                fullMatches = [item.conversationId]
+            } else if cand.count == bestFullLen {
+                fullMatches.append(item.conversationId)
             }
         }
-        if let match = bestFullMatch {
-            return match.id
+        if !fullMatches.isEmpty {
+            return fullMatches
         }
 
-        // 3. 长标题被窗口省略号截断时，用去省略号前缀反向匹配会话标题
-        guard cleanPrefix.count >= 6 else { return nil }
+        // 3. 长标题被窗口省略号截断时，用去省略号前缀反向匹配全部候选会话标题
+        guard cleanPrefix.count >= 6 else { return [] }
+        var prefixMatches: [String] = []
         for item in desktopSummaries {
             let cand = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cand.isEmpty, cand.hasPrefix(cleanPrefix) else { continue }
-            return item.conversationId
+            prefixMatches.append(item.conversationId)
         }
-        return nil
+        return prefixMatches
     }
 
-    /// 监控 Antigravity APP 聚焦窗口标题：标题实际变化时（或刚切回 APP 时强制对齐）自动同步浮窗显示的 APP 会话
-    /// - Parameter force: 是否忽略标题缓存强制对齐一次（从其他应用切回 Antigravity 时传 true）
+    /// 在多个同名（如 fork 产生）候选桌面会话中，根据 annotations/<cid>.pbtxt 的 last_user_view_time 与 mtime 选出最近查看的会话 ID
+    /// - Parameter candidateIds: 候选会话 ID 列表
+    /// - Returns: 最近查看的会话 ID（读取不到查看时间时回退列表首项）
+    private func resolveMostRecentlyViewedConversationId(from candidateIds: [String]) -> String? {
+        guard let first = candidateIds.first else { return nil }
+        guard candidateIds.count > 1 else { return first }
+
+        let defaultDesktopAppDataDir = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("antigravity", isDirectory: true)
+            .path
+
+        var bestId = first
+        var bestKey: (sec: Int64, nanos: Int64, mtime: TimeInterval) = (-1, -1, -1)
+
+        for cid in candidateIds {
+            let meta = readCachedThreadHostMeta(conversationId: cid)
+            let appDir = (meta?.appDataDir.isEmpty == false) ? meta!.appDataDir : defaultDesktopAppDataDir
+            guard let pbtxtMeta = readCachedPbtxtMeta(conversationId: cid, appDataDir: appDir) else {
+                continue
+            }
+            let key = (sec: pbtxtMeta.lastViewSeconds, nanos: pbtxtMeta.lastViewNanos, mtime: pbtxtMeta.mtime.timeIntervalSince1970)
+            if key.sec > bestKey.sec
+                || (key.sec == bestKey.sec && key.nanos > bestKey.nanos)
+                || (key.sec == bestKey.sec && key.nanos == bestKey.nanos && key.mtime > bestKey.mtime) {
+                bestKey = key
+                bestId = cid
+            }
+        }
+        return bestId
+    }
+
+    /// 监控 Antigravity APP 聚焦窗口：支持按窗口标题匹配，并在存在同名 fork 会话时按 last_user_view_time 精准消歧同步
+    /// - Parameter force: 是否忽略缓存强制对齐一次（从其他应用切回 Antigravity 时传 true）
     func syncFocusedAppConversationIfNeeded(force: Bool = false) {
-        guard overlaySyncFocusedConversation, isAntigravityActive, !showingSettings else { return }
+        guard enableApp, overlaySyncFocusedConversation, isAntigravityActive, !showingSettings else { return }
         guard Date() >= suppressAppTitleSyncUntil else { return }
         guard let windowTitle = readAntigravityFocusedWindowTitle() else { return }
-        guard force || windowTitle != lastObservedAppWindowTitle else { return }
-        lastObservedAppWindowTitle = windowTitle
 
-        guard let matchedCid = matchDesktopConversationId(forWindowTitle: windowTitle) else {
+        let candidates = matchDesktopConversationIds(forWindowTitle: windowTitle)
+        guard !candidates.isEmpty else {
+            lastObservedAppWindowTitle = windowTitle
+            lastObservedAppFocusedCid = nil
             return
         }
+
+        // 单一候选时沿用标题去重快速路径；多候选（如 fork 同名会话）时按 last_user_view_time 实时消歧
+        let matchedCid: String
+        if candidates.count == 1 {
+            matchedCid = candidates[0]
+            guard force || windowTitle != lastObservedAppWindowTitle || lastObservedAppFocusedCid != matchedCid else {
+                return
+            }
+        } else {
+            guard let resolvedCid = resolveMostRecentlyViewedConversationId(from: candidates) else {
+                return
+            }
+            matchedCid = resolvedCid
+            guard force || windowTitle != lastObservedAppWindowTitle || matchedCid != lastObservedAppFocusedCid else {
+                return
+            }
+        }
+
+        lastObservedAppWindowTitle = windowTitle
+        lastObservedAppFocusedCid = matchedCid
+
         let appIds = historyIds(for: .app)
         guard appIds.contains(matchedCid) else { return }
 
@@ -338,14 +463,331 @@ extension OverlayController {
             && !conversationId.contains("..")
     }
 
-    /// 从索引文件提取全部存在的历史会话摘要列表（按更新时间降序，确保 index.latestConversationId 排在首位）
+    /// 从 annotations pbtxt 原文中解析顶层 last_user_view_time 的秒与纳秒（先剥离双引号字符串避免标题误匹配）
+    /// - Parameter raw: pbtxt 原文
+    /// - Returns: (seconds, nanos) 二元组；不存在时返回 (0, 0)
+    func parsePbtxtLastViewTime(_ raw: String) -> (seconds: Int64, nanos: Int64) {
+        guard !raw.isEmpty else { return (0, 0) }
+        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let stripped = Self.pbtxtQuotedStringRegex.stringByReplacingMatches(
+            in: raw,
+            options: [],
+            range: fullRange,
+            withTemplate: "\"\""
+        )
+        let strippedRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+        guard let match = Self.pbtxtLastViewTimeRegex.firstMatch(in: stripped, options: [], range: strippedRange),
+              let secRange = Range(match.range(at: 1), in: stripped),
+              let sec = Int64(stripped[secRange]) else {
+            return (0, 0)
+        }
+        var nanos: Int64 = 0
+        if match.numberOfRanges > 2,
+           match.range(at: 2).location != NSNotFound,
+           let nanosRange = Range(match.range(at: 2), in: stripped),
+           let parsedNanos = Int64(stripped[nanosRange]) {
+            nanos = parsedNanos
+        }
+        return (sec, nanos)
+    }
+
+    /// 读取并按 mtime+size 缓存单会话 annotations/<cid>.pbtxt 的归档状态与最后查看时间（文件未变时零读取）
+    /// - Parameters:
+    ///   - conversationId: 会话 UUID
+    ///   - appDataDir: 宿主数据目录绝对路径
+    /// - Returns: 缓存或新解析的 pbtxt 元信息；文件不存在或不可读返回 nil
+    private func readCachedPbtxtMeta(conversationId: String, appDataDir: String) -> CachedArchiveCheck? {
+        guard isSafeConversationId(conversationId), !appDataDir.isEmpty else { return nil }
+        let fm = FileManager.default
+        let pbtxtURL = URL(fileURLWithPath: appDataDir, isDirectory: true)
+            .appendingPathComponent("annotations", isDirectory: true)
+            .appendingPathComponent("\(conversationId).pbtxt")
+        guard let attrs = try? fm.attributesOfItem(atPath: pbtxtURL.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            pbtxtArchiveCache.removeValue(forKey: conversationId)
+            return nil
+        }
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if let cached = pbtxtArchiveCache[conversationId],
+           cached.path == pbtxtURL.path,
+           cached.mtime == mtime,
+           cached.fileSize == fileSize {
+            return cached
+        }
+        guard let rawText = try? String(contentsOf: pbtxtURL, encoding: .utf8) else {
+            return nil
+        }
+        let archived = isPbtxtArchived(rawText)
+        let viewTime = parsePbtxtLastViewTime(rawText)
+        let meta = CachedArchiveCheck(
+            path: pbtxtURL.path,
+            mtime: mtime,
+            fileSize: fileSize,
+            isArchived: archived,
+            lastViewSeconds: viewTime.seconds,
+            lastViewNanos: viewTime.nanos
+        )
+        pbtxtArchiveCache[conversationId] = meta
+        return meta
+    }
+
+    /// 判断 annotations pbtxt 文本中是否声明了顶层 archived:true（先剥离双引号字符串避免标题内容误判）
+    /// - Parameter raw: pbtxt 原文
+    /// - Returns: 已归档返回 true，未归档或取消归档返回 false
+    func isPbtxtArchived(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let stripped = Self.pbtxtQuotedStringRegex.stringByReplacingMatches(
+            in: raw,
+            options: [],
+            range: fullRange,
+            withTemplate: "\"\""
+        )
+        let strippedRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+        return Self.pbtxtArchivedTrueRegex.firstMatch(in: stripped, options: [], range: strippedRange) != nil
+    }
+
+    /// 读取并按文件 mtime+size 缓存单会话的宿主目录与状态信息，避免 0.9s 轮询重复解码 JSON
+    /// - Parameter conversationId: 会话 UUID
+    /// - Returns: 缓存或新解析的宿主元信息；文件不存在或不可读返回 nil
+    private func readCachedThreadHostMeta(conversationId: String) -> CachedThreadHostMeta? {
+        guard isSafeConversationId(conversationId) else { return nil }
+        let threadURL = dataDir.appendingPathComponent("threads").appendingPathComponent("\(conversationId).json")
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: threadURL.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            threadHostMetaCache.removeValue(forKey: conversationId)
+            return nil
+        }
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if let cached = threadHostMetaCache[conversationId],
+           cached.mtime == mtime,
+           cached.fileSize == fileSize {
+            return cached
+        }
+        guard let data = try? Data(contentsOf: threadURL),
+              let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let appDataDir = (rawObj["appDataDir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let transcriptPath = (rawObj["transcriptPath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let status = (rawObj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "idle"
+        let meta = CachedThreadHostMeta(
+            mtime: mtime,
+            fileSize: fileSize,
+            appDataDir: appDataDir,
+            transcriptPath: transcriptPath,
+            status: status
+        )
+        threadHostMetaCache[conversationId] = meta
+        return meta
+    }
+
+    /// 检测目标会话在 Antigravity 宿主目录中的实时存活与归档状态（先判删除再判归档，无可靠目录时安全默认为 active）
+    /// - Parameter conversationId: 会话 UUID
+    /// - Returns: 宿主同步状态（active / archived / deleted）
+    func inspectHostConversationState(conversationId: String) -> HostConversationSyncState {
+        guard let meta = readCachedThreadHostMeta(conversationId: conversationId),
+              !meta.appDataDir.isEmpty else {
+            return .active
+        }
+
+        let fm = FileManager.default
+        let appDataURL = URL(fileURLWithPath: meta.appDataDir, isDirectory: true)
+        var isRootDir: ObjCBool = false
+        guard fm.fileExists(atPath: appDataURL.path, isDirectory: &isRootDir), isRootDir.boolValue else {
+            return .active
+        }
+
+        let conversationsDir = appDataURL.appendingPathComponent("conversations", isDirectory: true)
+        let brainDir = appDataURL.appendingPathComponent("brain", isDirectory: true)
+        var isConvDir: ObjCBool = false
+        let hasConversationsDir = fm.fileExists(atPath: conversationsDir.path, isDirectory: &isConvDir) && isConvDir.boolValue
+        var isBrainDir: ObjCBool = false
+        let hasBrainDir = fm.fileExists(atPath: brainDir.path, isDirectory: &isBrainDir) && isBrainDir.boolValue
+        guard hasConversationsDir || hasBrainDir else {
+            return .active
+        }
+
+        // 1. 删除判定（generating 占位阶段不触发删除，避免宿主刚落盘瞬间误清理）
+        if meta.status != "generating" {
+            if hasConversationsDir {
+                let dbPath = conversationsDir.appendingPathComponent("\(conversationId).db").path
+                let pbPath = conversationsDir.appendingPathComponent("\(conversationId).pb").path
+                if !fm.fileExists(atPath: dbPath) && !fm.fileExists(atPath: pbPath) {
+                    pbtxtArchiveCache.removeValue(forKey: conversationId)
+                    return .deleted
+                }
+            } else if hasBrainDir {
+                let convBrainPath = brainDir.appendingPathComponent(conversationId, isDirectory: true).path
+                let hasTranscript = !meta.transcriptPath.isEmpty && fm.fileExists(atPath: meta.transcriptPath)
+                if !fm.fileExists(atPath: convBrainPath) && !hasTranscript {
+                    pbtxtArchiveCache.removeValue(forKey: conversationId)
+                    return .deleted
+                }
+            }
+        }
+
+        // 2. 归档判定（复用 mtime+size 缓存读取 annotations/<cid>.pbtxt，文件未变时零读取）
+        guard let pbtxtMeta = readCachedPbtxtMeta(conversationId: conversationId, appDataDir: meta.appDataDir) else {
+            return .active
+        }
+        return pbtxtMeta.isArchived ? .archived : .active
+    }
+
+    /// 尝试获取与 Node 后端共用的非阻塞文件锁（locks/index.lock），抢不到锁时返回 nil 等下轮轮询重试
+    /// - Parameter staleSeconds: 判定过期死锁的秒数阈值（默认 10 秒，与 storage.mjs 保持一致）
+    /// - Returns: 抢锁成功返回安全释放闭包，否则返回 nil
+    private func tryAcquireIndexFileLock(staleSeconds: TimeInterval = 10.0) -> (() -> Void)? {
+        let fm = FileManager.default
+        let locksDir = dataDir.appendingPathComponent("locks", isDirectory: true)
+        do {
+            try fm.createDirectory(at: locksDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let lockURL = locksDir.appendingPathComponent("index.lock")
+        let token = "\(ProcessInfo.processInfo.processIdentifier)-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(12))"
+
+        for attempt in 0..<2 {
+            let fd = open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, mode_t(0o600))
+            if fd >= 0 {
+                let payload: [String: Any] = [
+                    "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                    "createdAt": Int(Date().timeIntervalSince1970 * 1000),
+                    "token": token,
+                ]
+                if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+                   var text = String(data: jsonData, encoding: .utf8) {
+                    text.append("\n")
+                    text.withCString { ptr in
+                        _ = Darwin.write(fd, ptr, strlen(ptr))
+                    }
+                }
+                close(fd)
+                return {
+                    // 仅当锁文件 token 仍属于本次抢占时才删除，避免误删他进程新获取的锁
+                    guard let data = try? Data(contentsOf: lockURL),
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          (obj["token"] as? String) == token else {
+                        return
+                    }
+                    try? FileManager.default.removeItem(at: lockURL)
+                }
+            }
+            if errno != EEXIST {
+                return nil
+            }
+            if attempt == 0 {
+                let now = Date()
+                var isStale = false
+                if let attrs = try? fm.attributesOfItem(atPath: lockURL.path),
+                   let mtime = attrs[.modificationDate] as? Date,
+                   now.timeIntervalSince(mtime) > staleSeconds {
+                    isStale = true
+                } else if let data = try? Data(contentsOf: lockURL),
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let createdAtMs = (obj["createdAt"] as? Double) ?? (obj["createdAt"] as? Int).map(Double.init),
+                          (now.timeIntervalSince1970 * 1000.0 - createdAtMs) > (staleSeconds * 1000.0) {
+                    isStale = true
+                }
+                if isStale {
+                    try? fm.removeItem(at: lockURL)
+                    continue
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// 将已在宿主中永久删除的会话从本地 index.json 与 threads/<cid>.json 同步清理（不触碰 title_states/）
+    /// - Parameter deletedIds: 本轮检测到的已删除会话 ID 集合
+    private func pruneDeletedConversationsFromDisk(_ deletedIds: Set<String>) {
+        let safeIds = Set(deletedIds.filter { isSafeConversationId($0) })
+        guard !safeIds.isEmpty else { return }
+
+        // 与 Node 侧共享 index.lock，冲突时本次跳过落盘，下一次 0.9s 轮询会自动重试
+        guard let releaseLock = tryAcquireIndexFileLock() else { return }
+        defer { releaseLock() }
+
+        let fm = FileManager.default
+        let indexURL = dataDir.appendingPathComponent("index.json")
+        if let data = try? Data(contentsOf: indexURL),
+           let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let rawConvs = rawObj["conversations"] as? [String: Any] {
+            var remainingConversations: [String: Any] = [:]
+            var nextLatestCid: String? = nil
+            var nextLatestTime: Double = -1
+            var changed = false
+
+            for (cid, val) in rawConvs {
+                if safeIds.contains(cid) {
+                    changed = true
+                    continue
+                }
+                guard let entry = val as? [String: Any] else { continue }
+                remainingConversations[cid] = entry
+                let ts = (entry["updatedAt"] as? Double) ?? Double((entry["updatedAt"] as? Int) ?? 0)
+                if ts >= nextLatestTime {
+                    nextLatestTime = ts
+                    nextLatestCid = cid
+                }
+            }
+            let oldLatest = rawObj["latestConversationId"] as? String
+            if let oldLatest = oldLatest, remainingConversations[oldLatest] != nil {
+                nextLatestCid = oldLatest
+            } else if oldLatest != nextLatestCid {
+                changed = true
+            }
+
+            if changed {
+                let updatedIndexPayload: [String: Any] = [
+                    "latestConversationId": nextLatestCid ?? NSNull(),
+                    "conversations": remainingConversations,
+                ]
+                if let out = try? JSONSerialization.data(withJSONObject: updatedIndexPayload, options: [.prettyPrinted]) {
+                    let tmpURL = dataDir.appendingPathComponent(".index.sync.\(ProcessInfo.processInfo.processIdentifier).tmp")
+                    do {
+                        try out.write(to: tmpURL, options: .atomic)
+                        if fm.fileExists(atPath: indexURL.path) {
+                            _ = try fm.replaceItemAt(indexURL, withItemAt: tmpURL)
+                        } else {
+                            try fm.moveItem(at: tmpURL, to: indexURL)
+                        }
+                    } catch {
+                        try? fm.removeItem(at: tmpURL)
+                    }
+                }
+            }
+        }
+
+        let threadsDir = dataDir.appendingPathComponent("threads", isDirectory: true)
+        for cid in safeIds {
+            let threadURL = threadsDir.appendingPathComponent("\(cid).json")
+            try? fm.removeItem(at: threadURL)
+            threadHostMetaCache.removeValue(forKey: cid)
+            pbtxtArchiveCache.removeValue(forKey: cid)
+        }
+    }
+
+    /// 从索引文件提取全部活跃历史会话摘要，并识别宿主侧已归档（隐藏）与已删除（待清理）会话
     /// - Parameter index: 解析后的索引文件对象
-    /// - Returns: 有效历史会话摘要数组（新 -> 旧）
-    func resolveHistorySummaries(from index: IndexFile?) -> [ConversationSummary] {
-        guard let index = index else { return [] }
+    /// - Returns: 活跃会话摘要数组（新 -> 旧）、归档隐藏 ID 集合与已删除 ID 集合
+    func resolveActiveHistorySummaries(
+        from index: IndexFile?
+    ) -> (summaries: [ConversationSummary], archivedIds: Set<String>, deletedIds: Set<String>) {
+        guard let index = index else {
+            threadHostMetaCache.removeAll()
+            pbtxtArchiveCache.removeAll()
+            return ([], [], [])
+        }
         let threadsDir = dataDir.appendingPathComponent("threads")
         var summaries: [ConversationSummary] = []
+        var archivedIds = Set<String>()
+        var deletedIds = Set<String>()
         var seen = Set<String>()
+        var indexedIds = Set<String>()
 
         if let convs = index.conversations {
             let sorted = convs.values.sorted { lhs, rhs in
@@ -357,21 +799,41 @@ extension OverlayController {
             for item in sorted {
                 let cid = item.conversationId
                 guard isSafeConversationId(cid), !seen.contains(cid) else { continue }
+                seen.insert(cid)
+                indexedIds.insert(cid)
                 let threadPath = threadsDir.appendingPathComponent("\(cid).json").path
                 guard FileManager.default.fileExists(atPath: threadPath) else { continue }
-                summaries.append(item)
-                seen.insert(cid)
+
+                switch inspectHostConversationState(conversationId: cid) {
+                case .deleted:
+                    deletedIds.insert(cid)
+                case .archived:
+                    archivedIds.insert(cid)
+                case .active:
+                    summaries.append(item)
+                }
             }
         }
 
-        // 若 index.latestConversationId 存在且有效，将其提升至首位
+        // 清理已移出索引的缓存条目，保证常驻内存有严格上界
+        threadHostMetaCache = threadHostMetaCache.filter { indexedIds.contains($0.key) && !deletedIds.contains($0.key) }
+        pbtxtArchiveCache = pbtxtArchiveCache.filter { indexedIds.contains($0.key) && !deletedIds.contains($0.key) }
+
+        // 若 index.latestConversationId 存在且仍为活跃会话，将其提升至首位
         if let latest = index.latestConversationId,
            let idx = summaries.firstIndex(where: { $0.conversationId == latest }),
            idx > 0 {
             let item = summaries.remove(at: idx)
             summaries.insert(item, at: 0)
         }
-        return summaries
+        return (summaries, archivedIds, deletedIds)
+    }
+
+    /// 从索引文件提取全部存在的历史会话摘要列表（按更新时间降序，确保 index.latestConversationId 排在首位）
+    /// - Parameter index: 解析后的索引文件对象
+    /// - Returns: 有效历史会话摘要数组（新 -> 旧）
+    func resolveHistorySummaries(from index: IndexFile?) -> [ConversationSummary] {
+        resolveActiveHistorySummaries(from: index).summaries
     }
 
     /// 返回指定客户端 Tab 对应的会话 ID 列表（保持时间降序）
@@ -411,84 +873,145 @@ extension OverlayController {
         let indexData = try? Data(contentsOf: indexURL)
         let index = indexData.flatMap { try? JSONDecoder().decode(IndexFile.self, from: $0) }
 
-        let summaries = resolveHistorySummaries(from: index)
+        let resolved = resolveActiveHistorySummaries(from: index)
+        if !resolved.deletedIds.isEmpty {
+            pruneDeletedConversationsFromDisk(resolved.deletedIds)
+        }
+        let summaries = resolved.summaries
+        let activeIdSet = Set(summaries.map { $0.conversationId })
+        let restoredArchivedIds = lastArchivedConversationIds.intersection(activeIdSet)
+        lastArchivedConversationIds = resolved.archivedIds
+
+        if let currentCid = currentThread?.conversationId,
+           resolved.archivedIds.contains(currentCid) || resolved.deletedIds.contains(currentCid) {
+            lastObservedAppWindowTitle = nil
+            lastObservedAppFocusedCid = nil
+        }
+
         allHistorySummaries = summaries
 
-        // 按端追踪最新会话指纹：首次启动仅建基线不误亮，后续任意端收到新 ready 建议即标记红点
+        // 仅在已启用客户端集合内维护活跃 Tab、红点基线、全局最新与自动展开，磁盘保留关闭端历史不删除
+        let enabledTabs = enabledClientTabs
+        let enabledTabSet = Set(enabledTabs)
+        unreadTabs = unreadTabs.intersection(enabledTabSet)
+        if !enabledTabSet.contains(activeClientTab) {
+            activeClientTab = enabledTabs[0]
+            selectedConversationId = nil
+        }
+        let enabledSummaries = summaries.filter { enabledTabSet.contains(ClientFilterTab.fromClient($0.client)) }
+
+        // 按已启用端追踪最新会话指纹：首次启动仅建基线不误亮，归档/删除回退或取消归档恢复时静默更新基线不误亮红点
         var currentTabKeys: [ClientFilterTab: String] = [:]
-        for tab in ClientFilterTab.allCases {
-            if let newest = summaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }) {
+        var currentTabNewestIds: [ClientFilterTab: String] = [:]
+        for tab in enabledTabs {
+            if let newest = enabledSummaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }) {
                 currentTabKeys[tab] = "\(newest.conversationId)|\(newest.status)|\(Int(newest.updatedAt))|\(newest.suggestionCount)"
+                currentTabNewestIds[tab] = newest.conversationId
             } else {
                 currentTabKeys[tab] = "none"
             }
         }
         if !lastObservedTabKeys.isEmpty {
-            for tab in ClientFilterTab.allCases {
-                let prevKey = lastObservedTabKeys[tab] ?? "none"
+            for tab in enabledTabs {
+                // 仅对已在基线中观察过的端比较变化，避免刚开启某端开关时旧历史误触发红点
+                guard let prevKey = lastObservedTabKeys[tab] else { continue }
                 let nextKey = currentTabKeys[tab] ?? "none"
                 if prevKey != nextKey,
-                   let newest = summaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }),
+                   let newest = enabledSummaries.first(where: { ClientFilterTab.fromClient($0.client) == tab }),
                    newest.status == "ready",
                    newest.suggestionCount > 0 {
-                    unreadTabs.insert(tab)
+                    let prevId = lastObservedTabNewestIds[tab]
+                    let isFallbackAfterHostRemoval = (prevId != nil && prevId != newest.conversationId && !activeIdSet.contains(prevId!))
+                    let isRestoredFromArchive = restoredArchivedIds.contains(newest.conversationId)
+                    if !isFallbackAfterHostRemoval && !isRestoredFromArchive {
+                        unreadTabs.insert(tab)
+                    }
                 }
             }
         }
         lastObservedTabKeys = currentTabKeys
+        lastObservedTabNewestIds = currentTabNewestIds
 
-        // 全局最新会话始终驱动自动切 Tab、小怪兽状态与气泡提示
-        let globalLatestSummary = summaries.first
+        // 全局最新会话始终从已启用端中选取，驱动自动切 Tab、小怪兽状态与气泡提示
+        let globalLatestSummary = enabledSummaries.first
         let loadedLatest = globalLatestSummary.flatMap { loadThreadState(conversationId: $0.conversationId) }
-        let globalLatestKey = "\(loadedLatest?.conversationId ?? "none")|\(loadedLatest?.status ?? "idle")|\(Int(loadedLatest?.updatedAt ?? 0))|\(loadedLatest?.suggestions?.count ?? 0)"
+        let nextGlobalId = loadedLatest?.conversationId
+        let globalLatestKey = "\(nextGlobalId ?? "none")|\(loadedLatest?.status ?? "idle")|\(Int(loadedLatest?.updatedAt ?? 0))|\(loadedLatest?.suggestions?.count ?? 0)"
+        let isGlobalFallbackAfterHostRemoval = (
+            lastObservedGlobalLatestId != nil
+            && lastObservedGlobalLatestId != nextGlobalId
+            && !activeIdSet.contains(lastObservedGlobalLatestId!)
+        )
+        let isGlobalRestoredFromArchive = (nextGlobalId != nil && restoredArchivedIds.contains(nextGlobalId!))
+        let suppressHostSyncAlerts = isGlobalFallbackAfterHostRemoval || isGlobalRestoredFromArchive
+
         let hasNewGlobalUpdate: Bool
         if let prevGlobalKey = lastObservedGlobalLatestKey {
-            hasNewGlobalUpdate = (prevGlobalKey != globalLatestKey && loadedLatest != nil)
+            hasNewGlobalUpdate = (!suppressHostSyncAlerts && prevGlobalKey != globalLatestKey && loadedLatest != nil)
         } else {
             hasNewGlobalUpdate = false
         }
         let isInitialLoad = (lastObservedGlobalLatestKey == nil)
         lastObservedGlobalLatestKey = globalLatestKey
+        lastObservedGlobalLatestId = nextGlobalId
 
-        // 首次加载或任意端有新对话/新建议到达时，自动切换到对应 Tab 并回到最新第 1 条
+        // 首次加载或任意已启用端有新更新到达时自动对齐目标 Tab：
+        // - 多 Tab 跨端场景下，默认等待预测成功（ready）或失败（error）后再切过去；若用户开启「加载中立即切 Tab」，则 generating 时即切换；
+        // - 同 Tab 内有新更新时保持回到最新第 1 条，便于直接查看当前端的加载进度。
         if let latest = loadedLatest, (isInitialLoad || hasNewGlobalUpdate) {
             let latestTab = ClientFilterTab.fromClient(latest.client)
-            if activeClientTab != latestTab || selectedConversationId != nil {
-                activeClientTab = latestTab
-                selectedConversationId = nil
+            if enabledTabSet.contains(latestTab) {
+                let shouldSwitchCrossTab = (latest.status == "ready" || latest.status == "error")
+                    || (overlaySwitchTabWhileGenerating && latest.status == "generating")
+                if isInitialLoad {
+                    if activeClientTab != latestTab || selectedConversationId != nil {
+                        activeClientTab = latestTab
+                        selectedConversationId = nil
+                    }
+                } else if activeClientTab == latestTab {
+                    if selectedConversationId != nil {
+                        selectedConversationId = nil
+                    }
+                } else if shouldSwitchCrossTab {
+                    activeClientTab = latestTab
+                    selectedConversationId = nil
+                }
             }
         }
 
         let filteredIds = historyIds(for: activeClientTab)
         recentConversationIds = filteredIds
 
-        // 若此前选中的历史会话不在当前 Tab 内（或已被清理），自动回退跟随当前 Tab 最新会话
+        // 若此前选中的历史会话不在当前 Tab 内（或已被清理/归档），自动回退跟随当前 Tab 最新会话
         if let selected = selectedConversationId, !filteredIds.contains(selected) {
             selectedConversationId = nil
         }
 
-        // 后台状态变化、气泡提示与自动展开始终由全局最新会话驱动，避免翻看历史触发误提示
+        // 后台状态变化、气泡提示与自动展开始终由全局最新会话驱动，避免翻看历史或宿主归档/删除回退触发误提示
         let nextVisualStatus = OverlayVisualStatus.resolve(from: loadedLatest)
         let nextCount = loadedLatest?.suggestions?.count ?? 0
-        let nextStatusKey = "\(loadedLatest?.conversationId ?? "none")|\(nextVisualStatus.rawValue)|\(nextVisualStatus == .ready ? Int(loadedLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
+        let nextStatusKey = "\(nextGlobalId ?? "none")|\(nextVisualStatus.rawValue)|\(nextVisualStatus == .ready ? Int(loadedLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
         let statusDidChange: Bool
         if let prevKey = lastObservedStatusKey {
-            statusDidChange = (prevKey != nextStatusKey)
+            statusDidChange = (!suppressHostSyncAlerts && prevKey != nextStatusKey)
         } else {
             statusDidChange = false
         }
         lastObservedStatusKey = nextStatusKey
 
-        // 当有新一轮生成完毕的建议落盘且建议小窗口当前隐藏时，自动切回对应 Tab 最新会话并平滑展开
+        // 当有新一轮生成完毕的建议落盘且建议小窗口当前隐藏时，自动切回对应已启用端最新会话并平滑展开
         let shouldAutoExpand = statusDidChange
             && nextVisualStatus == .ready
             && nextCount > 0
             && windowState.collapsed
             && shouldShowOverlay
         if shouldAutoExpand, let latest = loadedLatest {
-            activeClientTab = ClientFilterTab.fromClient(latest.client)
-            recentConversationIds = historyIds(for: activeClientTab)
-            selectedConversationId = nil
+            let latestTab = ClientFilterTab.fromClient(latest.client)
+            if enabledTabSet.contains(latestTab) {
+                activeClientTab = latestTab
+                recentConversationIds = historyIds(for: activeClientTab)
+                selectedConversationId = nil
+            }
         }
 
         let displayThread: ThreadState?
@@ -545,7 +1068,8 @@ extension OverlayController {
         let langFlag = "\(I18n.shared.configuredLanguage):\(I18n.shared.activeLocale)"
         let shortcutFlag = overlayShortcuts.signature
         let counts = clientTabCounts()
-        let tabFlag = "\(activeClientTab.rawValue)|a\(counts[.app] ?? 0)|c\(counts[.cli] ?? 0)|i\(counts[.ide] ?? 0)"
+        let clientFlags = "\(enableApp ? 1 : 0)\(enableCli ? 1 : 0)\(enableIde ? 1 : 0)"
+        let tabFlag = "\(activeClientTab.rawValue)|ec\(clientFlags)|a\(counts[.app] ?? 0)|c\(counts[.cli] ?? 0)|i\(counts[.ide] ?? 0)"
         let historyFlag = "\(selectedConversationId ?? "latest"):\(currentHistoryIndex)/\(recentConversationIds.count)"
         let latestFlag = "\(latestThread?.conversationId ?? "none"):\(latestThread?.status ?? "idle"):\(latestThread?.suggestions?.count ?? 0)"
         let toastFlag = "\(toastTargetItemId ?? ""):\(toastMessage ?? "")"

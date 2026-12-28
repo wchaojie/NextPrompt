@@ -8,6 +8,7 @@ import {
   DEFAULT_TITLE_MODEL,
   atomicWriteJsonSync,
   configFilePath,
+  detectDefaultClientSwitches,
   expandHome,
   isProductionDataDir,
   readJsonObjectSync,
@@ -322,12 +323,13 @@ function copyFilesExclusive(srcDir, dstDir, ext) {
 }
 
 /**
- * 推导并合并旧双插件配置到统一扁平配置（按迁移前实际生效态计算布尔开关）。
+ * 推导并合并旧双插件配置到统一扁平配置（按迁移前实际生效态计算布尔开关；缺省三端字段时沿用本机安装探测兜底）。
  * @param {Record<string, unknown> | null} oldNp 旧 agy-next-prompt 配置对象（不存在为 null）
  * @param {Record<string, unknown> | null} oldTitle 旧 agy-title 配置对象（不存在为 null）
+ * @param {{ env?: NodeJS.ProcessEnv, detectedClients?: { enableApp: boolean, enableCli: boolean, enableIde: boolean } }} [options={}] 可选环境与探测注入
  * @returns {Record<string, unknown>} 合并并校验后的目标配置对象
  */
-export function mergeLegacyConfigs(oldNp, oldTitle) {
+export function mergeLegacyConfigs(oldNp, oldTitle, options = {}) {
   const oldNpExists = oldNp !== null && typeof oldNp === 'object';
   const oldTitleExists = oldTitle !== null && typeof oldTitle === 'object';
   const base = oldNpExists ? { ...oldNp } : {};
@@ -374,7 +376,14 @@ export function mergeLegacyConfigs(oldNp, oldTitle) {
     base.titleAllowPbtxtFallback = oldTitle.allow_pbtxt_fallback;
   }
 
-  return validateConfig(base);
+  const hasExplicitClientSwitches = base.enableApp !== undefined
+    || base.enableCli !== undefined
+    || base.enableIde !== undefined;
+  const detectedClients = !hasExplicitClientSwitches
+    ? (options?.detectedClients || detectDefaultClientSwitches({ env: options?.env }))
+    : undefined;
+
+  return validateConfig(base, { detectedClients });
 }
 
 /**
@@ -453,9 +462,9 @@ export async function migrateLegacyDataIfNeeded(dataDir, options = {}) {
         }
       }
 
-      // 只要存在任一旧配置，即按生效态合并并原子落盘
+      // 只要存在任一旧配置，即按生效态合并并原子落盘（透传 env 执行本机安装探测兜底）
       if (oldNp !== null || oldTitle !== null) {
-        const mergedCfg = mergeLegacyConfigs(oldNp, oldTitle);
+        const mergedCfg = mergeLegacyConfigs(oldNp, oldTitle, { env });
         atomicWriteJsonSync(targetCfgPath, mergedCfg);
       }
 

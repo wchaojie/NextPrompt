@@ -5,8 +5,8 @@ import Foundation
 
 /// 插件安装状态枚举
 enum PluginInstallStatus: Equatable {
-    /// 已在 Antigravity 全局插件目录检测到完整插件
-    case installed(path: String, version: String?, isSymlink: Bool)
+    /// 已在 Antigravity 全局插件目录检测到完整插件（附带内置离线包版本用于判断是否可升级）
+    case installed(path: String, version: String?, bundledVersion: String?, isSymlink: Bool)
     /// 未检测到插件或核心文件不完整
     case notInstalled(targetPath: String, bundleAvailable: Bool)
 
@@ -16,11 +16,20 @@ enum PluginInstallStatus: Equatable {
         return false
     }
 
+    /// 是否存在可向上升级的内置新版插件（仅对非软链接目录且已安装版本低于内置版本时返回 true）
+    var needsUpdate: Bool {
+        guard case .installed(_, let installedVersion, let bundledVersion, let isSymlink) = self,
+              !isSymlink else {
+            return false
+        }
+        return PluginInstaller.isVersionOlder(installedVersion, than: bundledVersion)
+    }
+
     /// 用于 UI 签名去重的稳定标识
     var signature: String {
         switch self {
-        case .installed(_, let ver, let isSym):
-            return "installed:\(ver ?? ""):\(isSym ? 1 : 0)"
+        case .installed(_, let ver, let bundledVer, let isSym):
+            return "installed:\(ver ?? ""):\(bundledVer ?? ""):\(isSym ? 1 : 0):\(needsUpdate ? 1 : 0)"
         case .notInstalled(_, let avail):
             return "missing:\(avail ? 1 : 0)"
         }
@@ -137,21 +146,102 @@ enum PluginInstaller {
         return type == .typeSymbolicLink
     }
 
-    /// 检测本机 Antigravity 是否已安装 Next Prompt 插件
+    /// 解析语义化版本号用于严格大小比较（忽略前导 v 与 +build 元数据，支持可选 -prerelease）
+    /// - Parameter raw: 原始版本号字符串（如 "0.3.0"、"v0.10.1-rc.1"）
+    /// - Returns: 解析后的主/次/修订号与预发布段数组，非法格式返回 nil
+    private static func parseSemver(_ raw: String) -> (major: Int, minor: Int, patch: Int, prerelease: [String])? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        if let plusIdx = cleaned.firstIndex(of: "+") {
+            cleaned = String(cleaned[..<plusIdx])
+        }
+        guard !cleaned.isEmpty else { return nil }
+
+        let corePart: String
+        let prerelease: [String]
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            corePart = String(cleaned[..<dashIdx])
+            let preStr = String(cleaned[cleaned.index(after: dashIdx)...])
+            prerelease = preStr.isEmpty ? [] : preStr.split(separator: ".").map(String.init)
+        } else {
+            corePart = cleaned
+            prerelease = []
+        }
+
+        let coreSegments = corePart.split(separator: ".").map(String.init)
+        guard coreSegments.count >= 2, coreSegments.count <= 3 else { return nil }
+        let nums = coreSegments.compactMap { Int($0) }
+        guard nums.count == coreSegments.count, nums.allSatisfy({ $0 >= 0 }) else { return nil }
+        let major = nums[0]
+        let minor = nums[1]
+        let patch = nums.count == 3 ? nums[2] : 0
+        return (major, minor, patch, prerelease)
+    }
+
+    /// 按 SemVer 规范判断已安装版本是否严格低于内置包版本（只升不降，防止旧版 App 反向覆盖新版插件）
+    /// - Parameters:
+    ///   - installed: 已安装插件版本号
+    ///   - bundled: .app 内置离线插件包版本号
+    /// - Returns: 已安装版本低于内置版本时返回 true
+    static func isVersionOlder(_ installed: String?, than bundled: String?) -> Bool {
+        guard let bundledRaw = bundled?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundledRaw.isEmpty,
+              let rhs = parseSemver(bundledRaw) else {
+            return false
+        }
+        guard let installedRaw = installed?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !installedRaw.isEmpty else {
+            return true
+        }
+        guard let lhs = parseSemver(installedRaw) else {
+            return installedRaw != bundledRaw
+        }
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+
+        // 核心版本相同时：预发布版低于正式版；同为预发布版时逐段比较
+        if lhs.prerelease.isEmpty && rhs.prerelease.isEmpty { return false }
+        if lhs.prerelease.isEmpty { return false }
+        if rhs.prerelease.isEmpty { return true }
+
+        let count = max(lhs.prerelease.count, rhs.prerelease.count)
+        for idx in 0..<count {
+            if idx >= lhs.prerelease.count { return true }
+            if idx >= rhs.prerelease.count { return false }
+            let a = lhs.prerelease[idx]
+            let b = rhs.prerelease[idx]
+            if a == b { continue }
+            if let ai = Int(a), let bi = Int(b) {
+                return ai < bi
+            }
+            if Int(a) != nil { return true }
+            if Int(b) != nil { return false }
+            return a < b
+        }
+        return false
+    }
+
+    /// 检测本机 Antigravity 是否已安装 Next Prompt 插件及其是否落后于内置离线包版本
     /// - Returns: 当前安装状态
     static func inspect() -> PluginInstallStatus {
         let targetDir = defaultGlobalPluginDir
         let isSym = isSymlinkPath(targetDir)
+        let bundledDir = embeddedBundleDir
+        let bundledVersion = bundledDir.flatMap { readManifestVersion($0) }
         if isCompletePluginDir(targetDir) {
             return .installed(
                 path: targetDir.path,
                 version: readManifestVersion(targetDir),
+                bundledVersion: bundledVersion,
                 isSymlink: isSym
             )
         }
         return .notInstalled(
             targetPath: targetDir.path,
-            bundleAvailable: embeddedBundleDir != nil
+            bundleAvailable: bundledDir != nil
         )
     }
 
@@ -285,7 +375,7 @@ enum PluginInstaller {
             }
 
             try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
-            let version = readManifestVersion(targetDir) ?? "0.2.0"
+            let version = readManifestVersion(targetDir) ?? readManifestVersion(sourceDir) ?? "0.3.0"
             return .success(PluginInstallResult(
                 installedPath: targetDir.path,
                 version: version,

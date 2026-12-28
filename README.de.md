@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | **Deutsch**
 
-Ein einheitliches Assistenten-Plugin für Antigravity Desktop, IDE und `agy` CLI (Plugin-ID: `next-prompt`, `v0.2.0`). Es vereint **Vorschlagsvorhersage für den nächsten Prompt** und **automatische Konversationsbenennung im Hintergrund** (einschließlich Nutzungsprotokoll und integrierter `agy-title`-Skill) in einem einzigen Node.js-Plugin. Nach jedem Gesprächszug routet ein einziger `Stop`-Hook dynamisch zwischen **Kombimodus (Vorschläge + Titel)**, **Nur-Vorschläge-Modus** und **Nur-Titel-Modus**, ergänzt durch ein Seitenleisten-Panel (MCP App), ein natives macOS-Dual-Overlay (`NextPrompt.app`) und eine Terminal-Begleit-TUI für `tmux`.
+Ein einheitliches Assistenten-Plugin für Antigravity Desktop, IDE und `agy` CLI (Plugin-ID: `next-prompt`, `v0.3.2`). Es vereint **Vorschlagsvorhersage für den nächsten Prompt** und **automatische Konversationsbenennung im Hintergrund** (einschließlich Nutzungsprotokoll und integrierter `agy-title`-Skill) in einem einzigen Node.js-Plugin. Nach jedem Gesprächszug routet ein einziger `Stop`-Hook dynamisch zwischen **Kombimodus (Vorschläge + Titel)**, **Nur-Vorschläge-Modus** und **Nur-Titel-Modus**, ergänzt durch ein Seitenleisten-Panel (MCP App), ein natives macOS-Dual-Overlay (`NextPrompt.app`) und eine Terminal-Begleit-TUI für `tmux`.
 
 ## Hauptfunktionen
 
@@ -31,11 +31,11 @@ Gestaltet im flachen Indigograu-Glasstil passend zur Antigravity-Overview-Seiten
 
 #### Globale Tastenkürzel (macOS-Overlay)
 
-Das Overlay nutzt Quartz `CGEvent.tapCreate`, um die linke und rechte Hardware-`Command`-Taste zu unterscheiden. Alle Standardbelegungen lassen sich in den Overlay-Einstellungen per Live-Aufnahme anpassen. Standardmäßig akzeptieren `1 / 2 / 3` **sowohl linkes als auch rechtes `Command`**, während Steuerkürzel nur **rechtes `Command`** abfangen – gewohnte Kürzel mit linkem `Command + A / C / I / R / H` bleiben unangetastet:
+Das Overlay nutzt Quartz `CGEvent.tapCreate`, um die linke und rechte Hardware-`Command`-Taste zu unterscheiden. Alle Standardbelegungen lassen sich in den Overlay-Einstellungen per Live-Aufnahme anpassen. Standardmäßig fangen alle Kürzel nur **rechtes `Command`** ab – gewohnte Kürzel mit linkem `Command + 1 / 2 / 3 / A / C / I / R / H` bleiben unangetastet:
 
 | Tastenkürzel | Aktives Command | Aktion | Verhalten der nicht abgefangenen Seite |
 | :--- | :--- | :--- | :--- |
-| `Cmd + 1 / 2 / 3` | **Linkes oder rechtes `Command`** | Vorschlag `1 / 2 / 3` einfügen (Overlay bleibt offen, kein Auto-Senden) | — |
+| `Rechtes Cmd + 1 / 2 / 3` | Nur rechtes `Command` | Vorschlag `1 / 2 / 3` einfügen (Overlay bleibt offen, kein Auto-Senden) | Linkes `Cmd + 1 / 2 / 3` unverändert |
 | `Rechtes Cmd + A / C / I` | Nur rechtes `Command` | Zu Tab `APP / CLI / IDE` wechseln (klappt bei Bedarf auf) | Linkes `Cmd + A / C / I` unverändert |
 | `Rechtes Cmd + ← / →` | Nur rechtes `Command` | Im aktuellen Tab zu älterem / neuerem Verlauf blättern | Linkes `Cmd + ← / →` Zeilenanfang/-ende |
 | `Rechtes Cmd + Delete (⌫)` | Nur rechtes `Command` | Bestätigungsblase zum Leeren des aktuellen Tab-Verlaufs öffnen | Linkes `Cmd + ⌫` Zeile löschen |
@@ -70,7 +70,7 @@ Voraussetzungen:
 Download über [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases):
 
 - **macOS (Apple Silicon & Intel Universal)**:
-  1. Lade `NextPrompt-v0.2.0-macos-universal.dmg` (oder `.zip`) herunter und ziehe `NextPrompt.app` in `/Applications`.
+  1. Lade `NextPrompt-v0.3.2-macos-universal.dmg` (oder `.zip`) herunter und ziehe `NextPrompt.app` in `/Applications`.
   2. Da der Open-Source-Build nicht von Apple notarisiert ist, entferne beim ersten Start das Quarantäne-Attribut, falls Gatekeeper die App blockiert:
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Download über [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases
 - **Linux / Debian (`tmux`) oder manuelle Offline-Installation**:
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.2.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.3.2.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

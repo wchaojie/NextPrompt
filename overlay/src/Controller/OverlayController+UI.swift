@@ -138,6 +138,7 @@ extension OverlayController {
             && !showingSettings
             && lastBuiltHorizontalLayout == windowState.horizontalLayout
             && lastBuiltScale == overlayScale
+            && lastBuiltShowClientTabBar == shouldShowClientTabBar
         for sub in rootContainer.subviews {
             if shouldReuseTabHost, let host = tabContentContainer, sub === host {
                 continue
@@ -160,16 +161,19 @@ extension OverlayController {
         if showingSettings {
             lastBuiltHorizontalLayout = nil
             lastBuiltScale = nil
+            lastBuiltShowClientTabBar = nil
             buildSettingsUI()
             panelHeight = activeExpandedHeight
         } else if windowState.compactMode {
             lastBuiltHorizontalLayout = nil
             lastBuiltScale = nil
+            lastBuiltShowClientTabBar = nil
             buildCompactUI()
             panelHeight = compactExpandedHeight
         } else {
             lastBuiltHorizontalLayout = windowState.horizontalLayout
             lastBuiltScale = overlayScale
+            lastBuiltShowClientTabBar = shouldShowClientTabBar
             buildExpandedUI()
             panelHeight = activeExpandedHeight
         }
@@ -535,6 +539,37 @@ extension OverlayController {
         return btn
     }
 
+    /// 创建顶部工具栏左上角 AGY 品牌 LOGO 视图（优先加载打包的 Google Antigravity 彩色高清图标，缺失时回退静态桌宠图标）
+    /// - Parameter isHorizontal: 是否处于横向布局
+    /// - Returns: 固定尺寸的品牌图标视图
+    private func makeHeaderBrandLogoView(isHorizontal: Bool) -> NSView {
+        if let logoURL = Bundle.main.url(forResource: "antigravity-logo", withExtension: "png"),
+           let image = NSImage(contentsOf: logoURL) {
+            let side = OverlayScale.s(isHorizontal ? 20 : 18)
+            image.isTemplate = false
+            let imageView = NSImageView(image: image)
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            imageView.imageFrameStyle = .none
+            imageView.isEditable = false
+            imageView.translatesAutoresizingMaskIntoConstraints = false
+            imageView.setContentHuggingPriority(.required, for: .horizontal)
+            NSLayoutConstraint.activate([
+                imageView.widthAnchor.constraint(equalToConstant: side),
+                imageView.heightAnchor.constraint(equalToConstant: side),
+            ])
+            return imageView
+        }
+
+        let fallbackLogo = MascotStaticLogoView(frame: .zero)
+        fallbackLogo.translatesAutoresizingMaskIntoConstraints = false
+        fallbackLogo.mascotKind = MascotKind.from(windowState.mascotKind)
+        NSLayoutConstraint.activate([
+            fallbackLogo.widthAnchor.constraint(equalToConstant: OverlayScale.s(isHorizontal ? 24 : 22)),
+            fallbackLogo.heightAnchor.constraint(equalToConstant: OverlayScale.s(isHorizontal ? 18 : 17)),
+        ])
+        return fallbackLogo
+    }
+
     /// 创建用量栏右侧重置倒计时标签（固定 usageTimeSlotWidth 左对齐列，悬停提示统一由外层整行容器承载）
     /// - Returns: 配置好等宽数字字体的静态文本标签
     private func makeUsageTimeLabel() -> NSTextField {
@@ -652,14 +687,8 @@ extension OverlayController {
 
         let isGenerating = currentThread?.status == "generating"
 
-        // 顶部左侧角色 LOGO（跟随当前选中的桌宠切换，保持原彩静态、不随状态变色/半透明/呼吸）
-        let headerLogo = MascotStaticLogoView(frame: .zero)
-        headerLogo.translatesAutoresizingMaskIntoConstraints = false
-        headerLogo.mascotKind = MascotKind.from(windowState.mascotKind)
-        NSLayoutConstraint.activate([
-            headerLogo.widthAnchor.constraint(equalToConstant: OverlayScale.s(isHorizontal ? 24 : 22)),
-            headerLogo.heightAnchor.constraint(equalToConstant: OverlayScale.s(isHorizontal ? 18 : 17)),
-        ])
+        // 顶部左侧 AGY 官方彩色 LOGO（缺失资源时兜底回退静态桌宠图标）
+        let headerLogo = makeHeaderBrandLogoView(isHorizontal: isHorizontal)
 
         // LOGO 右侧的历史切换按钮组（后退查看更早记录 / 前进回到更新记录，悬停提示对应快捷键，右侧常驻显示页码）
         let historyTotal = recentConversationIds.count
@@ -922,24 +951,19 @@ extension OverlayController {
         mainStack.addArrangedSubview(headerDivider)
         headerDivider.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        // 1.5. 来源端切换胶囊 Tab（竖向窗口横排置顶，横向窗口竖排置左），有新对话到达时自动切至对应端最新一条
+        // 1.5. 来源端切换胶囊 Tab（仅开启 >= 2 个端时显示；竖向横排置顶，横向竖排置左；仅开启 1 个端时隐藏并释放对应空间）
+        let showTabBar = shouldShowClientTabBar
+        let visibleTabs = enabledClientTabs
         let previousClientTab = lastRenderedClientTab
-        let tabSwitched = (previousClientTab != nil && previousClientTab != activeClientTab)
-        let clientTabBar = ClientTabBarView(
-            activeTab: activeClientTab,
-            previousTab: previousClientTab,
-            counts: clientTabCounts(),
-            unreadTabs: unreadTabs,
-            orientation: isHorizontal ? .vertical : .horizontal,
-            onSelect: { [weak self] tab in
-                self?.handleSelectClientTab(tab)
-            }
-        )
+        let tabSwitched = showTabBar
+            && previousClientTab != nil
+            && previousClientTab != activeClientTab
+            && visibleTabs.contains(previousClientTab!)
         lastRenderedClientTab = activeClientTab
 
         let hasUsageFooter = UsageQuotaLoader.isAvailable
         let tabBarHeight = OverlayScale.s(24)
-        let bodyTopInset: CGFloat = isHorizontal
+        let bodyTopInset: CGFloat = (isHorizontal || !showTabBar)
             ? (topPadding + headerHeight + mainSpacing + 1 + mainSpacing)
             : (topPadding + headerHeight + mainSpacing + 1 + mainSpacing + tabBarHeight + mainSpacing)
         let bodyBottomInset: CGFloat = isHorizontal
@@ -947,16 +971,29 @@ extension OverlayController {
             : (hasUsageFooter ? -(usageFooterHeight + OverlayScale.s(10)) : -OverlayScale.s(10))
         let leadingGap = OverlayScale.s(10)
 
-        if isHorizontal {
-            rootContainer.addSubview(clientTabBar)
-            NSLayoutConstraint.activate([
-                clientTabBar.topAnchor.constraint(equalTo: rootContainer.topAnchor, constant: bodyTopInset),
-                clientTabBar.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: bodyBottomInset),
-                clientTabBar.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: padH),
-            ])
-        } else {
-            mainStack.addArrangedSubview(clientTabBar)
-            clientTabBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        if showTabBar {
+            let clientTabBar = ClientTabBarView(
+                tabs: visibleTabs,
+                activeTab: activeClientTab,
+                previousTab: previousClientTab,
+                counts: clientTabCounts(),
+                unreadTabs: unreadTabs,
+                orientation: isHorizontal ? .vertical : .horizontal,
+                onSelect: { [weak self] tab in
+                    self?.handleSelectClientTab(tab)
+                }
+            )
+            if isHorizontal {
+                rootContainer.addSubview(clientTabBar)
+                NSLayoutConstraint.activate([
+                    clientTabBar.topAnchor.constraint(equalTo: rootContainer.topAnchor, constant: bodyTopInset),
+                    clientTabBar.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: bodyBottomInset),
+                    clientTabBar.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: padH),
+                ])
+            } else {
+                mainStack.addArrangedSubview(clientTabBar)
+                clientTabBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+            }
         }
 
         // 复用常驻内容容器（切换 Tab 时保留旧页同步执行双层交叉淡入淡出）
@@ -969,7 +1006,9 @@ extension OverlayController {
             host.wantsLayer = true
             host.layer?.masksToBounds = true
             rootContainer.addSubview(host)
-            let leadingInset: CGFloat = isHorizontal ? (padH + ClientTabBarView.verticalWidth + leadingGap) : padH
+            let leadingInset: CGFloat = (isHorizontal && showTabBar)
+                ? (padH + ClientTabBarView.verticalWidth + leadingGap)
+                : padH
             NSLayoutConstraint.activate([
                 host.topAnchor.constraint(equalTo: rootContainer.topAnchor, constant: bodyTopInset),
                 host.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: bodyBottomInset),
@@ -1227,7 +1266,8 @@ extension OverlayController {
             let maxVisible = windowState.compactMode ? 1 : 3
             let visibleItems = Array(suggestions.prefix(maxVisible))
             let cardCount = max(1, visibleItems.count)
-            let horizontalContentWidth = horizontalExpandedWidth - padH * 2 - ClientTabBarView.verticalWidth - leadingGap
+            let horizontalTabDeduction: CGFloat = showTabBar ? (ClientTabBarView.verticalWidth + leadingGap) : 0
+            let horizontalContentWidth = horizontalExpandedWidth - padH * 2 - horizontalTabDeduction
             let horizontalGapSpan = OverlayScale.s(6) * 2 + 1
             let horizontalCardWidth = (horizontalContentWidth - CGFloat(max(0, cardCount - 1)) * horizontalGapSpan) / CGFloat(cardCount)
             var firstHorizontalCard: SuggestionCardView? = nil

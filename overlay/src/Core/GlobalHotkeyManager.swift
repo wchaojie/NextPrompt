@@ -32,10 +32,10 @@ enum ShortcutActionKey: String, CaseIterable {
         L("common.shortcut.\(rawValue)")
     }
 
-    /// 默认规范快捷键字符串（与历史版本默认快捷键保持完全一致）
+    /// 默认规范快捷键字符串（默认统一仅拦截右侧 Command，避免干扰左侧系统快捷键）
     var defaultValue: String {
         switch self {
-        case .fillSuggestion: return "cmd"
+        case .fillSuggestion: return "rcmd"
         case .sendSuggestion: return "rcmd+ropt"
         case .tabApp: return "rcmd+a"
         case .tabCli: return "rcmd+c"
@@ -568,6 +568,8 @@ final class GlobalHotkeyManager {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private let onTrigger: (Action) -> Void
+    private var currentConfig: OverlayShortcutConfig = .defaults
+    private var enabledKeys: Set<ShortcutActionKey> = Set(ShortcutActionKey.allCases)
     private var rulesByKeyCode: [Int64: [CompiledRule]] = [:]
 
     /// 快捷键录制期间设为 true，临时放行全部按键避免误触发已绑定动作
@@ -583,10 +585,16 @@ final class GlobalHotkeyManager {
     /// 初始化全局快捷键管理器
     /// - Parameters:
     ///   - shortcuts: 初始快捷键配置
+    ///   - enabledKeys: 当前允许拦截的快捷键动作集合（隐藏的 Tab 快捷键不在集合中时直接放行给前台应用）
     ///   - onTrigger: 命中快捷键时的回调，传递解析后的热键动作
-    init(shortcuts: OverlayShortcutConfig = .defaults, onTrigger: @escaping (Action) -> Void) {
+    init(
+        shortcuts: OverlayShortcutConfig = .defaults,
+        enabledKeys: Set<ShortcutActionKey> = Set(ShortcutActionKey.allCases),
+        onTrigger: @escaping (Action) -> Void
+    ) {
         self.onTrigger = onTrigger
-        updateShortcuts(shortcuts)
+        self.enabledKeys = enabledKeys
+        updateShortcuts(shortcuts, enabledKeys: enabledKeys)
     }
 
     /// 析构时释放已创建的事件监听与 RunLoop 源
@@ -594,9 +602,29 @@ final class GlobalHotkeyManager {
         unregisterAll()
     }
 
-    /// 按最新快捷键配置重建运行时键码分桶表（在主线程调用，与主 RunLoop 事件回调无竞争）
-    /// - Parameter config: 最新快捷键配置
-    func updateShortcuts(_ config: OverlayShortcutConfig) {
+    /// 仅更新允许拦截的动作键集合并立即重建匹配规则（用于三端开关变更后立刻放行已隐藏的 Tab 快捷键）
+    /// - Parameter enabledKeys: 最新允许拦截的动作键集合
+    func updateEnabledKeys(_ enabledKeys: Set<ShortcutActionKey>) {
+        guard enabledKeys != self.enabledKeys else { return }
+        self.enabledKeys = enabledKeys
+        rebuildRules()
+    }
+
+    /// 按最新快捷键配置（及可选启用键集合）重建运行时键码分桶表（在主线程调用，与主 RunLoop 事件回调无竞争）
+    /// - Parameters:
+    ///   - config: 最新快捷键配置
+    ///   - enabledKeys: 可选的新允许拦截键集合；传 nil 时沿用当前集合
+    func updateShortcuts(_ config: OverlayShortcutConfig, enabledKeys: Set<ShortcutActionKey>? = nil) {
+        self.currentConfig = config
+        if let keys = enabledKeys {
+            self.enabledKeys = keys
+        }
+        rebuildRules()
+    }
+
+    /// 按当前配置与启用键集合重建键码分桶匹配表，未启用的动作绝不编译进规则表，避免吞掉前台应用按键
+    private func rebuildRules() {
+        let config = currentConfig
         var bucket: [Int64: [CompiledRule]] = [:]
 
         /// 向分桶表中追加单条匹配规则
@@ -606,12 +634,12 @@ final class GlobalHotkeyManager {
 
         // 数字建议填入与发送（1/2/3 对应键码 18/19/20）
         let slotCodes: [(Int, Int64)] = [(0, 18), (1, 19), (2, 20)]
-        if let fillBinding = config.binding(for: .fillSuggestion) {
+        if enabledKeys.contains(.fillSuggestion), let fillBinding = config.binding(for: .fillSuggestion) {
             for (idx, code) in slotCodes {
                 appendRule(keyCode: code, binding: fillBinding, action: .fillSuggestion(idx))
             }
         }
-        if let sendBinding = config.binding(for: .sendSuggestion) {
+        if enabledKeys.contains(.sendSuggestion), let sendBinding = config.binding(for: .sendSuggestion) {
             for (idx, code) in slotCodes {
                 appendRule(keyCode: code, binding: sendBinding, action: .sendSuggestion(idx))
             }
@@ -633,6 +661,7 @@ final class GlobalHotkeyManager {
             (.toggleCollapsed, .toggleCollapsed),
         ]
         for (key, action) in singleActions {
+            guard enabledKeys.contains(key) else { continue }
             if let binding = config.binding(for: key), let code = binding.keyCode {
                 appendRule(keyCode: code, binding: binding, action: action)
             }
