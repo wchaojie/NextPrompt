@@ -265,8 +265,14 @@ extension OverlayController {
 
             let timeLabel = makeUsageTimeLabel()
             let refreshBtn = makeUsageRefreshButton()
-            let geminiRow = makeQuotaRow(name: "Gemini", trailingViews: [timeLabel, refreshBtn])
-            usageDragBar.addSubview(geminiRow.row)
+            let geminiRow = makeQuotaRow(name: "Gemini", trailingViews: [timeLabel])
+            let footerRow = NSStackView(views: [geminiRow.container, refreshBtn])
+            footerRow.orientation = .horizontal
+            footerRow.distribution = .fill
+            footerRow.alignment = .centerY
+            footerRow.spacing = OverlayScale.s(6)
+            footerRow.translatesAutoresizingMaskIntoConstraints = false
+            usageDragBar.addSubview(footerRow)
 
             let padH = OverlayScale.s(12)
             NSLayoutConstraint.activate([
@@ -275,11 +281,12 @@ extension OverlayController {
                 usageDragBar.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor),
                 usageDragBar.heightAnchor.constraint(equalToConstant: compactUsageFooterHeight + OverlayScale.s(6)),
 
-                geminiRow.row.leadingAnchor.constraint(equalTo: usageDragBar.leadingAnchor, constant: padH),
-                geminiRow.row.trailingAnchor.constraint(equalTo: usageDragBar.trailingAnchor, constant: -padH),
-                geminiRow.row.bottomAnchor.constraint(equalTo: usageDragBar.bottomAnchor, constant: -OverlayScale.s(6)),
+                footerRow.leadingAnchor.constraint(equalTo: usageDragBar.leadingAnchor, constant: padH),
+                footerRow.trailingAnchor.constraint(equalTo: usageDragBar.trailingAnchor, constant: -padH),
+                footerRow.bottomAnchor.constraint(equalTo: usageDragBar.bottomAnchor, constant: -OverlayScale.s(6)),
             ])
 
+            self.usageRowContainer = geminiRow.container
             self.usageDotView = geminiRow.dot
             self.usageSummaryLabel = geminiRow.summary
             self.usageProgressSeparator = geminiRow.sep
@@ -294,18 +301,18 @@ extension OverlayController {
         }
     }
 
-    /// 构建单行配额视图（状态圆点 + 固定宽度模型名 + 5h/Week 文本 + 胶囊进度条 + 可选右侧附件）
+    /// 构建单行配额视图（状态圆点 + 固定宽度模型名 + 5h/Week 文本 + 胶囊进度条 + 可选右侧附件），并用整行悬停热区容器包裹
     /// - Parameters:
     ///   - name: 模型展示名（如 "Gemini" / "Claude"）
-    ///   - trailingViews: 右侧附加控件（如更新时间与刷新按钮）
+    ///   - trailingViews: 右侧附加控件（如重置倒计时标签）
     ///   - includeTrailingSpacer: 是否在进度条与右侧附件间填充弹性空白（横向单行双池模式传 false）
-    /// - Returns: 单行容器及需要动态刷新的子视图引用元组
+    /// - Returns: 整行悬停容器及需要动态刷新的子视图引用元组
     private func makeQuotaRow(
         name: String,
         trailingViews: [NSView],
         includeTrailingSpacer: Bool = true
     ) -> (
-        row: NSStackView,
+        container: HoverTooltipContainerView,
         dot: NSView,
         summary: NSTextField,
         sep: NSTextField,
@@ -384,7 +391,14 @@ extension OverlayController {
             row.addArrangedSubview(extra)
         }
         row.heightAnchor.constraint(equalToConstant: OverlayScale.s(18)).isActive = true
-        return (row, dot, summaryLabel, progressSep, progressTrack, progressFill, fillWidth)
+        let container = HoverTooltipContainerView(contentView: row)
+        if includeTrailingSpacer {
+            container.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        } else {
+            container.setContentHuggingPriority(.required, for: .horizontal)
+        }
+        return (container, dot, summaryLabel, progressSep, progressTrack, progressFill, fillWidth)
     }
 
     /// 创建底部用量区可拖拽容器（完整态与精简态共用，保留内部刷新/锁按钮独立点击并遵循位置锁定状态）
@@ -521,17 +535,17 @@ extension OverlayController {
         return btn
     }
 
-    /// 创建用量栏右侧重置倒计时标签（固定 usageTimeSlotWidth 左对齐列，便于与下方置顶按钮严格左对齐并支持悬停提示）
-    /// - Returns: 配置好等宽数字字体与悬停提示能力的文本视图
-    private func makeUsageTimeLabel() -> HoverTooltipLabelView {
-        let timeLabel = HoverTooltipLabelView(frame: .zero)
+    /// 创建用量栏右侧重置倒计时标签（固定 usageTimeSlotWidth 左对齐列，悬停提示统一由外层整行容器承载）
+    /// - Returns: 配置好等宽数字字体的静态文本标签
+    private func makeUsageTimeLabel() -> NSTextField {
+        let timeLabel = NSTextField(labelWithString: "")
         timeLabel.font = OverlayScale.monoDigitFont(ofSize: 9.5, weight: .regular)
         timeLabel.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.68)
         timeLabel.alignment = .left
+        timeLabel.lineBreakMode = .byClipping
         timeLabel.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             timeLabel.widthAnchor.constraint(equalToConstant: usageTimeSlotWidth),
-            timeLabel.heightAnchor.constraint(equalToConstant: OverlayScale.s(18)),
         ])
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         return timeLabel
@@ -556,6 +570,7 @@ extension OverlayController {
 
     /// 清空 Gemini 用量栏与公共时间/刷新控件的弱引用，避免视图重建后残留失效指针
     func clearGeminiUsageRefs() {
+        self.usageRowContainer = nil
         self.usageDotView = nil
         self.usageSummaryLabel = nil
         self.usageProgressSeparator = nil
@@ -568,6 +583,7 @@ extension OverlayController {
 
     /// 清空 Claude 用量栏视图引用，防止精简模式下误更新已卸载的子视图
     func clearClaudeUsageRefs() {
+        self.claudeUsageRowContainer = nil
         self.claudeUsageDotView = nil
         self.claudeUsageSummaryLabel = nil
         self.claudeUsageProgressSeparator = nil
@@ -979,7 +995,7 @@ extension OverlayController {
             rootContainer.addSubview(usageDragBar)
 
             let geminiRow: (
-                row: NSStackView,
+                container: HoverTooltipContainerView,
                 dot: NSView,
                 summary: NSTextField,
                 sep: NSTextField,
@@ -988,7 +1004,7 @@ extension OverlayController {
                 fillWidth: NSLayoutConstraint
             )
             let claudeRow: (
-                row: NSStackView,
+                container: HoverTooltipContainerView,
                 dot: NSView,
                 summary: NSTextField,
                 sep: NSTextField,
@@ -1001,8 +1017,6 @@ extension OverlayController {
                 // 横向布局底部采用单行双池横排额度栏：Gemini | Claude + 右侧刷新按钮
                 geminiRow = makeQuotaRow(name: "Gemini", trailingViews: [timeLabel], includeTrailingSpacer: false)
                 claudeRow = makeQuotaRow(name: "Claude", trailingViews: [claudeTimeLabel], includeTrailingSpacer: false)
-                geminiRow.row.setContentHuggingPriority(.required, for: .horizontal)
-                claudeRow.row.setContentHuggingPriority(.required, for: .horizontal)
 
                 let poolDivider = NSView()
                 poolDivider.wantsLayer = true
@@ -1016,11 +1030,11 @@ extension OverlayController {
                 let footerSpacer = NSView()
                 footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-                let footerRow = NSStackView(views: [geminiRow.row, poolDivider, claudeRow.row, footerSpacer, refreshBtn])
+                let footerRow = NSStackView(views: [geminiRow.container, poolDivider, claudeRow.container, footerSpacer, refreshBtn])
                 footerRow.orientation = .horizontal
                 footerRow.alignment = .centerY
                 footerRow.spacing = OverlayScale.s(6)
-                footerRow.setCustomSpacing(OverlayScale.s(14), after: geminiRow.row)
+                footerRow.setCustomSpacing(OverlayScale.s(14), after: geminiRow.container)
                 footerRow.setCustomSpacing(OverlayScale.s(14), after: poolDivider)
                 footerRow.translatesAutoresizingMaskIntoConstraints = false
                 usageDragBar.addSubview(footerRow)
@@ -1046,7 +1060,7 @@ extension OverlayController {
                 geminiRow = makeQuotaRow(name: "Gemini", trailingViews: [timeLabel])
                 claudeRow = makeQuotaRow(name: "Claude", trailingViews: [claudeTimeLabel])
 
-                let rowsStack = NSStackView(views: [geminiRow.row, claudeRow.row])
+                let rowsStack = NSStackView(views: [geminiRow.container, claudeRow.container])
                 rowsStack.orientation = .vertical
                 rowsStack.alignment = .leading
                 rowsStack.spacing = OverlayScale.s(4)
@@ -1077,11 +1091,12 @@ extension OverlayController {
                     footerRow.leadingAnchor.constraint(equalTo: usageDragBar.leadingAnchor, constant: padH),
                     footerRow.trailingAnchor.constraint(equalTo: usageDragBar.trailingAnchor, constant: -padH),
                     footerRow.bottomAnchor.constraint(equalTo: usageDragBar.bottomAnchor, constant: -OverlayScale.s(6)),
-                    geminiRow.row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
-                    claudeRow.row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
+                    geminiRow.container.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
+                    claudeRow.container.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
                 ])
             }
 
+            self.usageRowContainer = geminiRow.container
             self.usageDotView = geminiRow.dot
             self.usageSummaryLabel = geminiRow.summary
             self.usageProgressSeparator = geminiRow.sep
@@ -1089,6 +1104,7 @@ extension OverlayController {
             self.usageProgressFill = geminiRow.fill
             self.usageProgressFillWidth = geminiRow.fillWidth
 
+            self.claudeUsageRowContainer = claudeRow.container
             self.claudeUsageDotView = claudeRow.dot
             self.claudeUsageSummaryLabel = claudeRow.summary
             self.claudeUsageProgressSeparator = claudeRow.sep

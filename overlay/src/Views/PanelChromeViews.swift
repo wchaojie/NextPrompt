@@ -419,7 +419,7 @@ final class DraggableHeaderView: NSView {
             guard interceptNonButtonHits else { return hit }
             var cursor: NSView? = hit
             while let current = cursor, current !== self {
-                if current is NSButton || current is HoverTooltipLabelView {
+                if current is NSButton {
                     return current
                 }
                 cursor = current.superview
@@ -673,12 +673,11 @@ final class ClickableBannerView: NSView {
     }
 }
 
-/// 支持自定义悬停气泡且不阻塞父级拖拽条的轻量文本视图（用于底部配额重置倒计时）
-final class HoverTooltipLabelView: NSView {
-    private let label = NSTextField(labelWithString: "")
+/// 支持自定义悬停气泡且不阻塞父级拖拽条的整行内容容器（用于底部 Gemini / Claude 配额行整行悬停提示）
+final class HoverTooltipContainerView: NSView {
     private var tracking: NSTrackingArea?
 
-    /// 悬停时展示的完整提示文案（为空时不触发气泡）
+    /// 悬停时展示的完整额度说明文案（为空时不触发气泡）
     var tooltipText: String = "" {
         didSet {
             if tooltipText.isEmpty {
@@ -687,49 +686,29 @@ final class HoverTooltipLabelView: NSView {
         }
     }
 
-    /// 文本显示内容
-    var stringValue: String {
-        get { label.stringValue }
-        set { label.stringValue = newValue }
-    }
-
-    /// 文本字体
-    var font: NSFont? {
-        get { label.font }
-        set { label.font = newValue }
-    }
-
-    /// 文本颜色
-    var textColor: NSColor? {
-        get { label.textColor }
-        set { label.textColor = newValue }
-    }
-
-    /// 文本对齐方式
-    var alignment: NSTextAlignment {
-        get { label.alignment }
-        set { label.alignment = newValue }
-    }
-
-    /// 初始化支持悬停提示的文本视图
-    /// - Parameter frameRect: 初始区域
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        label.isEditable = false
-        label.isSelectable = false
-        label.lineBreakMode = .byClipping
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
+    /// 初始化整行悬停提示容器并内嵌内容视图
+    /// - Parameter contentView: 内部实际展示的布局视图
+    init(contentView: NSView) {
+        super.init(frame: .zero)
+        self.translatesAutoresizingMaskIntoConstraints = false
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(contentView)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            contentView.topAnchor.constraint(equalTo: topAnchor),
+            contentView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
     }
 
     /// 禁止从 storyboard 解码
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 销毁时清理可能残留的悬停气泡
+    deinit {
+        FloatingTooltipPresenter.shared.hide(for: self)
     }
 
     /// 从窗口移除时清理关联的悬停提示
@@ -741,7 +720,7 @@ final class HoverTooltipLabelView: NSView {
         }
     }
 
-    /// 更新悬停追踪区域
+    /// 更新悬停追踪区域（使用 activeAlways 以兼容非激活悬浮窗，且不依赖 hitTest，不干扰父级拖拽）
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let old = tracking {
@@ -757,19 +736,19 @@ final class HoverTooltipLabelView: NSView {
         tracking = area
     }
 
-    /// 鼠标移入时调度显示完整重置时间气泡
+    /// 鼠标移入整行内容区任意位置时调度显示完整额度与重置时间气泡
     override func mouseEntered(with event: NSEvent) {
         let tip = tooltipText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tip.isEmpty else { return }
         FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self)
     }
 
-    /// 鼠标移出时隐藏气泡
+    /// 鼠标移出整行内容区时隐藏气泡
     override func mouseExited(with event: NSEvent) {
         FloatingTooltipPresenter.shared.hide(for: self)
     }
 
-    /// 按下时收起气泡并透传事件给父级拖拽条，避免影响在时间文字区域拖动整窗
+    /// 按下时收起气泡并透传事件给父级拖拽条，避免影响拖拽整窗
     override func mouseDown(with event: NSEvent) {
         FloatingTooltipPresenter.shared.hide(for: self)
         super.mouseDown(with: event)

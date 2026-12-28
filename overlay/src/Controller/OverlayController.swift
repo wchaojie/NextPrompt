@@ -123,21 +123,23 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var quotaRefreshMinutes: Int = 5
     /// 是否正在后台刷新用量数据
     var isRefreshingUsage: Bool = false
-    /// 底部用量栏子视图弱引用（Gemini / Claude 两行就地刷新文本与状态，避免重绘卡片列表）
+    /// 底部用量栏子视图弱引用（Gemini / Claude 两行就地刷新文本、悬停热区与状态，避免重绘卡片列表）
+    weak var usageRowContainer: HoverTooltipContainerView?
     weak var usageDotView: NSView?
     weak var usageSummaryLabel: NSTextField?
     weak var usageProgressSeparator: NSTextField?
     weak var usageProgressTrack: NSView?
     weak var usageProgressFill: NSView?
     var usageProgressFillWidth: NSLayoutConstraint?
+    weak var claudeUsageRowContainer: HoverTooltipContainerView?
     weak var claudeUsageDotView: NSView?
     weak var claudeUsageSummaryLabel: NSTextField?
     weak var claudeUsageProgressSeparator: NSTextField?
     weak var claudeUsageProgressTrack: NSView?
     weak var claudeUsageProgressFill: NSView?
     var claudeUsageProgressFillWidth: NSLayoutConstraint?
-    weak var claudeUsageTimeLabel: HoverTooltipLabelView?
-    weak var usageTimeLabel: HoverTooltipLabelView?
+    weak var claudeUsageTimeLabel: NSTextField?
+    weak var usageTimeLabel: NSTextField?
     weak var usageRefreshButton: HoverIconButton?
     var termSignalSource: DispatchSourceSignal?
     var intSignalSource: DispatchSourceSignal?

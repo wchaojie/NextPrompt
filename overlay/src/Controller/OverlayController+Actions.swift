@@ -1481,6 +1481,7 @@ extension OverlayController {
         let claudeFull = (usageQuota?.claude5hPct ?? 0) >= 100 && (usageQuota?.claudeWeeklyPct ?? 0) >= 100
         applyResetLabel(
             timeLabel,
+            tooltipContainer: usageRowContainer,
             display: geminiReset,
             hasSnapshot: hasSnapshot,
             isFullQuota: geminiFull,
@@ -1490,6 +1491,7 @@ extension OverlayController {
         if let claudeTime = claudeUsageTimeLabel {
             applyResetLabel(
                 claudeTime,
+                tooltipContainer: claudeUsageRowContainer,
                 display: claudeReset,
                 hasSnapshot: hasSnapshot,
                 isFullQuota: claudeFull,
@@ -1502,16 +1504,18 @@ extension OverlayController {
         refreshBtn.isSpinning = isRefreshingUsage
     }
 
-    /// 同步单个配额行的重置倒计时短文本、悬停完整说明与颜色（无重置时间戳时按快照状态显示占位符）
+    /// 同步单个配额行的重置倒计时短文本、整行悬停完整说明与颜色（无重置时间戳时按快照状态显示占位符）
     /// - Parameters:
-    ///   - label: 目标时间视图
+    ///   - label: 目标时间文本标签
+    ///   - tooltipContainer: 承载整行悬停提示的容器视图
     ///   - display: 计算后的重置展示数据
     ///   - hasSnapshot: 是否已有可用配额快照（无快照时保持留空）
     ///   - isFullQuota: 当前池 5h 与周配额是否均处于满额（100%）
     ///   - isDark: 是否深色外观
     ///   - secondary: 次级中性色
     private func applyResetLabel(
-        _ label: HoverTooltipLabelView,
+        _ label: NSTextField,
+        tooltipContainer: HoverTooltipContainerView?,
         display: QuotaResetDisplay?,
         hasSnapshot: Bool,
         isFullQuota: Bool,
@@ -1520,17 +1524,17 @@ extension OverlayController {
     ) {
         if let resetDisplay = display {
             label.stringValue = resetDisplay.shortText
-            label.tooltipText = resetDisplay.tooltipText
+            tooltipContainer?.tooltipText = resetDisplay.tooltipText
             label.textColor = resetDisplay.isWeeklyExhausted
                 ? quotaLevelColor(pct: 0, isDark: isDark)
                 : secondary.withAlphaComponent(0.68)
         } else if hasSnapshot {
             label.stringValue = "--"
-            label.tooltipText = isFullQuota ? L("overlay.quota.fullNoCountdown") : L("overlay.quota.noCountdown")
+            tooltipContainer?.tooltipText = isFullQuota ? L("overlay.quota.fullNoCountdown") : L("overlay.quota.noCountdown")
             label.textColor = secondary.withAlphaComponent(0.55)
         } else {
             label.stringValue = ""
-            label.tooltipText = ""
+            tooltipContainer?.tooltipText = ""
             label.textColor = secondary.withAlphaComponent(0.68)
         }
     }
