@@ -16,6 +16,21 @@ const OUTPUT_HTML_PATH = path.join(OUTPUT_DIR, "panel.html");
 const MAX_BUNDLE_BYTES = 1024 * 1024;
 
 /**
+ * 读取插件 package.json 中的版本号，供前端构建期注入。
+ *
+ * @returns {string} 语义化版本号（如 0.2.0）
+ */
+function readProjectVersion() {
+  const pkgPath = path.join(projectRoot, "package.json");
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  const version = String(pkg?.version || "").trim();
+  if (!version) {
+    throw new Error(`package.json 缺少有效的 version 字段: ${pkgPath}`);
+  }
+  return version;
+}
+
+/**
  * 读取 locales/*.json 并仅裁剪提取前端所需的 common 与 ui 命名空间，控制单文件 HTML 体积。
  *
  * @returns {Record<string, { common: Record<string, string>, ui: Record<string, string> }>} 前端词条包映射
@@ -87,6 +102,7 @@ async function buildPanelHtml() {
   const htmlTemplate = readFileSync(HTML_TEMPLATE_PATH, "utf8");
   const cssContent = readFileSync(CSS_PATH, "utf8");
   const uiLocales = loadTrimmedUiLocales();
+  const appVersion = readProjectVersion();
 
   const [jsResult, cssResult] = await Promise.all([
     build({
@@ -103,6 +119,7 @@ async function buildPanelHtml() {
       define: {
         "process.env.NODE_ENV": '"production"',
         __UI_LOCALES__: JSON.stringify(uiLocales),
+        __APP_VERSION__: JSON.stringify(appVersion),
       },
     }),
     transform(cssContent, {

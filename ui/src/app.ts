@@ -16,6 +16,9 @@ import {
   translateSkipReason,
 } from "./i18n";
 
+/** 由构建脚本从 package.json 注入的当前插件版本号 */
+declare const __APP_VERSION__: string;
+
 /** 单条下一步提示词建议结构 */
 interface SuggestionItem {
   id: string;
@@ -264,8 +267,13 @@ const uiState = {
   pendingContentRender: false,
 };
 
+const APP_VERSION =
+  typeof __APP_VERSION__ === "string" && __APP_VERSION__.trim()
+    ? __APP_VERSION__.trim()
+    : "0.0.0";
+
 const app = new App(
-  { name: "next-prompt", version: "0.2.0" },
+  { name: "next-prompt", version: APP_VERSION },
   {},
   { autoResize: true },
 );

@@ -40,6 +40,31 @@ export const PANEL_RESOURCE_URI = 'ui://next-prompt/panel.html';
 export const PANEL_MIME_TYPE = 'text/html;profile=mcp-app';
 
 /**
+ * 从插件根目录的 package.json（回退 plugin.json）读取当前语义化版本号。
+ * 源码模式与单文件打包模式（dist/mcp-server.mjs）均位于插件根下一级目录，可直接复用。
+ * @param {string} pluginRoot 插件根目录绝对路径
+ * @returns {string} 插件版本号
+ */
+export function readPluginVersion(pluginRoot) {
+  for (const filename of ['package.json', 'plugin.json']) {
+    try {
+      const filePath = path.join(pluginRoot, filename);
+      if (!fs.existsSync(filePath)) {
+        continue;
+      }
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const version = String(parsed?.version || '').trim();
+      if (version) {
+        return version;
+      }
+    } catch {
+      // 尝试下一个清单文件
+    }
+  }
+  return '0.0.0';
+}
+
+/**
  * 从命令行参数中解析 `--data-dir=...` 或 `--data-dir <path>`。
  * @param {string[]} argv 命令行参数切片
  * @returns {string | undefined} 解析出的数据目录参数或 undefined
@@ -147,7 +172,7 @@ export function createNextPromptServer(options) {
 
   const server = new McpServer({
     name: 'next-prompt',
-    version: '0.2.0',
+    version: readPluginVersion(pluginRoot),
   });
 
   /**
