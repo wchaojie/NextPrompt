@@ -15,6 +15,31 @@ import {
 import { defaultCliAppDataDir } from './transcript.mjs';
 import { validateConversationId } from './storage.mjs';
 import { recordAttempt } from './usage-ledger.mjs';
+import { resolveLocale, t } from './i18n.mjs';
+
+/**
+ * 构造带结构化超时标记的错误对象，避免下游依赖特定语言文案判定超时。
+ * @param {string} message 本地化超时说明
+ * @returns {Error & { code: string }} 带 code='PREDICTOR_TIMEOUT' 的错误对象
+ */
+function createTimeoutError(message) {
+  const err = new Error(message);
+  err.code = 'PREDICTOR_TIMEOUT';
+  return err;
+}
+
+/**
+ * 判断错误对象是否表示预测或命名超时（兼容结构化错误码与多语言错误文本）。
+ * @param {unknown} err 捕获的异常对象
+ * @returns {boolean} 是超时错误返回 true
+ */
+function isTimeoutError(err) {
+  if (err && typeof err === 'object' && err.code === 'PREDICTOR_TIMEOUT') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return msg.includes('超时') || msg.includes('逾時') || /timed?\s*out/i.test(msg);
+}
 
 /** 需要从独立模型子进程环境中剥离的宿主运行态变量 */
 const STRIPPED_HOST_ENV_KEYS = [
@@ -73,7 +98,7 @@ export function findAgyBinary(explicitPath, env = process.env) {
     if (isExecutableFile(candidate)) {
       return candidate;
     }
-    throw new Error(`配置的 agy 可执行文件不可用：${explicitPath}`);
+    throw new Error(t('backend.predictor.agyBinUnavailable', { path: explicitPath }, { env }));
   }
 
   const candidates = [];
@@ -100,7 +125,7 @@ export function findAgyBinary(explicitPath, env = process.env) {
     }
   }
 
-  throw new Error('未找到 agy CLI 可执行文件，请确认已安装 agy 或在配置中指定 agyBin');
+  throw new Error(t('backend.predictor.agyNotFound', undefined, { env }));
 }
 
 /**
@@ -143,7 +168,7 @@ export function isUnrecognizedModelError(message) {
  */
 export function extractJsonObject(text) {
   if (typeof text !== 'string' || !text.trim()) {
-    throw new Error('模型返回为空，无法解析 JSON 对象');
+    throw new Error(t('backend.predictor.emptyOutput'));
   }
   let cleaned = text.trim();
   if (cleaned.startsWith('```')) {
@@ -204,7 +229,7 @@ export function extractJsonObject(text) {
   if (lastObj) {
     return lastObj;
   }
-  throw new Error('模型未返回合法 JSON 对象');
+  throw new Error(t('backend.predictor.invalidJson'));
 }
 
 /**
@@ -298,7 +323,7 @@ export function sanitizeSuggestions(rawPayload, maxCount = 3) {
     if (!prompt || prompt.length < 2) {
       continue;
     }
-    const tag = cleanFieldText(item.tag, 12) || '继续';
+    const tag = cleanFieldText(item.tag, 12) || t('backend.predictor.defaultTag');
     const reason = cleanFieldText(item.reason, 40);
 
     if (containsSensitiveLeak(prompt) || containsSensitiveLeak(tag) || containsSensitiveLeak(reason)) {
@@ -591,8 +616,9 @@ async function invokeAgyOnce(params) {
       env: _workerEnv(),
       timeoutMs: (timeoutSec + 5) * 1000,
     });
+    const locale = params.locale || resolveLocale(params.language || 'auto');
     if (proc.timedOut) {
-      throw new Error(`独立预测模型超时（>${timeoutSec}s）`);
+      throw createTimeoutError(t('backend.predictor.timeout', { seconds: timeoutSec }, { locale }));
     }
     const rawOut = String(proc.stdout || '').trim();
     const envelope = rawOut ? extractJsonObject(rawOut) : {};
@@ -605,7 +631,7 @@ async function invokeAgyOnce(params) {
     }
     if (proc.code !== 0 || envelope.status !== 'SUCCESS') {
       const errDetail = envelope.error || String(proc.stderr || '').trim().slice(0, 200) || `exit=${proc.code}`;
-      throw new Error(`独立预测模型失败：${errDetail}`);
+      throw new Error(t('backend.predictor.failed', { detail: errDetail }, { locale }));
     }
     const parsed = extractJsonObject(String(envelope.response || ''));
     const usage = (envelope.usage && typeof envelope.usage === 'object' && !Array.isArray(envelope.usage))
@@ -672,9 +698,10 @@ export async function predictTitleOnly(params) {
       const model = modelsToTry[i];
       usedModel = model;
       const remainingSec = Math.floor((deadline - Date.now()) / 1000);
+      const locale = resolveLocale(config.language);
       if (remainingSec < 5) {
         finalStatus = 'timeout';
-        throw lastError || new Error('标题命名超时：剩余时间预算不足');
+        throw lastError || createTimeoutError(t('backend.predictor.titleTimeout', undefined, { locale }));
       }
       try {
         const { parsed, ephemeralConversationId, usage } = await invokeAgyOnce({
@@ -684,6 +711,7 @@ export async function predictTitleOnly(params) {
           timeoutSeconds: remainingSec,
           excludeId: params.conversationId,
           runner: params.runner,
+          locale,
         });
         finalStatus = 'completed';
         finalUsage = usage;
@@ -697,7 +725,7 @@ export async function predictTitleOnly(params) {
       } catch (err) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('超时')) {
+        if (isTimeoutError(err)) {
           finalStatus = 'timeout';
         }
         const canFallback = i < modelsToTry.length - 1
@@ -708,7 +736,10 @@ export async function predictTitleOnly(params) {
         }
       }
     }
-    throw lastError || new Error('标题命名失败');
+    const fallbackLocale = resolveLocale(config.language);
+    throw lastError || new Error(
+      t('backend.predictor.failed', { detail: t('common.unknownError', undefined, { locale: fallbackLocale }) }, { locale: fallbackLocale }),
+    );
   } finally {
     attempt?.finish(finalStatus, finalUsage, usedModel);
   }
@@ -768,9 +799,10 @@ export async function predictSuggestions(params) {
       const model = modelsToTry[i];
       usedModel = model;
       const remainingSec = Math.floor((deadline - Date.now()) / 1000);
+      const locale = resolveLocale(config.language);
       if (remainingSec < 5) {
         finalStatus = 'timeout';
-        throw lastError || new Error('预测超时：剩余时间预算不足');
+        throw lastError || createTimeoutError(t('backend.predictor.timeout', { seconds: timeoutBudgetSec }, { locale }));
       }
       try {
         const { parsed, ephemeralConversationId, usage } = await invokeAgyOnce({
@@ -780,6 +812,7 @@ export async function predictSuggestions(params) {
           timeoutSeconds: remainingSec,
           excludeId: params.conversationId,
           runner: params.runner,
+          locale,
         });
         const suggestions = sanitizeSuggestions(parsed, Number(config.suggestionCount) || 3);
         const titleCandidate = (useCombined && parsed && typeof parsed.title === 'object' && !Array.isArray(parsed.title))
@@ -798,7 +831,7 @@ export async function predictSuggestions(params) {
       } catch (err) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('超时')) {
+        if (isTimeoutError(err)) {
           finalStatus = 'timeout';
         }
         const canFallback = i < modelsToTry.length - 1
@@ -810,7 +843,10 @@ export async function predictSuggestions(params) {
       }
     }
 
-    throw lastError || new Error('预测失败');
+    const fallbackLocale = resolveLocale(config.language);
+    throw lastError || new Error(
+      t('backend.predictor.failed', { detail: t('common.unknownError', undefined, { locale: fallbackLocale }) }, { locale: fallbackLocale }),
+    );
   } finally {
     attempt?.finish(finalStatus, finalUsage, usedModel);
   }

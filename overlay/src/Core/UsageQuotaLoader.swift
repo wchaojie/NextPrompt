@@ -40,7 +40,7 @@ struct UsageQuotaSnapshot: Equatable {
     /// 复用本地时区完整日期格式化器（例如：12/27 01:30）
     private static let fullResetDateFormatter: DateFormatter = {
         let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.locale = Locale.autoupdatingCurrent
         fmt.timeZone = .current
         fmt.dateFormat = "M/d HH:mm"
         return fmt
@@ -105,10 +105,10 @@ struct UsageQuotaSnapshot: Equatable {
         // 构建悬停多行提示（同时包含 5h 与周额度各自的完整重置日期时间）
         var tooltipLines: [String] = []
         if let d5 = reset5hAt {
-            tooltipLines.append(formatTooltipLine(label: "5h 额度", targetDate: d5, now: now, exhausted: (fiveHourPct ?? 1) <= 0))
+            tooltipLines.append(formatTooltipLine(label: L("overlay.quota.5hLabel"), targetDate: d5, now: now, exhausted: (fiveHourPct ?? 1) <= 0))
         }
         if let dw = resetWeeklyAt {
-            tooltipLines.append(formatTooltipLine(label: "1w 额度", targetDate: dw, now: now, exhausted: weeklyExhausted))
+            tooltipLines.append(formatTooltipLine(label: L("overlay.quota.1wLabel"), targetDate: dw, now: now, exhausted: weeklyExhausted))
         }
         let tooltipText = tooltipLines.joined(separator: "\n")
 
@@ -161,10 +161,10 @@ struct UsageQuotaSnapshot: Equatable {
     /// - Returns: 单行中文说明
     private static func formatTooltipLine(label: String, targetDate: Date, now: Date, exhausted: Bool) -> String {
         let formattedDate = fullResetDateFormatter.string(from: targetDate)
-        let prefix = exhausted ? "\(label)（已用尽）" : label
+        let prefix = exhausted ? L("overlay.quota.exhaustedSuffix", ["label": label]) : label
         let remainingSec = targetDate.timeIntervalSince(now)
         guard remainingSec > 0 else {
-            return "\(prefix)：\(formattedDate) 重置（等待刷新）"
+            return L("overlay.quota.resetWaiting", ["prefix": prefix, "date": formattedDate])
         }
         let totalMinutes = Int(ceil(remainingSec / 60.0))
         let days = totalMinutes / (24 * 60)
@@ -176,7 +176,7 @@ struct UsageQuotaSnapshot: Equatable {
         if hours > 0 { detailParts.append("\(hours)h") }
         if minutes > 0 { detailParts.append("\(minutes)m") }
         let detailText = detailParts.isEmpty ? "<1m" : detailParts.joined()
-        return "\(prefix)：\(formattedDate) 重置（\(detailText)）"
+        return L("overlay.quota.resetRemaining", ["prefix": prefix, "date": formattedDate, "remaining": detailText])
     }
 
     /// 生成单行简洁文案（例如：Gemini  5h 65% · 周 31%）
@@ -186,10 +186,10 @@ struct UsageQuotaSnapshot: Equatable {
             parts.append("5h \(h5)%")
         }
         if let wk = geminiWeeklyPct {
-            parts.append("周 \(wk)%")
+            parts.append("\(L("overlay.quota.weekShort")) \(wk)%")
         }
         if parts.isEmpty {
-            return "Gemini 暂无数据"
+            return L("overlay.quota.geminiNoData")
         }
         return "Gemini  " + parts.joined(separator: "  ·  ")
     }

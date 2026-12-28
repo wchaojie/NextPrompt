@@ -96,6 +96,7 @@ final class EmptyStateIconView: NSView {
 private final class ClientTabItemView: NSView {
     private let tab: ClientFilterTab
     private let titleLabel: NSTextField
+    private let countBadge: NSView
     private let countLabel: NSTextField
     private let updateDot: NSView
     private let isSelected: Bool
@@ -125,6 +126,7 @@ private final class ClientTabItemView: NSView {
         self.hasUpdate = hasUpdate
         self.onSelect = onSelect
         self.titleLabel = NSTextField(labelWithString: tab.label)
+        self.countBadge = NSView()
         self.countLabel = NSTextField(labelWithString: "\(count)")
         self.updateDot = NSView()
         super.init(frame: .zero)
@@ -137,9 +139,28 @@ private final class ClientTabItemView: NSView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        countLabel.font = OverlayScale.monoDigitFont(ofSize: 9.5, weight: .medium)
+        // 白色圆形数字徽章（单位数呈正圆，两位数自适应横向延展为胶囊）
+        let badgeHeight = OverlayScale.s(11.5)
+        let badgePadH = OverlayScale.s(2.5)
+        countBadge.translatesAutoresizingMaskIntoConstraints = false
+        countBadge.wantsLayer = true
+        countBadge.layer?.cornerRadius = badgeHeight / 2.0
+        countBadge.layer?.cornerCurve = .circular
+
+        countLabel.font = OverlayScale.monoDigitFont(ofSize: 8.0, weight: .semibold)
+        countLabel.alignment = .center
         countLabel.translatesAutoresizingMaskIntoConstraints = false
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countBadge.addSubview(countLabel)
+
+        NSLayoutConstraint.activate([
+            countBadge.heightAnchor.constraint(equalToConstant: badgeHeight),
+            countBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: badgeHeight),
+            countLabel.centerXAnchor.constraint(equalTo: countBadge.centerXAnchor),
+            countLabel.centerYAnchor.constraint(equalTo: countBadge.centerYAnchor),
+            countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: countBadge.leadingAnchor, constant: badgePadH),
+            countLabel.trailingAnchor.constraint(lessThanOrEqualTo: countBadge.trailingAnchor, constant: -badgePadH),
+        ])
 
         // 新更新圆点提示（基准 8pt 实心珊瑚红，随缩放等比调整）
         let dotSize = OverlayScale.s(8)
@@ -153,11 +174,11 @@ private final class ClientTabItemView: NSView {
             updateDot.heightAnchor.constraint(equalToConstant: dotSize),
         ])
 
-        let rowViews: [NSView] = hasUpdate ? [titleLabel, countLabel, updateDot] : [titleLabel, countLabel]
+        let rowViews: [NSView] = hasUpdate ? [titleLabel, countBadge, updateDot] : [titleLabel, countBadge]
         let row = NSStackView(views: rowViews)
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = OverlayScale.s(4)
+        row.spacing = OverlayScale.s(3.5)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
 
@@ -235,10 +256,13 @@ private final class ClientTabItemView: NSView {
     /// 刷新选中/悬停/空态配色（选中态背景由 ClientTabBarView 的滑动胶囊统一承载）
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = OverviewTheme.isDark(effectiveAppearance)
             if isSelected {
                 layer?.backgroundColor = NSColor.clear.cgColor
                 titleLabel.textColor = .white
-                countLabel.textColor = NSColor.white.withAlphaComponent(0.82)
+                countBadge.layer?.backgroundColor = NSColor.white.cgColor
+                countBadge.layer?.borderWidth = 0
+                countLabel.textColor = tab.activeColor
                 updateDot.layer?.borderWidth = 1.0
                 updateDot.layer?.borderColor = NSColor.white.withAlphaComponent(0.92).cgColor
                 alphaValue = 1.0
@@ -248,7 +272,19 @@ private final class ClientTabItemView: NSView {
                     : NSColor.clear.cgColor
                 let secondary = OverviewTheme.secondaryText(effectiveAppearance)
                 titleLabel.textColor = isHovered ? OverviewTheme.primaryText(effectiveAppearance) : secondary
-                countLabel.textColor = secondary.withAlphaComponent(hasItems ? 0.78 : 0.45)
+                // 无论明暗主题，数字徽章均采用白色圆形底，内部文字固定使用深灰墨色确保对比度
+                countBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(
+                    hasItems ? (dark ? 0.92 : 1.0) : (dark ? 0.72 : 0.85)
+                ).cgColor
+                countBadge.layer?.borderWidth = dark ? 0 : 0.5
+                countBadge.layer?.borderColor = NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.10).cgColor
+                if hasItems {
+                    countLabel.textColor = isHovered
+                        ? NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 1.0)
+                        : NSColor(srgbRed: 51.0 / 255.0, green: 65.0 / 255.0, blue: 85.0 / 255.0, alpha: 1.0)
+                } else {
+                    countLabel.textColor = NSColor(srgbRed: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 1.0)
+                }
                 updateDot.layer?.borderWidth = 0
                 alphaValue = (hasItems || isHovered || hasUpdate) ? 1.0 : 0.65
             }
@@ -1268,24 +1304,27 @@ final class HoverIconButton: NSButton {
     }
 }
 
-/// 圆形序号徽标视图：使用当前客户端同色系实心正圆（1 最深、2 更淡、3 最淡，无描边），并基于 CoreText 精确居中绘制数字
+/// 圆形序号徽标视图：未用态使用当前客户端同色系实心正圆与数字，已使用态切换为实心绿底白字对勾
 final class CircularBadgeView: NSView {
     private let text: String
     private let baseColor: NSColor
     private let index: Int
     private let diameter: CGFloat
+    private let showCheckmark: Bool
 
-    /// 初始化同色系渐变深浅的实心圆形序号徽标
+    /// 初始化圆形序号徽标（支持常规序号数字态与已使用绿底白字对勾态）
     /// - Parameters:
     ///   - text: 展示的数字文本（如 "1"、"2"、"3"）
     ///   - baseColor: 当前客户端主色（APP 蓝 / CLI 绿 / IDE 紫）
     ///   - index: 0 起始序号，用于递减圆底透明度形成视觉层级
     ///   - diameter: 圆形直径（pt）
-    init(text: String, baseColor: NSColor, index: Int, diameter: CGFloat = 16) {
+    ///   - showCheckmark: 为 true 时忽略数字与分阶透明度，渲染实心翡翠绿底与居中白色矢量对勾
+    init(text: String, baseColor: NSColor, index: Int, diameter: CGFloat = 16, showCheckmark: Bool = false) {
         self.text = text
         self.baseColor = baseColor
         self.index = index
         self.diameter = diameter
+        self.showCheckmark = showCheckmark
         super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
         self.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -1305,11 +1344,30 @@ final class CircularBadgeView: NSView {
         needsDisplay = true
     }
 
-    /// 绘制同色系分阶透明度实心正圆（无描边）与水平/垂直双轴严格视觉居中的数字
+    /// 绘制圆形徽标：已使用态绘制实心绿底与居中白色矢量对勾，其余绘制同色系分阶透明度正圆与居中数字
     /// - Parameter dirtyRect: 需要重绘的区域
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        if showCheckmark {
+            OverviewTheme.statusReady(effectiveAppearance).setFill()
+            NSBezierPath(ovalIn: bounds).fill()
+
+            // 使用矢量折线绘制居中白色对勾（AppKit 默认坐标系 Y 轴向上）
+            let w = bounds.width
+            let h = bounds.height
+            let checkPath = NSBezierPath()
+            checkPath.move(to: NSPoint(x: w * 0.28, y: h * 0.50))
+            checkPath.line(to: NSPoint(x: w * 0.44, y: h * 0.34))
+            checkPath.line(to: NSPoint(x: w * 0.73, y: h * 0.66))
+            checkPath.lineWidth = max(1.5, diameter * 0.125)
+            checkPath.lineCapStyle = .round
+            checkPath.lineJoinStyle = .round
+            NSColor.white.setStroke()
+            checkPath.stroke()
+            return
+        }
 
         let dark = OverviewTheme.isDark(effectiveAppearance)
         let alphas: [CGFloat] = dark ? [1.0, 0.54, 0.26] : [1.0, 0.44, 0.18]

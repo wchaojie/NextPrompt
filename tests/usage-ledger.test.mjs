@@ -37,10 +37,10 @@ test('usage-ledger 按天记录并按总计、模型与用途精确聚合', (t) 
   // 幂等验证：重复调用 finish 不重复写入
   a1.finish('failed', { total_tokens: 999 });
 
-  const a2 = recordAttempt(dataDir, { purpose: 'title_only', conversationId: cid, model: DEFAULT_TITLE_MODEL });
+  const a2 = recordAttempt(dataDir, { purpose: 'title_only', conversationId: cid, model: 'gemini-4-hydrogen-low' });
   a2.finish('completed', { input_tokens: 500, output_tokens: 60, total_tokens: 560 });
 
-  const a3 = recordAttempt(dataDir, { purpose: 'title_only', conversationId: cid, model: DEFAULT_TITLE_MODEL });
+  const a3 = recordAttempt(dataDir, { purpose: 'title_only', conversationId: cid, model: 'gemini-4-hydrogen-low' });
   a3.finish('failed', null);
 
   const report = usageReport(dataDir, 30);
@@ -55,7 +55,7 @@ test('usage-ledger 按天记录并按总计、模型与用途精确聚合', (t) 
   assert.equal(report.totals.unknown_usage_attempts, 1);
 
   assert.equal(report.by_model['agy:gemini-helium-low'].completed, 1);
-  assert.equal(report.by_model[`agy:${DEFAULT_TITLE_MODEL}`].attempts, 2);
+  assert.equal(report.by_model['agy:gemini-4-hydrogen-low'].attempts, 2);
   assert.equal(report.by_purpose.combined.total_tokens, 1380);
   assert.equal(report.by_purpose.title_only.failed, 1);
 });

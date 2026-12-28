@@ -55,6 +55,9 @@ final class InputInjector {
         if windows.isEmpty, let focusedWin = axElementAttribute(axApp, kAXFocusedWindowAttribute) {
             windows = [focusedWin]
         }
+        if windows.isEmpty, let mainWin = axElementAttribute(axApp, kAXMainWindowAttribute) {
+            windows = [mainWin]
+        }
         guard !windows.isEmpty else {
             return false
         }

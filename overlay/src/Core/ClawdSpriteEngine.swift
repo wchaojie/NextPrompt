@@ -13,24 +13,14 @@ enum MascotKind: String, CaseIterable {
     case dragon
     case whale
 
-    /// 菜单与悬停提示使用的简体中文名称
+    /// 菜单与悬停提示使用的本地化名称
     var displayName: String {
-        switch self {
-        case .clawd: return "火蟹（Clawd）"
-        case .cat: return "小紫猫（Cat）"
-        case .dragon: return "小白龙（Dragon）"
-        case .whale: return "小蓝鲸（Whale）"
-        }
+        L("overlay.mascot.\(rawValue).full")
     }
 
-    /// 简短中文名（用于悬停提示栏）
+    /// 简短本地化名称（用于悬停提示栏）
     var shortName: String {
-        switch self {
-        case .clawd: return "火蟹"
-        case .cat: return "小紫猫"
-        case .dragon: return "小白龙"
-        case .whale: return "小蓝鲸"
-        }
+        L("overlay.mascot.\(rawValue).short")
     }
 
     /// 是否属于猫/龙/鲸共享的耳朵/爪子/尾巴骨架
@@ -86,73 +76,73 @@ enum ClawdPoseCatalog {
     /// 供右键预览菜单使用的全量姿态列表（按分组排序，kinds 为空表示全部物种通用）
     static let entries: [ClawdPoseEntry] = [
         // 基础状态
-        ClawdPoseEntry(key: "idle", label: "待机（微动作）", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "walk", label: "散步 / 游动", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "write", label: "执笔写字", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "happy", label: "开心欢呼", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "pet", label: "摸头开心", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "sleep", label: "睡觉打盹（Zzz）", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "loaf", label: "揣手 / 浮水小憩", group: "基础", kinds: ["cat", "whale"]),
-        ClawdPoseEntry(key: "tilt", label: "歪头思考", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "squash", label: "压扁缓冲", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "flat", label: "摊平", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "dangle", label: "拖拽扑腾", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "jiggle", label: "原地抖动", group: "基础", kinds: []),
-        ClawdPoseEntry(key: "peek", label: "探头偷看", group: "基础", kinds: []),
+        ClawdPoseEntry(key: "idle", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "walk", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "write", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "happy", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "pet", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "sleep", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "loaf", groupKey: "basic", kinds: ["cat", "whale"]),
+        ClawdPoseEntry(key: "tilt", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "squash", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "flat", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "dangle", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "jiggle", groupKey: "basic", kinds: []),
+        ClawdPoseEntry(key: "peek", groupKey: "basic", kinds: []),
 
         // 物种招牌动作
-        ClawdPoseEntry(key: "onFire", label: "着火端咖啡", group: "招牌", kinds: ["clawd"]),
-        ClawdPoseEntry(key: "groom", label: "舔毛洗脸", group: "招牌", kinds: ["cat"]),
-        ClawdPoseEntry(key: "catStretch", label: "猫咪伸懒腰", group: "招牌", kinds: ["cat"]),
-        ClawdPoseEntry(key: "chaseDot", label: "追激光红点", group: "招牌", kinds: ["cat"]),
-        ClawdPoseEntry(key: "dragonFlame", label: "小龙喷火", group: "招牌", kinds: ["dragon"]),
-        ClawdPoseEntry(key: "whaleSpout", label: "蓝鲸喷水柱", group: "招牌", kinds: ["whale"]),
+        ClawdPoseEntry(key: "onFire", groupKey: "signature", kinds: ["clawd"]),
+        ClawdPoseEntry(key: "groom", groupKey: "signature", kinds: ["cat"]),
+        ClawdPoseEntry(key: "catStretch", groupKey: "signature", kinds: ["cat"]),
+        ClawdPoseEntry(key: "chaseDot", groupKey: "signature", kinds: ["cat"]),
+        ClawdPoseEntry(key: "dragonFlame", groupKey: "signature", kinds: ["dragon"]),
+        ClawdPoseEntry(key: "whaleSpout", groupKey: "signature", kinds: ["whale"]),
 
         // 情绪与互动
-        ClawdPoseEntry(key: "wow", label: "惊讶", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "angry", label: "生气", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "worry", label: "担心冒汗", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "sulk", label: "闷闷不乐", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "salute", label: "敬礼", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "wave", label: "挥手打招呼", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "chatGreet", label: "聊天问候", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "lookNod", label: "张望点头", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "gaze", label: "凝视远方", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "balance", label: "保持平衡", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "spinHop", label: "转身跳", group: "互动", kinds: []),
-        ClawdPoseEntry(key: "carry", label: "双手举起", group: "互动", kinds: []),
+        ClawdPoseEntry(key: "wow", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "angry", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "worry", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "sulk", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "salute", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "wave", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "chatGreet", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "lookNod", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "gaze", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "balance", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "spinHop", groupKey: "interact", kinds: []),
+        ClawdPoseEntry(key: "carry", groupKey: "interact", kinds: []),
 
         // 日常与彩蛋
-        ClawdPoseEntry(key: "yawnStretch", label: "打哈欠伸懒腰", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "yawn", label: "打哈欠", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "stretch", label: "伸懒腰", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "readAlong", label: "伴读", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "polish", label: "擦杯子", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "eat", label: "吃米饭", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "eatFish", label: "吃烤鱼", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "nightSip", label: "深夜喝热饮", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "feedCoffee", label: "喝咖啡", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "feedDonut", label: "吃甜甜圈", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "letter", label: "拆信件", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "plant", label: "种小植物", group: "日常", kinds: []),
-        ClawdPoseEntry(key: "butterfly", label: "看蓝蝴蝶", group: "日常", kinds: []),
+        ClawdPoseEntry(key: "yawnStretch", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "yawn", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "stretch", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "readAlong", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "polish", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "eat", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "eatFish", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "nightSip", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "feedCoffee", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "feedDonut", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "letter", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "plant", groupKey: "daily", kinds: []),
+        ClawdPoseEntry(key: "butterfly", groupKey: "daily", kinds: []),
 
         // 高表现彩蛋
-        ClawdPoseEntry(key: "siren", label: "红蓝警报灯", group: "彩蛋", kinds: []),
-        ClawdPoseEntry(key: "cheerSticks", label: "挥荧光棒", group: "彩蛋", kinds: []),
-        ClawdPoseEntry(key: "rickroll", label: "麦克风唱歌", group: "彩蛋", kinds: []),
+        ClawdPoseEntry(key: "siren", groupKey: "easter", kinds: []),
+        ClawdPoseEntry(key: "cheerSticks", groupKey: "easter", kinds: []),
+        ClawdPoseEntry(key: "rickroll", groupKey: "easter", kinds: []),
 
         // 斜杠命令动作
-        ClawdPoseEntry(key: "slashPlan", label: "/plan 蓝图规划", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashGoal", label: "/goal 头带冲刺", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashBoost", label: "/boost 护目镜冰晶", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashTeam", label: "/team 挥旗协作", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashBrowser", label: "/browser 墨镜冲浪", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashCompact", label: "/compact 压缩云朵", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashSchedule", label: "/schedule 沙漏计时", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashGrill", label: "/grill 聚光访谈", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashLearnBook", label: "/learn 翻书学习", group: "斜杠", kinds: []),
-        ClawdPoseEntry(key: "slashLearnBulb", label: "/learn 灵光灯泡", group: "斜杠", kinds: []),
+        ClawdPoseEntry(key: "slashPlan", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashGoal", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashBoost", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashTeam", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashBrowser", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashCompact", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashSchedule", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashGrill", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashLearnBook", groupKey: "slash", kinds: []),
+        ClawdPoseEntry(key: "slashLearnBulb", groupKey: "slash", kinds: []),
     ]
 
     /// 返回指定物种可用的全部姿态条目

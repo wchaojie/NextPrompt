@@ -19,7 +19,7 @@ extension OverlayController {
             return
         }
         ConfirmBubblePresenter.shared.show(
-            message: "清空 \(targetTab.label) 的 \(idsSnapshot.count) 条历史？",
+            message: L("overlay.confirm.clearTab", ["tab": targetTab.label, "count": "\(idsSnapshot.count)"]),
             anchor: anchor,
             onConfirm: { [weak self] in
                 self?.performClearHistory(targetTab: targetTab, idsToRemove: idsSnapshot)
@@ -87,7 +87,7 @@ extension OverlayController {
                 }
             } catch {
                 try? FileManager.default.removeItem(at: tmpURL)
-                showToast("清空 \(tabLabel) 历史记录失败", showPermissionAction: false)
+                showToast(L("overlay.toast.clearTabFailed", ["tab": tabLabel]), showPermissionAction: false)
                 return
             }
         }
@@ -114,7 +114,7 @@ extension OverlayController {
         let nextCount = remainingLatest?.suggestions?.count ?? 0
         lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
         lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
-        showToast("已清空 \(tabLabel) 的 \(resolvedIds.count) 条历史", showPermissionAction: false)
+        showToast(L("overlay.toast.clearTabDone", ["tab": tabLabel, "count": "\(resolvedIds.count)"]), showPermissionAction: false)
     }
 
     /// 点击某条会话标题右侧的删除按钮，弹出二次确认气泡
@@ -130,14 +130,14 @@ extension OverlayController {
         let rawTitle = allHistorySummaries.first(where: { $0.conversationId == cid })?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let shortTitle: String
         if rawTitle.isEmpty {
-            shortTitle = "该会话"
+            shortTitle = L("overlay.confirm.thisConversation")
         } else if rawTitle.count > 12 {
-            shortTitle = "「\(rawTitle.prefix(12))…」"
+            shortTitle = I18n.shared.usesCjkPunctuation ? "「\(rawTitle.prefix(12))…」" : "\"\(rawTitle.prefix(12))…\""
         } else {
-            shortTitle = "「\(rawTitle)」"
+            shortTitle = I18n.shared.usesCjkPunctuation ? "「\(rawTitle)」" : "\"\(rawTitle)\""
         }
         ConfirmBubblePresenter.shared.show(
-            message: "删除\(shortTitle)的历史？",
+            message: L("overlay.confirm.deleteOne", ["title": shortTitle]),
             anchor: sender,
             onConfirm: { [weak self] in
                 self?.performDeleteSingleHistory(conversationId: cid)
@@ -190,7 +190,7 @@ extension OverlayController {
                 }
             } catch {
                 try? FileManager.default.removeItem(at: tmpURL)
-                showToast("删除该条历史失败", showPermissionAction: false)
+                showToast(L("overlay.toast.deleteOneFailed"), showPermissionAction: false)
                 return
             }
         }
@@ -224,7 +224,7 @@ extension OverlayController {
         let nextCount = remainingLatest?.suggestions?.count ?? 0
         lastObservedGlobalLatestKey = "\(remainingLatest?.conversationId ?? "none")|\(remainingLatest?.status ?? "idle")|\(Int(remainingLatest?.updatedAt ?? 0))|\(nextCount)"
         lastObservedStatusKey = "\(remainingLatest?.conversationId ?? "none")|\(nextVisual.rawValue)|\(nextVisual == .ready ? Int(remainingLatest?.updatedAt ?? 0) : 0)|\(nextCount)"
-        showToast("已删除该条历史", showPermissionAction: false)
+        showToast(L("overlay.toast.deleteOneDone"), showPermissionAction: false)
     }
 
     /// 后退一步：切换到更早的一条历史会话记录
@@ -257,7 +257,7 @@ extension OverlayController {
         refreshData(forceRender: true)
     }
 
-    /// 点击多条标题列表中的某一条会话：APP 端立即同时切换浮窗并激活 APP 内对应会话；其他端未选中切换、已选中聚焦来源应用
+    /// 点击多条标题列表中的某一条会话：APP 端立即切换浮窗并激活 APP 内对应会话；IDE 端立即切换浮窗并聚焦 Antigravity IDE；CLI 端未选中切换、已选中聚焦来源终端
     /// - Parameter conversationId: 被点击的会话 ID
     func handleSelectHistoryConversation(_ conversationId: String) {
         ConfirmBubblePresenter.shared.hide()
@@ -267,6 +267,7 @@ extension OverlayController {
         let wasAlreadySelected = (targetIndex == currentHistoryIndex)
         let targetTitle = allHistorySummaries.first(where: { $0.conversationId == conversationId })?.title
         let isAppTab = (activeClientTab == .app)
+        let isIdeTab = (activeClientTab == .ide)
 
         if !wasAlreadySelected {
             toastTimer?.invalidate()
@@ -288,7 +289,7 @@ extension OverlayController {
             suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
             lastObservedAppWindowTitle = nil
             activateAntigravityConversation(conversationId: conversationId, title: targetTitle)
-        } else if wasAlreadySelected {
+        } else if isIdeTab || wasAlreadySelected {
             performFocusAntigravity()
         }
     }
@@ -300,31 +301,74 @@ extension OverlayController {
     private func activateAntigravityConversation(conversationId: String, title: String?) {
         let focusRes = focusAntigravityDesktop()
         guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
-            showToast("未找到运行中的 Antigravity 桌面端", showPermissionAction: false)
+            showToast(L("overlay.toast.desktopNotFound"), showPermissionAction: false)
             return
         }
         guard InputInjector.isAccessibilityTrusted(prompt: false) else {
-            showToast("已聚焦 Antigravity（开启辅助功能可自动切会话）", showPermissionAction: true)
+            showToast(L("overlay.toast.focusedNeedAuth"), showPermissionAction: true)
             return
         }
 
         let targetCid = conversationId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let targetTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let delay: TimeInterval = focusRes.switchedFromOtherApp ? 0.14 : 0.02
+        let initialDelay: TimeInterval = focusRes.switchedFromOtherApp ? 0.14 : 0.02
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
-            let pressed = Self.pressConversationLinkInAntigravity(
-                pid: desktopPid,
-                conversationId: targetCid,
-                title: targetTitle
-            )
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + initialDelay) { [weak self] in
+            // 首次为 Electron 进程解锁 AXManualAccessibility 或跨桌面切换时，AX 树可能延迟就绪，最多重试 3 次
+            var pressed = false
+            for attempt in 0..<3 {
+                if Self.pressConversationLinkInAntigravity(
+                    pid: desktopPid,
+                    conversationId: targetCid,
+                    title: targetTitle
+                ) {
+                    pressed = true
+                    break
+                }
+                if attempt < 2 {
+                    Thread.sleep(forTimeInterval: attempt == 0 ? 0.12 : 0.22)
+                }
+            }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if !pressed {
-                    self.showToast("已聚焦 APP（未在侧栏找到该会话，可能已折叠）", showPermissionAction: false)
+                    self.showToast(L("overlay.toast.focusedNotFoundInSidebar"), showPermissionAction: false)
                 }
             }
         }
+    }
+
+    /// 收集指定应用的候选 AX 窗口列表（依次合并 FocusedWindow、MainWindow 与 Windows 并去重），
+    /// 避免多桌面 / 全屏 Space 状态下 kAXWindowsAttribute 返回空数组导致漏检。
+    /// - Parameter axApp: 目标应用的 AXUIElement
+    /// - Returns: 去重后的窗口列表
+    private static func collectApplicationWindows(_ axApp: AXUIElement) -> [AXUIElement] {
+        var result: [AXUIElement] = []
+
+        /// 向候选列表追加未重复的 AX 窗口引用
+        func appendUnique(_ win: AXUIElement) {
+            if !result.contains(where: { CFEqual($0, win) }) {
+                result.append(win)
+            }
+        }
+
+        for singleKey in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, singleKey, &ref) == .success,
+               let raw = ref,
+               CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                appendUnique(raw as! AXUIElement)
+            }
+        }
+
+        var winsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+           let wins = winsRef as? [AXUIElement] {
+            for win in wins {
+                appendUnique(win)
+            }
+        }
+        return result
     }
 
     /// 在 Antigravity 主窗口 AX 树中查找并按下目标会话对应的 AXLink（优先匹配 AXURL 中 /c/<id>，兜底精确匹配标题）
@@ -339,10 +383,11 @@ extension OverlayController {
         title: String
     ) -> Bool {
         let axApp = AXUIElementCreateApplication(pid)
-        var winsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-              let wins = winsRef as? [AXUIElement],
-              !wins.isEmpty else {
+        // 解锁 Electron/Chromium 渲染进程的辅助功能树，确保侧栏 AXLink 节点可见
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        let wins = collectApplicationWindows(axApp)
+        guard !wins.isEmpty else {
             return false
         }
 
@@ -350,8 +395,8 @@ extension OverlayController {
         var exactUrlMatch: AXUIElement? = nil
         var exactTitleMatch: AXUIElement? = nil
         var visited = 0
-        let maxNodes = 4000
-        let maxDepth = 40
+        let maxNodes = 8000
+        let maxDepth = 50
 
         /// 递归遍历 AX 树寻找匹配的会话链接节点
         func walk(_ element: AXUIElement, depth: Int) {
@@ -382,11 +427,14 @@ extension OverlayController {
                     }
                 }
                 if exactTitleMatch == nil && !title.isEmpty {
-                    var descRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descRef) == .success,
-                       let desc = (descRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       desc == title {
-                        exactTitleMatch = element
+                    for textKey in [kAXDescriptionAttribute as CFString, kAXTitleAttribute as CFString] {
+                        var textRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(element, textKey, &textRef) == .success,
+                           let text = (textRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           text == title {
+                            exactTitleMatch = element
+                            break
+                        }
                     }
                 }
             }
@@ -417,10 +465,12 @@ extension OverlayController {
         return AXUIElementPerformAction(targetLink, kAXPressAction as CFString) == .success
     }
 
-    /// 通用跨屏聚焦辅助方法：取消隐藏、激活指定运行应用，并在有辅助功能权限时恢复最小化窗口并抬升到最前
-    /// - Parameter target: 目标运行应用实例
+    /// 通用跨屏聚焦辅助方法：取消隐藏、激活指定运行应用，并在有辅助功能权限时按可选窗口标题关键词优先恢复并抬升目标窗口
+    /// - Parameters:
+    ///   - target: 目标运行应用实例
+    ///   - preferredWindowTitleToken: 可选优先匹配的窗口标题关键词（例如 IDE 项目的目录名）
     /// - Returns: switchedFromOtherApp 表示是否从其他应用切换过来
-    private func activateRunningApp(_ target: NSRunningApplication) -> Bool {
+    private func activateRunningApp(_ target: NSRunningApplication, preferredWindowTitleToken: String? = nil) -> Bool {
         let wasAlreadyFrontmost = (NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier)
         if target.isHidden {
             target.unhide()
@@ -433,24 +483,41 @@ extension OverlayController {
 
         if InputInjector.isAccessibilityTrusted(prompt: false) {
             let axApp = AXUIElementCreateApplication(target.processIdentifier)
-            var value: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
-            if err == .success, let windows = value as? [AXUIElement], !windows.isEmpty {
+            let windows = Self.collectApplicationWindows(axApp)
+            if !windows.isEmpty {
+                let token = preferredWindowTitleToken?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                var exactTitleWin: AXUIElement? = nil
+                var containsTitleWin: AXUIElement? = nil
                 var visibleWin: AXUIElement? = nil
                 var firstMinimized: AXUIElement? = nil
                 for win in windows {
                     var minRef: CFTypeRef?
                     let isMinimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success)
                         && ((minRef as? Bool) == true)
+                    if !token.isEmpty {
+                        var titleRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success,
+                           let rawTitle = (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           !rawTitle.isEmpty {
+                            if rawTitle == token && exactTitleWin == nil {
+                                exactTitleWin = win
+                            } else if rawTitle.contains(token) && containsTitleWin == nil {
+                                containsTitleWin = win
+                            }
+                        }
+                    }
                     if isMinimized {
                         if firstMinimized == nil { firstMinimized = win }
                     } else if visibleWin == nil {
                         visibleWin = win
                     }
                 }
-                let targetWin = visibleWin ?? firstMinimized
+                let targetWin = exactTitleWin ?? containsTitleWin ?? visibleWin ?? firstMinimized
                 if let win = targetWin {
-                    if visibleWin == nil {
+                    var minRef: CFTypeRef?
+                    let isTargetMinimized = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success)
+                        && ((minRef as? Bool) == true)
+                    if isTargetMinimized {
                         AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
                     }
                     AXUIElementPerformAction(win, kAXRaiseAction as CFString)
@@ -470,6 +537,25 @@ extension OverlayController {
         }
         isAntigravityActive = true
         let switched = activateRunningApp(target)
+        return (true, switched)
+    }
+
+    /// 跨显示器将 Antigravity IDE 拉到前台并聚焦（多工作区窗口时按会话 cwd 目录名优先抬升对应窗口）
+    /// - Parameter preferredCwd: 当前 IDE 会话记录的工作区路径
+    /// - Returns: activated 表示是否找到并执行激活；switchedFromOtherApp 表示是否从其他应用切换过来
+    @discardableResult
+    func focusAntigravityIde(preferredCwd: String? = nil) -> (activated: Bool, switchedFromOtherApp: Bool) {
+        guard let target = findRunningAntigravityIdeApp() else {
+            return (false, false)
+        }
+        let dirToken: String?
+        if let rawCwd = preferredCwd?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCwd.isEmpty {
+            let last = URL(fileURLWithPath: rawCwd).lastPathComponent
+            dirToken = (last.isEmpty || last == "/") ? nil : last
+        } else {
+            dirToken = nil
+        }
+        let switched = activateRunningApp(target, preferredWindowTitleToken: dirToken)
         return (true, switched)
     }
 
@@ -524,6 +610,45 @@ extension OverlayController {
         waitAndFill()
     }
 
+    /// 计算单条建议在所属会话轮次下的唯一指纹（包含会话 ID、轮次时间戳、条目 ID 与正文，新一轮重新生成自动复位）
+    /// - Parameters:
+    ///   - item: 目标建议条目
+    ///   - thread: 所属会话状态
+    /// - Returns: 唯一指纹字符串；缺少会话上下文时返回 nil
+    func suggestionUsageKey(for item: SuggestionItem, in thread: ThreadState?) -> String? {
+        guard let thread = thread else { return nil }
+        return "\(thread.conversationId)|\(Int(thread.updatedAt ?? 0))|\(item.id)|\(item.prompt)"
+    }
+
+    /// 判断指定建议在当前会话轮次中是否已被点击填充、复制或发送
+    /// - Parameters:
+    ///   - item: 目标建议条目
+    ///   - thread: 所属会话状态
+    /// - Returns: 已被使用返回 true
+    func isSuggestionUsed(_ item: SuggestionItem, in thread: ThreadState?) -> Bool {
+        guard let key = suggestionUsageKey(for: item, in: thread) else { return false }
+        return usedSuggestionKeys.contains(key)
+    }
+
+    /// 标记指定建议已使用并按 FIFO 控制缓存上限，返回是否为首次标记
+    /// - Parameters:
+    ///   - item: 目标建议条目
+    ///   - thread: 所属会话状态
+    /// - Returns: 本次新增标记返回 true，已存在返回 false
+    @discardableResult
+    func markSuggestionUsed(_ item: SuggestionItem, in thread: ThreadState?) -> Bool {
+        guard let key = suggestionUsageKey(for: item, in: thread) else { return false }
+        let inserted = usedSuggestionKeys.insert(key).inserted
+        if inserted {
+            usedSuggestionOrder.append(key)
+            while usedSuggestionOrder.count > maxUsedSuggestionHistory {
+                let evicted = usedSuggestionOrder.removeFirst()
+                usedSuggestionKeys.remove(evicted)
+            }
+        }
+        return inserted
+    }
+
     /// 执行一键填充或填充并直接发送：先自动聚焦 Antigravity 桌面端，跨屏切换后短等焦点稳定再粘贴
     /// - Parameters:
     ///   - item: 目标建议条目
@@ -531,19 +656,25 @@ extension OverlayController {
     func performFill(_ item: SuggestionItem, autoSend: Bool) {
         let trimmed = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if unreadTabs.remove(activeClientTab) != nil {
+        let clearedUnread = (unreadTabs.remove(activeClientTab) != nil)
+        let markedUsed = markSuggestionUsed(item, in: currentThread)
+        if clearedUnread || markedUsed {
             lastDataSignature = ""
+            if markedUsed {
+                rebuildUI()
+            }
         }
 
         // 若未授权辅助功能，直接交由 InputInjector 降级复制到剪贴板，不强行切换焦点
         guard InputInjector.isAccessibilityTrusted(prompt: false) else {
             lastAccessibilityTrusted = false
             InputInjector.copyToPasteboard(trimmed)
-            showToast("已复制（需开启辅助功能权限）", targetItemId: item.id, showPermissionAction: true)
+            showToast(L("overlay.toast.copiedNeedAuth"), targetItemId: item.id, showPermissionAction: true)
             return
         }
 
         let isCliSession = (currentThread?.client?.lowercased() == "cli")
+        let isIdeSession = (currentThread?.client?.lowercased() == "ide") || (activeClientTab == .ide && !isCliSession)
         /// 执行实际粘贴并按结果更新提示（发送后保持悬浮窗展开常驻，不自动折叠隐藏）
         let executePaste: () -> Void = { [weak self] in
             guard let self = self else { return }
@@ -554,12 +685,12 @@ extension OverlayController {
             )
             switch res {
             case .filled:
-                self.showToast("已填充到输入框", targetItemId: item.id, showPermissionAction: false)
+                self.showToast(L("overlay.toast.filled"), targetItemId: item.id, showPermissionAction: false)
             case .filledAndSent:
-                self.showToast("已填充并发送", targetItemId: item.id, showPermissionAction: false)
+                self.showToast(L("overlay.toast.filledAndSent"), targetItemId: item.id, showPermissionAction: false)
             case .copiedFallback:
                 self.lastAccessibilityTrusted = false
-                self.showToast("已复制（需开启辅助功能权限）", targetItemId: item.id, showPermissionAction: true)
+                self.showToast(L("overlay.toast.copiedNeedAuth"), targetItemId: item.id, showPermissionAction: true)
             case .empty:
                 break
             }
@@ -571,26 +702,41 @@ extension OverlayController {
             return
         }
 
-        let focusRes = focusAntigravityDesktop()
-        guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
-            InputInjector.copyToPasteboard(trimmed)
-            showToast("已复制（未找到运行中的 Antigravity）", targetItemId: item.id, showPermissionAction: false)
-            return
+        let targetPid: pid_t
+        let switchedFromOtherApp: Bool
+        if isIdeSession {
+            let focusRes = focusAntigravityIde(preferredCwd: currentThread?.cwd)
+            guard focusRes.activated, let idePid = findRunningAntigravityIdeApp()?.processIdentifier else {
+                InputInjector.copyToPasteboard(trimmed)
+                showToast(L("overlay.toast.copiedIdeNotFound"), targetItemId: item.id, showPermissionAction: false)
+                return
+            }
+            targetPid = idePid
+            switchedFromOtherApp = focusRes.switchedFromOtherApp
+        } else {
+            let focusRes = focusAntigravityDesktop()
+            guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
+                InputInjector.copyToPasteboard(trimmed)
+                showToast(L("overlay.toast.copiedDesktopNotFound"), targetItemId: item.id, showPermissionAction: false)
+                return
+            }
+            targetPid = desktopPid
+            switchedFromOtherApp = focusRes.switchedFromOtherApp
         }
 
-        /// 在桌面端窗口激活后先确保焦点落入真实输入框，再清空并粘贴，避免 Cmd+A 误选上方聊天记录
+        /// 在目标应用窗口激活后先确保焦点落入真实输入框，再清空并粘贴，避免 Cmd+A 误选上方聊天记录
         let focusInputAndPaste: () -> Void = { [weak self] in
             guard let self = self else { return }
-            guard InputInjector.focusPromptInput(pid: desktopPid) else {
+            guard InputInjector.focusPromptInput(pid: targetPid) else {
                 InputInjector.copyToPasteboard(trimmed)
-                self.showToast("已复制（未定位到输入框，请先点击输入框）", targetItemId: item.id, showPermissionAction: false)
+                self.showToast(L("overlay.toast.copiedInputNotFound"), targetItemId: item.id, showPermissionAction: false)
                 return
             }
             // 等待 Electron 渲染进程完成焦点切换后再派发 Cmd+A / Cmd+V
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: executePaste)
         }
 
-        if focusRes.switchedFromOtherApp {
+        if switchedFromOtherApp {
             // 从其他屏幕的应用切回时留出 180ms，确保窗口激活稳定后再定位输入框
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: focusInputAndPaste)
         } else {
@@ -601,30 +747,41 @@ extension OverlayController {
     /// 仅将建议文本复制到剪贴板并展示反馈，保持悬浮窗展开不自动收起
     /// - Parameter item: 目标建议条目
     func performCopy(_ item: SuggestionItem) {
+        markSuggestionUsed(item, in: currentThread)
         unreadTabs.remove(activeClientTab)
         InputInjector.copyToPasteboard(item.prompt)
-        showToast("已复制到剪贴板", targetItemId: item.id, showPermissionAction: false)
+        showToast(L("overlay.toast.copied"), targetItemId: item.id, showPermissionAction: false)
     }
 
-    /// 点击标题行时聚焦对应来源应用：桌面端聚焦 Antigravity，CLI 会话聚焦记录的来源终端
+    /// 点击标题行时聚焦对应来源应用：桌面端聚焦 Antigravity，IDE 会话聚焦 Antigravity IDE，CLI 会话聚焦记录的来源终端
     func performFocusAntigravity() {
-        if currentThread?.client?.lowercased() == "cli" {
+        let clientKind = currentThread?.client?.lowercased() ?? ""
+        if clientKind == "cli" {
             let bid = currentThread?.sourceAppBundleId
             let name = currentThread?.sourceAppName
-            let displayName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "来源终端"
+            let displayName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? L("overlay.tip.sourceTerminal")
             guard let target = findRunningTerminalApp(bundleId: bid, appName: name) else {
-                showToast("未找到运行中的 \(displayName)", showPermissionAction: false)
+                showToast(L("overlay.toast.terminalNotFound", ["name": displayName]), showPermissionAction: false)
                 return
             }
             _ = activateRunningApp(target)
-            showToast("已聚焦 \(displayName)", showPermissionAction: false)
+            showToast(L("overlay.toast.focusedTerminal", ["name": displayName]), showPermissionAction: false)
+            return
+        }
+        if clientKind == "ide" || activeClientTab == .ide {
+            let res = focusAntigravityIde(preferredCwd: currentThread?.cwd)
+            if res.activated {
+                showToast(L("overlay.toast.focusedIde"), showPermissionAction: false)
+            } else {
+                showToast(L("overlay.toast.ideNotFound"), showPermissionAction: false)
+            }
             return
         }
         let res = focusAntigravityDesktop()
         if res.activated {
-            showToast("已聚焦 Antigravity 桌面端", showPermissionAction: false)
+            showToast(L("overlay.toast.focusedDesktop"), showPermissionAction: false)
         } else {
-            showToast("未找到运行中的 Antigravity 桌面端", showPermissionAction: false)
+            showToast(L("overlay.toast.desktopNotFound"), showPermissionAction: false)
         }
     }
 
@@ -632,11 +789,11 @@ extension OverlayController {
     /// - Returns: 分组清晰的原生 NSMenu
     func buildPetContextMenu() -> NSMenu {
         let currentKind = MascotKind.from(windowState.mascotKind)
-        let menu = NSMenu(title: "桌宠菜单")
+        let menu = NSMenu(title: L("overlay.menu.petTitle"))
 
         // 1. 切换桌宠子菜单（火蟹 / 小紫猫 / 小白龙 / 小蓝鲸）
-        let switchItem = NSMenuItem(title: "切换桌宠（\(currentKind.shortName)）", action: nil, keyEquivalent: "")
-        let switchSubmenu = NSMenu(title: "切换桌宠")
+        let switchItem = NSMenuItem(title: L("overlay.menu.switchPet", ["name": currentKind.shortName]), action: nil, keyEquivalent: "")
+        let switchSubmenu = NSMenu(title: L("overlay.menu.switchPetSub"))
         for kind in MascotKind.allCases {
             let item = NSMenuItem(
                 title: kind.displayName,
@@ -654,7 +811,7 @@ extension OverlayController {
 
         // 2. 跟随实时状态开关
         let autoItem = NSMenuItem(
-            title: "跟随实时状态（自动）",
+            title: L("overlay.menu.followRealtime"),
             action: #selector(handleSelectPetPose(_:)),
             keyEquivalent: ""
         )
@@ -696,8 +853,8 @@ extension OverlayController {
         // 4. 外观模式子菜单（跟随系统 / 明亮 / 暗黑）
         menu.addItem(NSMenuItem.separator())
         let currentAppearance = OverlayAppearanceMode.from(windowState.appearanceMode)
-        let appearanceItem = NSMenuItem(title: "外观模式", action: nil, keyEquivalent: "")
-        let appearanceSubmenu = NSMenu(title: "外观模式")
+        let appearanceItem = NSMenuItem(title: L("overlay.appearance.menuTitle"), action: nil, keyEquivalent: "")
+        let appearanceSubmenu = NSMenu(title: L("overlay.appearance.menuTitle"))
         for mode in OverlayAppearanceMode.allCases {
             let item = NSMenuItem(
                 title: mode.displayName,
@@ -714,7 +871,7 @@ extension OverlayController {
 
         // 5. 精简模式与横向布局快捷开关（避免在隐藏顶栏的精简态下无法用鼠标切换，动态同步快捷键文案）
         let compactItem = NSMenuItem(
-            title: ShortcutBinding.tooltip("精简模式", shortcut: overlayShortcuts.display(for: .toggleCompactMode)),
+            title: ShortcutBinding.tooltip(L("overlay.menu.compactMode"), shortcut: overlayShortcuts.display(for: .toggleCompactMode)),
             action: #selector(handleToggleCompactMode),
             keyEquivalent: ""
         )
@@ -723,7 +880,7 @@ extension OverlayController {
         menu.addItem(compactItem)
 
         let horizontalItem = NSMenuItem(
-            title: ShortcutBinding.tooltip("横向布局", shortcut: overlayShortcuts.display(for: .toggleHorizontalLayout)),
+            title: ShortcutBinding.tooltip(L("overlay.menu.horizontalLayout"), shortcut: overlayShortcuts.display(for: .toggleHorizontalLayout)),
             action: #selector(handleToggleHorizontalLayout),
             keyEquivalent: ""
         )
@@ -732,7 +889,7 @@ extension OverlayController {
         menu.addItem(horizontalItem)
 
         let settingsItem = NSMenuItem(
-            title: "设置…",
+            title: L("overlay.menu.settings"),
             action: #selector(handleToggleSettings),
             keyEquivalent: ""
         )
@@ -742,7 +899,7 @@ extension OverlayController {
 
         // 6. 重启与退出悬浮窗及像素宠物（重启直接拉起新实例，退出保留确认气泡）
         let restartItem = NSMenuItem(
-            title: "重启",
+            title: L("overlay.menu.restart"),
             action: #selector(handlePetRestartTap),
             keyEquivalent: ""
         )
@@ -750,7 +907,7 @@ extension OverlayController {
         menu.addItem(restartItem)
 
         let quitItem = NSMenuItem(
-            title: "退出",
+            title: L("overlay.menu.quit"),
             action: #selector(handlePetQuitTap),
             keyEquivalent: ""
         )
@@ -778,7 +935,7 @@ extension OverlayController {
             ?? CommandLine.arguments.first.map { URL(fileURLWithPath: $0) }
         guard let targetURL = executableURL,
               FileManager.default.isExecutableFile(atPath: targetURL.path) else {
-            showToast("重启失败：未找到可执行文件", showPermissionAction: false)
+            showToast(L("overlay.toast.restartNoBinary"), showPermissionAction: false)
             return
         }
 
@@ -799,7 +956,7 @@ extension OverlayController {
             hotkeyManager?.unregisterAll()
             NSApp.terminate(nil)
         } catch {
-            showToast("重启失败：\(error.localizedDescription)", showPermissionAction: false)
+            showToast(L("overlay.toast.restartFailed", ["error": error.localizedDescription]), showPermissionAction: false)
         }
     }
 
@@ -812,7 +969,7 @@ extension OverlayController {
                 return
             }
             ConfirmBubblePresenter.shared.show(
-                message: "确定退出悬浮窗？",
+                message: L("overlay.confirm.quit"),
                 anchor: anchor,
                 topInset: anchor.tooltipTopInsetProvider?() ?? OverlayScale.s(30.0),
                 onConfirm: { [weak self] in
@@ -899,7 +1056,7 @@ extension OverlayController {
         if FileManager.default.fileExists(atPath: appBundleURL.path) {
             NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
         }
-        showToast("请在「辅助功能」勾选 NextPrompt 后即可一键填充", showPermissionAction: false)
+        showToast(L("overlay.toast.accessibilityGuide"), showPermissionAction: false)
     }
 
     /// 异步将 .app 内置离线插件包一键安装到 Antigravity 全局插件目录（~/.gemini/config/plugins/next-prompt）
@@ -927,14 +1084,14 @@ extension OverlayController {
                 switch result {
                 case .success(let info):
                     if let firstWarn = info.warnings.first {
-                        self.showToast("插件 v\(info.version) 已安装（\(firstWarn)）", showPermissionAction: false)
+                        self.showToast(L("overlay.toast.pluginInstalledWarn", ["ver": info.version, "warn": firstWarn]), showPermissionAction: false)
                         if self.showingSettings {
-                            self.showSettingsInlineToast("插件已安装；\(firstWarn)", isWarning: true)
+                            self.showSettingsInlineToast(L("overlay.toast.pluginInstalledInlineWarn", ["warn": firstWarn]), isWarning: true)
                         }
                     } else {
-                        self.showToast("插件 v\(info.version) 已安装，重启或刷新 Antigravity 后生效", showPermissionAction: false)
+                        self.showToast(L("overlay.toast.pluginInstalled", ["ver": info.version]), showPermissionAction: false)
                         if self.showingSettings {
-                            self.showSettingsInlineToast("插件 v\(info.version) 已安装，刷新 Antigravity 后生效", isWarning: false)
+                            self.showSettingsInlineToast(L("overlay.toast.pluginInstalledInline", ["ver": info.version]), isWarning: false)
                         }
                     }
                 case .failure(let err):
@@ -959,7 +1116,7 @@ extension OverlayController {
         let cid = sender.identifier?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let targetCid = cid.isEmpty ? (currentThread?.conversationId ?? "") : cid
         guard !targetCid.isEmpty else {
-            showToast("当前暂无可重新生成的会话", showPermissionAction: false)
+            showToast(L("overlay.toast.noRegenerateTarget"), showPermissionAction: false)
             return
         }
         if targetCid != currentThread?.conversationId {
@@ -976,16 +1133,16 @@ extension OverlayController {
         let fallbackHookScript = pluginRoot.appendingPathComponent("src").appendingPathComponent("hook.mjs")
         let targetScript = FileManager.default.fileExists(atPath: cliScript.path) ? cliScript : fallbackHookScript
         guard FileManager.default.fileExists(atPath: targetScript.path) else {
-            showToast("未找到后台预测脚本", showPermissionAction: false)
+            showToast(L("overlay.toast.workerNotFound"), showPermissionAction: false)
             return
         }
         guard !cid.isEmpty else {
-            showToast("当前暂无可重新生成的会话", showPermissionAction: false)
+            showToast(L("overlay.toast.noRegenerateTarget"), showPermissionAction: false)
             return
         }
 
         // 先在界面上给出即时反馈
-        showToast("已触发后台重新预测…", showPermissionAction: false)
+        showToast(L("overlay.toast.regenerateTriggered"), showPermissionAction: false)
 
         DispatchQueue.global(qos: .utility).async { [nodeBin, targetScript, dataDir, cid] in
             let proc = Process()
@@ -997,7 +1154,7 @@ extension OverlayController {
                 try proc.run()
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    self?.showToast("触发重新生成失败", showPermissionAction: false)
+                    self?.showToast(L("overlay.toast.regenerateFailed"), showPermissionAction: false)
                 }
             }
         }
@@ -1009,7 +1166,7 @@ extension OverlayController {
         autoPredictEnabled.toggle()
         updateConfigFlag(key: "enabled", value: autoPredictEnabled)
         showToast(
-            autoPredictEnabled ? "已恢复自动预测" : "自动预测已暂停",
+            autoPredictEnabled ? L("overlay.toast.autoResumed") : L("overlay.toast.autoPaused"),
             showPermissionAction: false
         )
     }
@@ -1200,7 +1357,7 @@ extension OverlayController {
         ).cgColor
 
         guard hasSnapshot else {
-            label.stringValue = isRefreshingUsage ? "读取中…" : "暂不可用"
+            label.stringValue = isRefreshingUsage ? L("overlay.quota.loading") : L("overlay.quota.unavailable")
             label.textColor = secondary
             dot.layer?.backgroundColor = secondary.withAlphaComponent(0.45).cgColor
             fillWidth?.constant = 0
@@ -1219,7 +1376,7 @@ extension OverlayController {
         }
         if segments.isEmpty {
             result.append(NSAttributedString(
-                string: "暂无数据",
+                string: L("overlay.quota.noData"),
                 attributes: [.font: baseFont, .foregroundColor: secondary]
             ))
         } else {
@@ -1369,7 +1526,7 @@ extension OverlayController {
                 : secondary.withAlphaComponent(0.68)
         } else if hasSnapshot {
             label.stringValue = "--"
-            label.tooltipText = isFullQuota ? "当前满额，暂无倒计时" : "暂无重置倒计时"
+            label.tooltipText = isFullQuota ? L("overlay.quota.fullNoCountdown") : L("overlay.quota.noCountdown")
             label.textColor = secondary.withAlphaComponent(0.55)
         } else {
             label.stringValue = ""
@@ -1406,7 +1563,10 @@ extension OverlayController {
         saveWindowState()
         lastDataSignature = ""
         rebuildUI()
-        showToast(windowState.positionLocked ? "已锁定位置" : "已解锁拖动", showPermissionAction: false)
+        showToast(
+            windowState.positionLocked ? L("overlay.toast.posLocked") : L("overlay.toast.posUnlocked"),
+            showPermissionAction: false
+        )
     }
 
     /// 切换「仅在 Antigravity 前台显示」与「全局置顶常驻」
@@ -1524,7 +1684,7 @@ extension OverlayController {
             return
         }
         ConfirmBubblePresenter.shared.show(
-            message: "确定退出程序？",
+            message: L("overlay.confirm.quit"),
             anchor: anchor,
             onConfirm: { [weak self] in
                 self?.performCloseOverlay()

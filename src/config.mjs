@@ -5,6 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  ALLOWED_LANGUAGES,
+  LOCALE_NATIVE_NAMES,
+  SUPPORTED_LOCALES,
+  formatLanguageLabel,
+  normalizeLanguageSetting,
+  resolveLocale,
+  t,
+} from './i18n.mjs';
 
 /** 默认预测模型（用户指定默认使用 Gemini Helium Low） */
 export const DEFAULT_MODEL = 'gemini-helium-low';
@@ -15,13 +24,13 @@ export const FALLBACK_MODELS = [
   'gemini-4-hydrogen-low',
 ];
 
-/** 纯标题模式默认轻量模型（与原 agy-title 对齐） */
-export const DEFAULT_TITLE_MODEL = 'gemini-4-hydrogen-low';
+/** 纯标题模式默认轻量模型（默认使用 Gemini Helium Low） */
+export const DEFAULT_TITLE_MODEL = 'gemini-helium-low';
 
 /** 纯标题模式默认模型不可用时的顺序降级候选列表 */
 export const TITLE_FALLBACK_MODELS = [
   'gemini-4-carbon-low',
-  'gemini-helium-low',
+  'gemini-4-hydrogen-low',
 ];
 
 /** 模型标识符安全正则，防止命令参数注入 */
@@ -94,8 +103,8 @@ const FUNCTION_KEY_TOKENS = new Set([
 
 /** 插件默认配置 */
 export const DEFAULT_CONFIG = Object.freeze({
+  language: 'auto',
   enabled: true,
-  enableCli: false,
   overlayEnabled: true,
   enableCombinedTitle: true,
   titleEnabled: true,
@@ -118,8 +127,8 @@ export const DEFAULT_CONFIG = Object.freeze({
 
 /** 受支持的配置字段白名单 */
 const ALLOWED_CONFIG_KEYS = new Set([
+  'language',
   'enabled',
-  'enableCli',
   'overlayEnabled',
   'enableCombinedTitle',
   'titleEnabled',
@@ -236,6 +245,20 @@ export function resolveDataDir(cliDataDir, env = process.env) {
 }
 
 /**
+ * 校验并规范化界面语言配置项（允许 'auto' 或 8 种内置语种代码）。
+ * @param {unknown} language 待校验的语言配置值
+ * @returns {string} 规范化的语言配置值
+ * @throws {Error} 非受支持语言值时抛出异常
+ */
+export function validateLanguage(language) {
+  const normalized = normalizeLanguageSetting(language);
+  if (!normalized) {
+    throw new Error(t('backend.config.languageInvalid', { value: String(language ?? '(empty)') }));
+  }
+  return normalized;
+}
+
+/**
  * 校验模型标识符是否符合安全格式，防止非法字符或命令注入。
  * @param {unknown} model 待校验的模型标识
  * @returns {string} 合法的模型标识字符串
@@ -243,11 +266,11 @@ export function resolveDataDir(cliDataDir, env = process.env) {
  */
 export function validateModelId(model) {
   if (typeof model !== 'string') {
-    throw new Error('model 必须是字符串');
+    throw new Error(t('backend.config.modelString'));
   }
   const trimmed = model.trim();
   if (!MODEL_ID_PATTERN.test(trimmed)) {
-    throw new Error(`model 格式不合法：${trimmed || '(empty)'}`);
+    throw new Error(t('backend.config.modelInvalid', { value: trimmed || '(empty)' }));
   }
   return trimmed;
 }
@@ -263,7 +286,7 @@ export function validateModelId(model) {
  */
 function validateIntRange(value, name, min, max) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
+    throw new Error(t('backend.config.intRange', { name, min, max }));
   }
   return value;
 }
@@ -279,7 +302,7 @@ function validateIntRange(value, name, min, max) {
  */
 function validateNumberRange(value, name, min, max) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
-    throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的数字`);
+    throw new Error(t('backend.config.numberRange', { name, min, max }));
   }
   return value;
 }
@@ -294,7 +317,7 @@ function validateNumberRange(value, name, min, max) {
  */
 export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) {
   if (typeof value !== 'string') {
-    throw new Error(`overlayShortcuts.${actionKey} 必须是字符串`);
+    throw new Error(t('backend.config.shortcutString', { actionKey }));
   }
   const trimmed = value.trim().toLowerCase();
   if (!trimmed) {
@@ -309,7 +332,7 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
     (token) => token.trim(),
   );
   if (rawTokens.some((token) => !token)) {
-    throw new Error(`overlayShortcuts.${actionKey} 格式非法：${value}`);
+    throw new Error(t('backend.config.shortcutFormat', { actionKey, value }));
   }
 
   let hasCtrl = false;
@@ -326,12 +349,12 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
         hasShift = true;
       } else if (token === 'cmd' || token === 'lcmd' || token === 'rcmd') {
         if (cmdKind && cmdKind !== token) {
-          throw new Error(`overlayShortcuts.${actionKey} 不能混用多个 Command 修饰键`);
+          throw new Error(t('backend.config.shortcutMultiCmd', { actionKey }));
         }
         cmdKind = token;
       } else if (token === 'opt' || token === 'lopt' || token === 'ropt') {
         if (optKind && optKind !== token) {
-          throw new Error(`overlayShortcuts.${actionKey} 不能混用多个 Option 修饰键`);
+          throw new Error(t('backend.config.shortcutMultiOpt', { actionKey }));
         }
         optKind = token;
       }
@@ -340,16 +363,16 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
 
     if (ALLOWED_SHORTCUT_KEYS_TOKENS.has(token)) {
       if (modifiersOnly) {
-        throw new Error(`overlayShortcuts.${actionKey} 仅支持配置修饰键组合（自动搭配 1/2/3）`);
+        throw new Error(t('backend.config.shortcutModifiersOnly', { actionKey }));
       }
       if (mainKey) {
-        throw new Error(`overlayShortcuts.${actionKey} 只能包含一个主按键`);
+        throw new Error(t('backend.config.shortcutSingleKey', { actionKey }));
       }
       mainKey = token;
       continue;
     }
 
-    throw new Error(`overlayShortcuts.${actionKey} 包含不支持的按键：${token}`);
+    throw new Error(t('backend.config.shortcutUnsupportedKey', { actionKey, token }));
   }
 
   const ordered = [];
@@ -360,16 +383,16 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
 
   if (modifiersOnly) {
     if (ordered.length === 0) {
-      throw new Error(`overlayShortcuts.${actionKey} 至少需要一个修饰键`);
+      throw new Error(t('backend.config.shortcutNeedModifier', { actionKey }));
     }
     return ordered.join('+');
   }
 
   if (!mainKey) {
-    throw new Error(`overlayShortcuts.${actionKey} 缺少主按键`);
+    throw new Error(t('backend.config.shortcutNeedMainKey', { actionKey }));
   }
   if (ordered.length === 0 && !FUNCTION_KEY_TOKENS.has(mainKey)) {
-    throw new Error(`overlayShortcuts.${actionKey} 至少需要一个修饰键`);
+    throw new Error(t('backend.config.shortcutNeedModifier', { actionKey }));
   }
   ordered.push(mainKey);
   return ordered.join('+');
@@ -383,7 +406,7 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
  */
 export function validateOverlayShortcuts(raw) {
   if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
-    throw new Error('overlayShortcuts 必须是 JSON 对象');
+    throw new Error(t('backend.config.shortcutsObject'));
   }
   const source = raw && typeof raw === 'object' ? raw : {};
   const result = {};
@@ -395,7 +418,7 @@ export function validateOverlayShortcuts(raw) {
 
   // 检测填入建议与发送建议之间的修饰键冲突
   if (result.fillSuggestion && result.sendSuggestion && result.fillSuggestion === result.sendSuggestion) {
-    throw new Error('overlayShortcuts 冲突：fillSuggestion 与 sendSuggestion 不能使用相同修饰键');
+    throw new Error(t('backend.config.shortcutsConflictFillSend'));
   }
 
   // 检测 13 项普通快捷键之间的重复，以及与数字建议快捷键 1/2/3 的冲突
@@ -409,7 +432,7 @@ export function validateOverlayShortcuts(raw) {
       continue;
     }
     if (usedCombos.has(combo)) {
-      throw new Error(`overlayShortcuts 冲突：${key} 与 ${usedCombos.get(combo)} 绑定了相同快捷键 (${combo})`);
+      throw new Error(t('backend.config.shortcutsConflictDup', { key, other: usedCombos.get(combo), combo }));
     }
     usedCombos.set(combo, key);
 
@@ -418,10 +441,10 @@ export function validateOverlayShortcuts(raw) {
     const modPrefix = parts.slice(0, -1).join('+');
     if (mainKey === '1' || mainKey === '2' || mainKey === '3') {
       if (result.fillSuggestion && modPrefix === result.fillSuggestion) {
-        throw new Error(`overlayShortcuts 冲突：${key} 与 fillSuggestion (${combo}) 重叠`);
+        throw new Error(t('backend.config.shortcutsConflictOverlap', { key, other: 'fillSuggestion', combo }));
       }
       if (result.sendSuggestion && modPrefix === result.sendSuggestion) {
-        throw new Error(`overlayShortcuts 冲突：${key} 与 sendSuggestion (${combo}) 重叠`);
+        throw new Error(t('backend.config.shortcutsConflictOverlap', { key, other: 'sendSuggestion', combo }));
       }
     }
   }
@@ -437,7 +460,7 @@ export function validateOverlayShortcuts(raw) {
  */
 export function validateConfig(raw = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('配置内容必须是 JSON 对象');
+    throw new Error(t('backend.config.mustBeObject'));
   }
   const merged = { ...DEFAULT_CONFIG };
   for (const [key, value] of Object.entries(raw)) {
@@ -457,37 +480,25 @@ export function validateConfig(raw = {}) {
     merged.enableCombinedTitle = raw.titleEnabled;
   }
 
-  if (typeof merged.enabled !== 'boolean') {
-    throw new Error('enabled 必须是布尔值');
-  }
-  if (typeof merged.enableCli !== 'boolean') {
-    throw new Error('enableCli 必须是布尔值');
-  }
-  if (typeof merged.overlayEnabled !== 'boolean') {
-    throw new Error('overlayEnabled 必须是布尔值');
-  }
-  if (typeof merged.enableCombinedTitle !== 'boolean') {
-    throw new Error('enableCombinedTitle 必须是布尔值');
-  }
-  if (typeof merged.titleEnabled !== 'boolean') {
-    throw new Error('titleEnabled 必须是布尔值');
-  }
-  if (typeof merged.titleEnableCli !== 'boolean') {
-    throw new Error('titleEnableCli 必须是布尔值');
-  }
-  if (typeof merged.titleAllowPbtxtFallback !== 'boolean') {
-    throw new Error('titleAllowPbtxtFallback 必须是布尔值');
-  }
-  if (typeof merged.overlayGlassEnabled !== 'boolean') {
-    throw new Error('overlayGlassEnabled 必须是布尔值');
-  }
-  if (typeof merged.overlaySyncFocusedConversation !== 'boolean') {
-    throw new Error('overlaySyncFocusedConversation 必须是布尔值');
+  const boolFields = [
+    'enabled',
+    'overlayEnabled',
+    'enableCombinedTitle',
+    'titleEnabled',
+    'titleEnableCli',
+    'titleAllowPbtxtFallback',
+    'overlayGlassEnabled',
+    'overlaySyncFocusedConversation',
+  ];
+  for (const field of boolFields) {
+    if (typeof merged[field] !== 'boolean') {
+      throw new Error(t('backend.config.mustBeBoolean', { name: field }));
+    }
   }
 
   const normalized = {
+    language: validateLanguage(merged.language),
     enabled: merged.enabled,
-    enableCli: merged.enableCli,
     overlayEnabled: merged.overlayEnabled,
     enableCombinedTitle: merged.titleEnabled,
     titleEnabled: merged.titleEnabled,
@@ -510,7 +521,7 @@ export function validateConfig(raw = {}) {
 
   if (merged.agyBin !== undefined && merged.agyBin !== null && merged.agyBin !== '') {
     if (typeof merged.agyBin !== 'string' || !merged.agyBin.trim()) {
-      throw new Error('agyBin 必须是非空字符串');
+      throw new Error(t('backend.config.agyBinNonEmpty'));
     }
     normalized.agyBin = merged.agyBin.trim();
   }
@@ -572,7 +583,7 @@ export function readJsonObjectSync(filePath, fallback = {}) {
   }
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`JSON 文件必须是对象：${filePath}`);
+    throw new Error(t('backend.config.jsonMustBeObject', { path: filePath }));
   }
   return parsed;
 }
@@ -611,7 +622,7 @@ export function loadConfig(dataDir) {
  */
 export function saveConfigPatch(dataDir, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new Error('配置补丁必须是对象');
+    throw new Error(t('backend.config.patchMustBeObject'));
   }
   const current = loadConfig(dataDir);
   const nextRaw = { ...current };
@@ -643,17 +654,53 @@ export function saveConfigPatch(dataDir, patch) {
 }
 
 /**
+ * 根据目标语种生成本地化的可选模型标签列表。
+ * @param {string} locale 生效语种代码
+ * @returns {Array<{ id: string, label: string }>} 模型选项列表
+ */
+export function buildLocalizedAvailableModels(locale) {
+  const rec = t('common.modelRecommended', undefined, { locale });
+  const fast = t('common.modelFast', undefined, { locale });
+  return [
+    { id: 'gemini-helium-low', label: `Gemini Helium (Low · ${rec})` },
+    { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)' },
+    { id: 'gemini-helium-high', label: 'Gemini Helium (High)' },
+    { id: 'gemini-4-hydrogen-low', label: `Gemini Hydrogen (Low · ${fast})` },
+    { id: 'gemini-4-carbon-low', label: 'Gemini Carbon (Low)' },
+  ];
+}
+
+/**
  * 构造返回给前端面板的 settings 字段结构。
  * @param {Record<string, unknown>} config 已校验的插件配置
+ * @param {{ env?: NodeJS.ProcessEnv }} [options={}] 可选环境注入
  * @returns {Record<string, unknown>} 符合 PanelPayload 契约的 settings 对象
  */
-export function buildSettingsPayload(config) {
+export function buildSettingsPayload(config, options = {}) {
   const titleEnabled = config.titleEnabled !== undefined
     ? Boolean(config.titleEnabled)
     : config.enableCombinedTitle !== false;
+  const language = normalizeLanguageSetting(config.language) || 'auto';
+  const systemLocale = resolveLocale('auto', options);
+  const resolvedLanguage = language === 'auto' ? systemLocale : language;
   return {
+    language,
+    resolvedLanguage,
+    systemLanguage: systemLocale,
+    availableLanguages: ALLOWED_LANGUAGES.map(
+      /**
+       * 生成包含母语原生名与自动项标签的语言选项条目。
+       * @param {string} code 语言配置值
+       * @returns {{ id: string, label: string }} 语言选项
+       */
+      (code) => ({
+        id: code,
+        label: code === 'auto'
+          ? formatLanguageLabel('auto', resolvedLanguage, systemLocale)
+          : (LOCALE_NATIVE_NAMES[code] || code),
+      }),
+    ),
     enabled: Boolean(config.enabled),
-    enableCli: Boolean(config.enableCli),
     overlayEnabled: config.overlayEnabled !== false,
     overlayGlassEnabled: config.overlayGlassEnabled !== false,
     enableCombinedTitle: titleEnabled,
@@ -670,13 +717,6 @@ export function buildSettingsPayload(config) {
       ...(config.overlayShortcuts && typeof config.overlayShortcuts === 'object' ? config.overlayShortcuts : {}),
     },
     defaultOverlayShortcuts: { ...DEFAULT_OVERLAY_SHORTCUTS },
-    availableModels: AVAILABLE_MODELS.map(
-      /**
-       * 复制模型条目，防止调用方误修改冻结常量。
-       * @param {{id: string, label: string}} item 模型选项
-       * @returns {{id: string, label: string}} 新的模型选项对象
-       */
-      (item) => ({ id: item.id, label: item.label }),
-    ),
+    availableModels: buildLocalizedAvailableModels(resolvedLanguage),
   };
 }

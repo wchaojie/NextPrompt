@@ -11,6 +11,7 @@ import {
   loadConfig,
   readJsonObjectSync,
 } from './config.mjs';
+import { t } from './i18n.mjs';
 
 /** 标准 UUID 格式校验正则（严格防止路径穿越） */
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -67,11 +68,11 @@ function normalizeTmuxSocket(value) {
  */
 export function validateConversationId(value) {
   if (typeof value !== 'string') {
-    throw new Error('conversationId 必须是字符串');
+    throw new Error(t('backend.storage.cidString'));
   }
   const trimmed = value.trim();
   if (!UUID_PATTERN.test(trimmed)) {
-    throw new Error(`非法的 conversationId：${trimmed || '(empty)'}`);
+    throw new Error(t('backend.storage.cidInvalid', { value: trimmed || '(empty)' }));
   }
   return trimmed.toLowerCase();
 }
@@ -84,7 +85,7 @@ export function validateConversationId(value) {
  */
 function validateLockName(name) {
   if (typeof name !== 'string' || !LOCK_NAME_PATTERN.test(name)) {
-    throw new Error(`非法的锁名称：${String(name)}`);
+    throw new Error(t('backend.storage.lockInvalid', { name: String(name) }));
   }
   return name;
 }
@@ -751,7 +752,7 @@ export function buildPanelPayload(dataDir, options = {}) {
     latestConversationId: index.latestConversationId || recentConversations[0]?.conversationId || null,
     active,
     recentConversations,
-    settings: buildSettingsPayload(config),
+    settings: buildSettingsPayload(config, { env: options.env }),
     legacyPluginWarning: typeof options.legacyPluginWarning === 'string' && options.legacyPluginWarning.trim()
       ? options.legacyPluginWarning.trim()
       : null,

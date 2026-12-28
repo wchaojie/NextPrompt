@@ -38,9 +38,9 @@ metadata:
 - 单独开启 / 关闭 `agy` CLI 自动命名（默认开启，不影响桌面端）：
   `node <入口> configure --enable-cli`
   `node <入口> configure --no-enable-cli`
-- 切换纯命名模式内置模型（默认 `gemini-4-hydrogen-low`，合并模式下仍复用提示词主模型 `model`）：
+- 切换纯命名模式内置模型（默认 `gemini-helium-low`，合并模式下仍复用提示词主模型 `model`）：
   `node <入口> configure --model gemini-4-carbon-low`
-  `node <入口> configure --model gemini-4-hydrogen-low`
+  `node <入口> configure --model gemini-helium-low`
 
 ## 执行边界与返回状态
 

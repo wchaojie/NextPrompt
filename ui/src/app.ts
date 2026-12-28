@@ -4,6 +4,17 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
+import {
+  LOCALE_NATIVE_NAMES,
+  SUPPORTED_LOCALES,
+  applyStaticI18n,
+  detectBrowserLocale,
+  formatAutoLanguageLabel,
+  getActiveLocale,
+  setActiveLocale,
+  t,
+  translateSkipReason,
+} from "./i18n";
 
 /** 单条下一步提示词建议结构 */
 interface SuggestionItem {
@@ -40,14 +51,18 @@ interface ActiveThreadState {
 
 /** 插件配置项结构 */
 interface PluginSettings {
+  language?: string;
+  resolvedLanguage?: string;
+  systemLanguage?: string;
+  availableLanguages?: Array<{ id: string; label: string }>;
   enabled: boolean;
-  enableCli: boolean;
   overlayEnabled?: boolean;
   overlayGlassEnabled?: boolean;
   enableCombinedTitle?: boolean;
   titleEnabled?: boolean;
   titleEnableCli?: boolean;
   titleModel?: string;
+  defaultTitleModel?: string;
   titleAllowPbtxtFallback?: boolean;
   model: string;
   suggestionCount: number;
@@ -60,28 +75,28 @@ interface PluginSettings {
 /** 悬浮窗全局快捷键单项元数据定义 */
 interface ShortcutActionMeta {
   key: string;
-  label: string;
+  labelKey: string;
   modifiersOnly: boolean;
   defaultValue: string;
 }
 
 /** 与 macOS 悬浮窗及后端完全一致的 15 项全局快捷键元数据 */
 const SHORTCUT_ACTION_LIST: readonly ShortcutActionMeta[] = [
-  { key: "fillSuggestion", label: "填入建议 (1/2/3)", modifiersOnly: true, defaultValue: "cmd" },
-  { key: "sendSuggestion", label: "发送建议 (1/2/3)", modifiersOnly: true, defaultValue: "rcmd+ropt" },
-  { key: "tabApp", label: "切换 APP 标签", modifiersOnly: false, defaultValue: "rcmd+a" },
-  { key: "tabCli", label: "切换 CLI 标签", modifiersOnly: false, defaultValue: "rcmd+c" },
-  { key: "tabIde", label: "切换 IDE 标签", modifiersOnly: false, defaultValue: "rcmd+i" },
-  { key: "historyBack", label: "上一条历史", modifiersOnly: false, defaultValue: "rcmd+left" },
-  { key: "historyForward", label: "下一条历史", modifiersOnly: false, defaultValue: "rcmd+right" },
-  { key: "clearHistory", label: "清空当前历史", modifiersOnly: false, defaultValue: "rcmd+backspace" },
-  { key: "togglePause", label: "暂停 / 恢复预测", modifiersOnly: false, defaultValue: "rcmd+p" },
-  { key: "regenerate", label: "重新生成建议", modifiersOnly: false, defaultValue: "rcmd+r" },
-  { key: "toggleCompactMode", label: "精简 / 展开模式", modifiersOnly: false, defaultValue: "rcmd+m" },
-  { key: "toggleHorizontalLayout", label: "横 / 竖向布局", modifiersOnly: false, defaultValue: "rcmd+l" },
-  { key: "cycleAppearanceMode", label: "切换外观主题", modifiersOnly: false, defaultValue: "rcmd+d" },
-  { key: "toggleAlwaysVisible", label: "全局置顶开关", modifiersOnly: false, defaultValue: "rcmd+t" },
-  { key: "toggleCollapsed", label: "隐藏 / 展开悬浮窗", modifiersOnly: false, defaultValue: "rcmd+h" },
+  { key: "fillSuggestion", labelKey: "common.shortcut.fillSuggestion", modifiersOnly: true, defaultValue: "cmd" },
+  { key: "sendSuggestion", labelKey: "common.shortcut.sendSuggestion", modifiersOnly: true, defaultValue: "rcmd+ropt" },
+  { key: "tabApp", labelKey: "common.shortcut.tabApp", modifiersOnly: false, defaultValue: "rcmd+a" },
+  { key: "tabCli", labelKey: "common.shortcut.tabCli", modifiersOnly: false, defaultValue: "rcmd+c" },
+  { key: "tabIde", labelKey: "common.shortcut.tabIde", modifiersOnly: false, defaultValue: "rcmd+i" },
+  { key: "historyBack", labelKey: "common.shortcut.historyBack", modifiersOnly: false, defaultValue: "rcmd+left" },
+  { key: "historyForward", labelKey: "common.shortcut.historyForward", modifiersOnly: false, defaultValue: "rcmd+right" },
+  { key: "clearHistory", labelKey: "common.shortcut.clearHistory", modifiersOnly: false, defaultValue: "rcmd+backspace" },
+  { key: "togglePause", labelKey: "common.shortcut.togglePause", modifiersOnly: false, defaultValue: "rcmd+p" },
+  { key: "regenerate", labelKey: "common.shortcut.regenerate", modifiersOnly: false, defaultValue: "rcmd+r" },
+  { key: "toggleCompactMode", labelKey: "common.shortcut.toggleCompactMode", modifiersOnly: false, defaultValue: "rcmd+m" },
+  { key: "toggleHorizontalLayout", labelKey: "common.shortcut.toggleHorizontalLayout", modifiersOnly: false, defaultValue: "rcmd+l" },
+  { key: "cycleAppearanceMode", labelKey: "common.shortcut.cycleAppearanceMode", modifiersOnly: false, defaultValue: "rcmd+d" },
+  { key: "toggleAlwaysVisible", labelKey: "common.shortcut.toggleAlwaysVisible", modifiersOnly: false, defaultValue: "rcmd+t" },
+  { key: "toggleCollapsed", labelKey: "common.shortcut.toggleCollapsed", modifiersOnly: false, defaultValue: "rcmd+h" },
 ];
 
 /** 快捷键主键显示符号映射 */
@@ -184,13 +199,13 @@ interface DomRefs {
   legacyPluginBanner: HTMLElement;
   legacyPluginBannerText: HTMLElement;
   settingsDrawer: HTMLElement;
+  settingLanguage: HTMLSelectElement;
   settingEnabled: HTMLInputElement;
   settingModel: HTMLSelectElement;
   settingCountGroup: HTMLElement;
   settingCombinedTitle: HTMLInputElement;
   settingTitleEnableCli: HTMLInputElement;
   settingTitleModel: HTMLSelectElement;
-  settingOverlayEnabled: HTMLInputElement;
   settingOverlayGlass: HTMLInputElement;
   settingQuotaRefresh: HTMLSelectElement;
   settingEnableCli: HTMLInputElement;
@@ -237,6 +252,8 @@ const uiState = {
   lastSelectSignature: "",
   /** 上次渲染的模型下拉选项签名 */
   lastModelOptionsSignature: "",
+  /** 上次渲染的语言下拉选项签名 */
+  lastLanguageOptionsSignature: "",
   /** 上次渲染的纯命名模型下拉选项签名 */
   lastTitleModelOptionsSignature: "",
   /** 上次渲染的主内容区签名，避免轮询无变化时抖动 DOM */
@@ -289,16 +306,15 @@ function queryDomRefs(): DomRefs {
     legacyPluginBanner: mustGet<HTMLElement>("legacy-plugin-banner"),
     legacyPluginBannerText: mustGet<HTMLElement>("legacy-plugin-banner-text"),
     settingsDrawer: mustGet<HTMLElement>("settings-drawer"),
+    settingLanguage: mustGet<HTMLSelectElement>("setting-language"),
     settingEnabled: mustGet<HTMLInputElement>("setting-enabled"),
     settingModel: mustGet<HTMLSelectElement>("setting-model"),
     settingCountGroup: mustGet<HTMLElement>("setting-count-group"),
     settingCombinedTitle: mustGet<HTMLInputElement>("setting-combined-title"),
     settingTitleEnableCli: mustGet<HTMLInputElement>("setting-title-enable-cli"),
     settingTitleModel: mustGet<HTMLSelectElement>("setting-title-model"),
-    settingOverlayEnabled: mustGet<HTMLInputElement>("setting-overlay-enabled"),
     settingOverlayGlass: mustGet<HTMLInputElement>("setting-overlay-glass"),
     settingQuotaRefresh: mustGet<HTMLSelectElement>("setting-quota-refresh"),
-    settingEnableCli: mustGet<HTMLInputElement>("setting-enable-cli"),
     btnToggleShortcuts: mustGet<HTMLButtonElement>("btn-toggle-shortcuts"),
     settingShortcutsBadge: mustGet<HTMLElement>("setting-shortcuts-badge"),
     btnResetShortcuts: mustGet<HTMLButtonElement>("btn-reset-shortcuts"),
@@ -351,13 +367,13 @@ function extractPayloadFromToolResult(result: unknown): {
   if (isPanelPayload(record.structuredContent)) {
     return {
       payload: record.structuredContent,
-      errorText: isError ? extractTextContent(record.content) || "操作返回错误" : null,
+      errorText: isError ? extractTextContent(record.content) || t("ui.errorAction") : null,
     };
   }
 
   const text = extractTextContent(record.content);
   if (isError) {
-    return { payload: null, errorText: text || "工具调用返回错误" };
+    return { payload: null, errorText: text || t("ui.errorToolCall") };
   }
 
   if (text) {
@@ -449,7 +465,7 @@ function formatErrorMessage(error: unknown): string {
   if (typeof error === "string" && error.trim()) {
     return error.trim();
   }
-  return "请求失败，请稍后重试";
+  return t("ui.errorRequestFailed");
 }
 
 /**
@@ -476,16 +492,16 @@ function truncateText(text: string, maxLen: number): string {
 function formatStatusLabel(status: ConversationSummary["status"]): string {
   switch (status) {
     case "generating":
-      return "生成中";
+      return t("common.status.generating");
     case "ready":
-      return "已就绪";
+      return t("common.status.ready");
     case "error":
-      return "失败";
+      return t("common.status.error");
     case "skipped":
-      return "已跳过";
+      return t("common.status.skipped");
     case "idle":
     default:
-      return "空闲";
+      return t("common.status.idle");
   }
 }
 
@@ -525,21 +541,21 @@ function formatRelativeTime(timestampMs: number): string {
   const now = Date.now() + uiState.clockOffsetMs;
   const diffSec = Math.max(0, Math.floor((now - timestampMs) / 1000));
   if (diffSec < 10) {
-    return "刚刚";
+    return t("common.timeJustNow");
   }
   if (diffSec < 60) {
-    return `${diffSec} 秒前`;
+    return t("common.timeSecondsAgo", { n: diffSec });
   }
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {
-    return `${diffMin} 分钟前`;
+    return t("common.timeMinutesAgo", { n: diffMin });
   }
   const diffHour = Math.floor(diffMin / 60);
   if (diffHour < 24) {
-    return `${diffHour} 小时前`;
+    return t("common.timeHoursAgo", { n: diffHour });
   }
   const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay} 天前`;
+  return t("common.timeDaysAgo", { n: diffDay });
 }
 
 /**
@@ -649,11 +665,11 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 async function sendPromptToHost(rawText: string): Promise<boolean> {
   const text = rawText.trim();
   if (!text) {
-    showToast("提示词内容不能为空", "error");
+    showToast(t("ui.toastPromptEmpty"), "error");
     return false;
   }
   if (!uiState.canSendMessage) {
-    showToast("当前视图不支持直接发送，请先复制后粘贴", "error");
+    showToast(t("ui.toastSendUnsupported"), "error");
     return false;
   }
 
@@ -663,15 +679,35 @@ async function sendPromptToHost(rawText: string): Promise<boolean> {
       content: [{ type: "text", text }],
     });
     if (result?.isError) {
-      showToast("宿主拒绝了本次发送请求", "error");
+      showToast(t("ui.toastHostRejected"), "error");
       return false;
     }
-    showToast("已发送到当前对话", "success");
+    showToast(t("ui.toastSent"), "success");
     return true;
   } catch (error) {
-    showToast(`发送失败：${formatErrorMessage(error)}`, "error");
+    showToast(t("ui.toastSendFailed", { error: formatErrorMessage(error) }), "error");
     return false;
   }
+}
+
+/**
+ * 按最新配置同步前端生效语种；当语种发生变化时刷新静态 DOM 与各区域缓存签名实现热切换。
+ *
+ * @param {PluginSettings | undefined} settings 后端返回的最新设置对象
+ * @returns {boolean} 语种是否发生切换
+ */
+function syncUiLocaleFromSettings(settings: PluginSettings | undefined): boolean {
+  const targetLocale = settings?.resolvedLanguage
+    || (settings?.language && settings.language !== "auto" ? settings.language : detectBrowserLocale());
+  const changed = setActiveLocale(targetLocale);
+  if (changed) {
+    applyStaticI18n();
+    uiState.lastSelectSignature = "";
+    uiState.lastShortcutsSignature = "";
+    uiState.lastContentSignature = "";
+    uiState.lastLanguageOptionsSignature = "";
+  }
+  return changed;
 }
 
 /**
@@ -686,6 +722,7 @@ function applyPayload(payload: PanelPayload): void {
   if (typeof payload.serverTime === "number" && Number.isFinite(payload.serverTime)) {
     uiState.clockOffsetMs = payload.serverTime - Date.now();
   }
+  const localeChanged = syncUiLocaleFromSettings(payload.settings);
 
   // 若手动选中的会话已不在最近列表中且当前 active 也不匹配，则回退为自动跟随最新
   if (uiState.selectedConversationId) {
@@ -708,7 +745,7 @@ function applyPayload(payload: PanelPayload): void {
   renderHeader();
   renderSettingsDrawer();
   renderGeneratingBar();
-  renderContentArea(false);
+  renderContentArea(localeChanged && !uiState.editor);
   renderFooter();
   scheduleNextPoll();
 }
@@ -728,6 +765,7 @@ function computeContentSignature(): string {
   }
   const active = payload.active;
   return JSON.stringify({
+    locale: getActiveLocale(),
     canSend: uiState.canSendMessage,
     regenerating: uiState.regeneratingRequest,
     enabled: payload.settings.enabled,
@@ -755,12 +793,12 @@ function renderHeader(): void {
   // 自动预测状态徽章
   dom.autoStatusBadge.classList.toggle("is-on", enabled);
   dom.autoStatusBadge.classList.toggle("is-paused", !enabled);
-  dom.autoStatusText.textContent = enabled ? "自动开启" : "已暂停";
+  dom.autoStatusText.textContent = enabled ? t("ui.autoOn") : t("ui.autoPaused");
 
   // 顶部操作按钮状态
   dom.btnRegenerate.classList.toggle("is-spinning", isGenerating);
   dom.btnRegenerate.disabled = !uiState.connected || isGenerating;
-  dom.btnRegenerate.title = isGenerating ? "正在生成中…" : "重新生成建议 (R)";
+  dom.btnRegenerate.title = isGenerating ? t("ui.regenerateBusyTitle") : t("ui.regenerateTitle");
 
   dom.btnDismiss.disabled =
     !uiState.connected || !hasSuggestions || uiState.dismissingRequest || isGenerating;
@@ -771,6 +809,7 @@ function renderHeader(): void {
   // 会话选择器仅在选项列表变化时重建，防止轮询打断展开中的原生下拉菜单
   const recent = payload?.recentConversations ?? [];
   const selectSignature = JSON.stringify({
+    locale: getActiveLocale(),
     latestId: payload?.latestConversationId ?? null,
     items: recent.map(
       /**
@@ -804,15 +843,17 @@ function renderHeader(): void {
       (item) => item.conversationId === payload?.latestConversationId,
     );
     autoOpt.textContent = latestItem
-      ? `自动跟随最新 · ${truncateText(latestItem.title || "未命名会话", 22)}`
-      : "自动跟随最新会话";
+      ? t("ui.followLatestWithTitle", {
+          title: truncateText(latestItem.title || t("common.unnamedConversation"), 22),
+        })
+      : t("ui.followLatestDefault");
     fragment.appendChild(autoOpt);
 
     for (const item of recent) {
       const opt = document.createElement("option");
       opt.value = item.conversationId;
       const clientTag = item.client === "cli" ? "[CLI] " : "";
-      const titleText = truncateText(item.title || "未命名会话", 24);
+      const titleText = truncateText(item.title || t("common.unnamedConversation"), 24);
       const statusText = formatStatusLabel(item.status);
       opt.textContent = `${clientTag}${titleText} · ${statusText}`;
       fragment.appendChild(opt);
@@ -846,10 +887,75 @@ function renderHeader(): void {
 function renderSettingsDrawer(): void {
   dom.settingsDrawer.hidden = !uiState.settingsOpen;
 
+  // 在尚未收到后端 payload 前也先按当前前端语种本地化静态下拉与分段控件，避免未连接首屏残留中文
+  Array.from(dom.settingQuotaRefresh.options).forEach(
+    /**
+     * 按当前语言刷新所有预设刷新间隔文案。
+     * @param {HTMLOptionElement} opt 下拉选项
+     * @returns {void}
+     */
+    (opt) => {
+      const mins = Number.parseInt(opt.value, 10);
+      if (Number.isInteger(mins)) {
+        opt.textContent = t("common.minutesUnit", { n: mins });
+      }
+    },
+  );
+  dom.settingCountGroup.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach(
+    /**
+     * 按当前语言刷新建议条数分段按钮文案。
+     * @param {HTMLButtonElement} btn 分段按钮元素
+     * @returns {void}
+     */
+    (btn) => {
+      const count = Number(btn.dataset.count);
+      if (Number.isInteger(count)) {
+        btn.textContent = t("ui.settingCountOption", { n: count });
+      }
+    },
+  );
+
   const settings = uiState.payload?.settings;
   if (!settings) {
+    const autoOpt = dom.settingLanguage.querySelector<HTMLOptionElement>('option[value="auto"]');
+    if (autoOpt) {
+      autoOpt.textContent = formatAutoLanguageLabel(undefined);
+    }
     return;
   }
+
+  // 语言下拉选择器（母语原生名 + 首项展示当前自动解析结果）
+  const langOptions =
+    settings.availableLanguages && settings.availableLanguages.length > 0
+      ? settings.availableLanguages
+      : [
+          { id: "auto", label: formatAutoLanguageLabel(settings.systemLanguage) },
+          ...SUPPORTED_LOCALES.map(
+            /**
+             * 生成兜底语言选项。
+             * @param {string} code 语种代码
+             * @returns {{ id: string; label: string }} 语言选项
+             */
+            (code) => ({ id: code, label: LOCALE_NATIVE_NAMES[code] || code }),
+          ),
+        ];
+  const langSig = `${getActiveLocale()}|${JSON.stringify(langOptions)}`;
+  if (langSig !== uiState.lastLanguageOptionsSignature) {
+    uiState.lastLanguageOptionsSignature = langSig;
+    const langFrag = document.createDocumentFragment();
+    for (const item of langOptions) {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.label;
+      langFrag.appendChild(opt);
+    }
+    dom.settingLanguage.replaceChildren(langFrag);
+  }
+  const desiredLang = settings.language || "auto";
+  if (dom.settingLanguage.value !== desiredLang) {
+    dom.settingLanguage.value = desiredLang;
+  }
+  dom.settingLanguage.disabled = uiState.settingsSaving || !uiState.connected;
 
   dom.settingEnabled.checked = settings.enabled;
   dom.settingEnabled.disabled = uiState.settingsSaving || !uiState.connected;
@@ -869,9 +975,6 @@ function renderSettingsDrawer(): void {
     dom.legacyPluginBannerText.textContent = legacyWarning;
   }
 
-  dom.settingOverlayEnabled.checked = settings.overlayEnabled !== false;
-  dom.settingOverlayEnabled.disabled = uiState.settingsSaving || !uiState.connected;
-
   dom.settingOverlayGlass.checked = settings.overlayGlassEnabled !== false;
   dom.settingOverlayGlass.disabled = uiState.settingsSaving || !uiState.connected;
 
@@ -887,14 +990,11 @@ function renderSettingsDrawer(): void {
   if (!hasRefreshOption) {
     const customOpt = document.createElement("option");
     customOpt.value = refreshMin;
-    customOpt.textContent = `${refreshMin} 分钟`;
+    customOpt.textContent = t("common.minutesUnit", { n: refreshMin });
     dom.settingQuotaRefresh.appendChild(customOpt);
   }
   dom.settingQuotaRefresh.value = refreshMin;
   dom.settingQuotaRefresh.disabled = uiState.settingsSaving || !uiState.connected;
-
-  dom.settingEnableCli.checked = settings.enableCli;
-  dom.settingEnableCli.disabled = uiState.settingsSaving || !uiState.connected;
 
   const models =
     settings.availableModels && settings.availableModels.length > 0
@@ -931,7 +1031,7 @@ function renderSettingsDrawer(): void {
   }
   dom.settingModel.disabled = uiState.settingsSaving || !uiState.connected;
 
-  const currentTitleModel = settings.titleModel || "gemini-4-hydrogen-low";
+  const currentTitleModel = settings.titleModel || settings.defaultTitleModel || "gemini-helium-low";
   const hasCurrentTitleModel = models.some(
     /**
      * 检查纯命名轻量模型是否已在可选列表中。
@@ -971,6 +1071,7 @@ function renderSettingsDrawer(): void {
     (btn) => {
       const count = Number(btn.dataset.count);
       const isSelected = count === settings.suggestionCount;
+      btn.textContent = t("ui.settingCountOption", { n: count });
       btn.classList.toggle("is-active", isSelected);
       btn.setAttribute("aria-checked", String(isSelected));
       btn.disabled = uiState.settingsSaving || !uiState.connected;
@@ -990,8 +1091,10 @@ function renderSettingsDrawer(): void {
 function formatShortcutDisplay(raw: string, modifiersOnly: boolean): string {
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) {
-    return "未设置";
+    return t("common.shortcutUnset");
   }
+  const leftPrefix = t("common.shortcutLeft");
+  const rightPrefix = t("common.shortcutRight");
   const tokens = trimmed.split("+").filter(Boolean);
   let out = "";
   for (const token of tokens) {
@@ -1002,15 +1105,15 @@ function formatShortcutDisplay(raw: string, modifiersOnly: boolean): string {
     } else if (token === "cmd") {
       out += "⌘";
     } else if (token === "lcmd") {
-      out += "左⌘";
+      out += `${leftPrefix}⌘`;
     } else if (token === "rcmd") {
-      out += "右⌘";
+      out += `${rightPrefix}⌘`;
     } else if (token === "opt") {
       out += "⌥";
     } else if (token === "lopt") {
-      out += "左⌥";
+      out += `${leftPrefix}⌥`;
     } else if (token === "ropt") {
-      out += "右⌥";
+      out += `${rightPrefix}⌥`;
     } else {
       out += SHORTCUT_KEY_DISPLAY[token] ?? token.toUpperCase();
     }
@@ -1133,14 +1236,14 @@ function renderShortcutsSettings(settings: PluginSettings): void {
   dom.btnToggleShortcuts.setAttribute("aria-expanded", String(uiState.shortcutsExpanded));
   dom.settingShortcutsList.hidden = !uiState.shortcutsExpanded;
   dom.settingShortcutsBadge.hidden = modifiedCount === 0;
-  dom.settingShortcutsBadge.textContent = modifiedCount > 0 ? `已改 ${modifiedCount} 项` : "";
+  dom.settingShortcutsBadge.textContent = modifiedCount > 0 ? t("ui.settingShortcutsModifiedCount", { count: modifiedCount }) : "";
   dom.btnResetShortcuts.disabled = modifiedCount === 0 || uiState.settingsSaving || !uiState.connected;
 
   if (!uiState.shortcutsExpanded) {
     return;
   }
 
-  const sig = `${JSON.stringify(shortcuts)}|rec=${uiState.recordingShortcutKey ?? ""}|dis=${uiState.settingsSaving || !uiState.connected}`;
+  const sig = `${getActiveLocale()}|${JSON.stringify(shortcuts)}|rec=${uiState.recordingShortcutKey ?? ""}|dis=${uiState.settingsSaving || !uiState.connected}`;
   if (sig === uiState.lastShortcutsSignature) {
     return;
   }
@@ -1159,7 +1262,7 @@ function renderShortcutsSettings(settings: PluginSettings): void {
 
     const label = document.createElement("span");
     label.className = "shortcut-item-label";
-    label.textContent = meta.label;
+    label.textContent = t(meta.labelKey);
     row.appendChild(label);
 
     const controls = document.createElement("div");
@@ -1176,13 +1279,13 @@ function renderShortcutsSettings(settings: PluginSettings): void {
     }
     recordBtn.disabled = disabled;
     recordBtn.textContent = isRecording
-      ? (meta.modifiersOnly ? "按修饰键+1~3…" : "请按组合键…")
+      ? (meta.modifiersOnly ? t("ui.recordPromptModifiers") : t("ui.recordPromptCombo"))
       : formatShortcutDisplay(rawVal, meta.modifiersOnly);
     recordBtn.title = isRecording
-      ? "按下新快捷键，Esc 取消，⌫ 禁用"
+      ? t("ui.recordHintRecording")
       : (meta.modifiersOnly
-        ? "点击录制修饰键（按修饰键+1~3）；与悬浮窗实时同步"
-        : "点击录制快捷键；与悬浮窗实时同步");
+        ? t("ui.recordHintModifiers")
+        : t("ui.recordHintCombo"));
     recordBtn.dataset.shortcutAction = "record";
     recordBtn.dataset.shortcutKey = meta.key;
     controls.appendChild(recordBtn);
@@ -1193,7 +1296,7 @@ function renderShortcutsSettings(settings: PluginSettings): void {
       anyCmdBtn.className = "shortcut-mini-btn";
       anyCmdBtn.disabled = disabled;
       anyCmdBtn.textContent = "⌘";
-      anyCmdBtn.title = "切换为任意 ⌘（不限左右 Command）";
+      anyCmdBtn.title = t("ui.recordAnyCmdTitle");
       anyCmdBtn.dataset.shortcutAction = "anycmd";
       anyCmdBtn.dataset.shortcutKey = meta.key;
       controls.appendChild(anyCmdBtn);
@@ -1205,7 +1308,9 @@ function renderShortcutsSettings(settings: PluginSettings): void {
       resetOneBtn.className = "shortcut-mini-btn";
       resetOneBtn.disabled = disabled;
       resetOneBtn.textContent = "↺";
-      resetOneBtn.title = `恢复默认（${formatShortcutDisplay(meta.defaultValue, meta.modifiersOnly)}）`;
+      resetOneBtn.title = t("ui.recordResetOneTitle", {
+        shortcut: formatShortcutDisplay(meta.defaultValue, meta.modifiersOnly),
+      });
       resetOneBtn.dataset.shortcutAction = "reset";
       resetOneBtn.dataset.shortcutKey = meta.key;
       controls.appendChild(resetOneBtn);
@@ -1217,7 +1322,7 @@ function renderShortcutsSettings(settings: PluginSettings): void {
       clearBtn.className = "shortcut-mini-btn";
       clearBtn.disabled = disabled;
       clearBtn.textContent = "×";
-      clearBtn.title = "清除并禁用此快捷键";
+      clearBtn.title = t("ui.recordClearTitle");
       clearBtn.dataset.shortcutAction = "clear";
       clearBtn.dataset.shortcutKey = meta.key;
       controls.appendChild(clearBtn);
@@ -1243,7 +1348,7 @@ function renderGeneratingBar(): void {
   if (isGenerating) {
     const modelId = active?.model || payload?.settings.model || "gemini-helium-low";
     const modelLabel = getModelDisplayLabel(modelId);
-    dom.generatingText.textContent = `正在用 ${modelLabel} 预测下一步提示词…`;
+    dom.generatingText.textContent = t("ui.generatingWithModel", { model: modelLabel });
     dom.generatingBar.hidden = false;
   } else {
     dom.generatingBar.hidden = true;
@@ -1282,7 +1387,7 @@ function renderContentArea(force: boolean): void {
       buildStateCard({
         iconHtml: ICONS.alert,
         isError: true,
-        title: "未连接到 Antigravity 宿主",
+        title: t("ui.emptyDisconnectedTitle"),
         description: uiState.connectingError,
       }),
     );
@@ -1317,10 +1422,10 @@ function renderContentArea(force: boolean): void {
       buildStateCard({
         iconHtml: ICONS.alert,
         isError: true,
-        title: "生成下一步提示词失败",
-        description: active.error || "预测模型返回异常，请稍后重试。",
+        title: t("ui.emptyErrorTitle"),
+        description: active.error || t("ui.emptyErrorFallback"),
         primaryAction: {
-          label: "重试",
+          label: t("ui.btnRetry"),
           onClick:
             /**
              * 触发错误态下的重新生成操作。
@@ -1350,10 +1455,10 @@ function renderContentArea(force: boolean): void {
       buildStateCard({
         iconHtml: ICONS.pause,
         isError: false,
-        title: "自动预测已暂停",
-        description: "开启后，每轮对话结束将自动在此生成下一步提示词建议。",
+        title: t("ui.emptyPausedTitle"),
+        description: t("ui.emptyPausedDesc"),
         primaryAction: {
-          label: "一键开启自动预测",
+          label: t("ui.btnEnableAuto"),
           onClick:
             /**
              * 一键重新开启自动预测总开关。
@@ -1375,12 +1480,12 @@ function renderContentArea(force: boolean): void {
       buildStateCard({
         iconHtml: ICONS.sparkles,
         isError: false,
-        title: "本轮已跳过自动预测",
+        title: t("ui.emptySkippedTitle"),
         description:
-          active.skipReason ||
-          "当前对话暂未触发自动预测，你也可以随时点击下方按钮手动生成。",
+          translateSkipReason(active.skipReason) ||
+          t("ui.emptySkippedDesc"),
         primaryAction: {
-          label: "手动生成建议",
+          label: t("ui.btnManualGenerate"),
           onClick:
             /**
              * 在跳过态下手动触发生成。
@@ -1401,12 +1506,11 @@ function renderContentArea(force: boolean): void {
     buildStateCard({
       iconHtml: ICONS.sparkles,
       isError: false,
-      title: "等待下一轮对话建议",
-      description:
-        "对话结束后会自动在此预测下一步提示词，也可点击右上角刷新手动生成。",
+      title: t("ui.emptyIdleTitle"),
+      description: t("ui.emptyIdleDesc"),
       primaryAction: active
         ? {
-            label: "立即手动生成",
+            label: t("ui.btnGenerateNow"),
             onClick:
               /**
                * 在空态下手动触发一次建议生成。
@@ -1582,7 +1686,7 @@ function buildSuggestionCard(
   if (isRecommended) {
     const recommendPill = document.createElement("span");
     recommendPill.className = "recommend-pill";
-    recommendPill.textContent = "推荐";
+    recommendPill.textContent = t("common.recommendedBadge");
     header.appendChild(recommendPill);
   }
 
@@ -1610,12 +1714,12 @@ function buildSuggestionCard(
   const sendBtn = document.createElement("button");
   sendBtn.type = "button";
   sendBtn.className = "btn btn-primary";
-  sendBtn.innerHTML = `${ICONS.send}<span>一键发送</span>`;
+  sendBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnSend")}</span>`;
   if (!uiState.canSendMessage) {
     sendBtn.disabled = true;
-    sendBtn.title = "当前视图不支持直接发送消息，请使用复制功能";
+    sendBtn.title = t("ui.btnSendUnsupportedTitle");
   } else {
-    sendBtn.title = "直接发送到当前打开的对话";
+    sendBtn.title = t("ui.btnSendTitle");
   }
   sendBtn.addEventListener(
     "click",
@@ -1629,12 +1733,12 @@ function buildSuggestionCard(
         return;
       }
       sendBtn.disabled = true;
-      sendBtn.innerHTML = `${ICONS.send}<span>发送中…</span>`;
+      sendBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnSending")}</span>`;
 
       const ok = await sendPromptToHost(item.prompt);
       if (ok) {
         sendBtn.classList.add("is-sent");
-        sendBtn.innerHTML = `${ICONS.check}<span>已发送</span>`;
+        sendBtn.innerHTML = `${ICONS.check}<span>${t("ui.btnSent")}</span>`;
         window.setTimeout(
           /**
            * 短暂展示已发送反馈后恢复按钮默认态。
@@ -1643,13 +1747,13 @@ function buildSuggestionCard(
            */
           () => {
             sendBtn.classList.remove("is-sent");
-            sendBtn.innerHTML = `${ICONS.send}<span>一键发送</span>`;
+            sendBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnSend")}</span>`;
             sendBtn.disabled = !uiState.canSendMessage;
           },
           1800,
         );
       } else {
-        sendBtn.innerHTML = `${ICONS.send}<span>一键发送</span>`;
+        sendBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnSend")}</span>`;
         sendBtn.disabled = !uiState.canSendMessage;
       }
     },
@@ -1659,8 +1763,8 @@ function buildSuggestionCard(
   const tweakBtn = document.createElement("button");
   tweakBtn.type = "button";
   tweakBtn.className = "btn btn-secondary";
-  tweakBtn.innerHTML = `${ICONS.edit}<span>微调发送</span>`;
-  tweakBtn.title = `微调内容后再发送 (快捷键 ${index + 1})`;
+  tweakBtn.innerHTML = `${ICONS.edit}<span>${t("ui.btnTweak")}</span>`;
+  tweakBtn.title = t("ui.btnTweakTitle", { index: index + 1 });
   tweakBtn.addEventListener(
     "click",
     /**
@@ -1677,8 +1781,8 @@ function buildSuggestionCard(
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "btn btn-ghost";
-  copyBtn.innerHTML = `${ICONS.copy}<span>复制</span>`;
-  copyBtn.title = "复制提示词到剪贴板";
+  copyBtn.innerHTML = `${ICONS.copy}<span>${t("ui.btnCopy")}</span>`;
+  copyBtn.title = t("ui.btnCopyTitle");
   copyBtn.addEventListener(
     "click",
     /**
@@ -1689,11 +1793,11 @@ function buildSuggestionCard(
     async () => {
       const copied = await copyTextToClipboard(item.prompt);
       if (!copied) {
-        showToast("复制失败，请手动选中文本复制", "error");
+        showToast(t("ui.toastCopyFailed"), "error");
         return;
       }
       copyBtn.classList.add("is-copied");
-      copyBtn.innerHTML = `${ICONS.check}<span>已复制</span>`;
+      copyBtn.innerHTML = `${ICONS.check}<span>${t("ui.btnCopied")}</span>`;
       window.setTimeout(
         /**
          * 恢复复制按钮默认样式与文案。
@@ -1702,7 +1806,7 @@ function buildSuggestionCard(
          */
         () => {
           copyBtn.classList.remove("is-copied");
-          copyBtn.innerHTML = `${ICONS.copy}<span>复制</span>`;
+          copyBtn.innerHTML = `${ICONS.copy}<span>${t("ui.btnCopy")}</span>`;
         },
         1600,
       );
@@ -1798,7 +1902,7 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
   const textarea = document.createElement("textarea");
   textarea.className = "editor-textarea";
   textarea.value = item.prompt;
-  textarea.setAttribute("aria-label", "微调下一步提示词");
+  textarea.setAttribute("aria-label", t("ui.editTextareaAria"));
 
   const editorFooter = document.createElement("div");
   editorFooter.className = "editor-footer";
@@ -1806,8 +1910,8 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
   const hint = document.createElement("span");
   hint.className = "editor-hint";
   hint.textContent = uiState.canSendMessage
-    ? "⌘/Ctrl+Enter 发送 · Esc 取消"
-    : "Esc 取消";
+    ? t("ui.editHintSend")
+    : t("ui.editHintCancelOnly");
 
   const editorActions = document.createElement("div");
   editorActions.className = "editor-actions";
@@ -1815,16 +1919,16 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "btn btn-secondary";
-  cancelBtn.textContent = "取消";
+  cancelBtn.textContent = t("common.cancel");
 
   const confirmBtn = document.createElement("button");
   confirmBtn.type = "button";
   confirmBtn.className = "btn btn-primary";
   if (uiState.canSendMessage) {
-    confirmBtn.innerHTML = `${ICONS.send}<span>确认发送</span>`;
+    confirmBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnConfirmSend")}</span>`;
   } else {
-    confirmBtn.innerHTML = `${ICONS.copy}<span>复制修改内容</span>`;
-    confirmBtn.title = "当前视图不支持直接发送，点击将修改后的提示词复制到剪贴板";
+    confirmBtn.innerHTML = `${ICONS.copy}<span>${t("ui.btnCopyEdited")}</span>`;
+    confirmBtn.title = t("ui.btnCopyEditedTitle");
   }
 
   /**
@@ -1838,7 +1942,7 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
     }
     const text = textarea.value.trim();
     if (!text) {
-      showToast("提示词内容不能为空", "error");
+      showToast(t("ui.toastPromptEmpty"), "error");
       textarea.focus();
       return;
     }
@@ -1846,10 +1950,10 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
     if (!uiState.canSendMessage) {
       const copied = await copyTextToClipboard(text);
       if (copied) {
-        showToast("已复制修改后的提示词", "success");
+        showToast(t("ui.toastCopiedEdited"), "success");
         closeInlineEditor();
       } else {
-        showToast("复制失败，请手动复制", "error");
+        showToast(t("ui.toastCopyEditedFailed"), "error");
       }
       return;
     }
@@ -1858,7 +1962,7 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
     textarea.disabled = true;
     cancelBtn.disabled = true;
     confirmBtn.disabled = true;
-    confirmBtn.innerHTML = `${ICONS.send}<span>发送中…</span>`;
+    confirmBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnSending")}</span>`;
 
     const ok = await sendPromptToHost(text);
     if (ok) {
@@ -1872,7 +1976,7 @@ function openInlineEditor(conversationId: string, item: SuggestionItem): void {
     textarea.disabled = false;
     cancelBtn.disabled = false;
     confirmBtn.disabled = false;
-    confirmBtn.innerHTML = `${ICONS.send}<span>确认发送</span>`;
+    confirmBtn.innerHTML = `${ICONS.send}<span>${t("ui.btnConfirmSend")}</span>`;
     textarea.focus();
   };
 
@@ -2001,13 +2105,13 @@ function closeInlineEditor(): void {
  */
 function renderFooter(): void {
   if (!uiState.connected) {
-    dom.footerMeta.textContent = uiState.connectingError ? "未连接宿主" : "正在连接宿主…";
+    dom.footerMeta.textContent = uiState.connectingError ? t("ui.footerDisconnected") : t("ui.footerConnecting");
     return;
   }
 
   const payload = uiState.payload;
   if (!payload) {
-    dom.footerMeta.textContent = "加载中…";
+    dom.footerMeta.textContent = t("ui.footerLoading");
     return;
   }
 
@@ -2074,7 +2178,7 @@ async function fetchSuggestions(options?: {
     }
   } catch (error) {
     if (!options?.silent) {
-      showToast(`拉取建议失败：${formatErrorMessage(error)}`, "error");
+      showToast(t("ui.toastFetchFailed", { error: formatErrorMessage(error) }), "error");
     }
   } finally {
     uiState.pollInFlight = false;
@@ -2167,7 +2271,7 @@ async function handleRegenerate(): Promise<void> {
       showToast(errorText, "error");
     }
   } catch (error) {
-    showToast(`重新生成失败：${formatErrorMessage(error)}`, "error");
+    showToast(t("ui.toastRegenerateFailed", { error: formatErrorMessage(error) }), "error");
   } finally {
     uiState.regeneratingRequest = false;
     renderHeader();
@@ -2212,12 +2316,12 @@ async function handleDismissSuggestions(): Promise<void> {
     const { payload, errorText } = extractPayloadFromToolResult(result);
     if (payload) {
       applyPayload(payload);
-      showToast("已清空当前建议", "info");
+      showToast(t("ui.toastDismissed"), "info");
     } else if (errorText) {
       showToast(errorText, "error");
     }
   } catch (error) {
-    showToast(`清空失败：${formatErrorMessage(error)}`, "error");
+    showToast(t("ui.toastDismissFailed", { error: formatErrorMessage(error) }), "error");
   } finally {
     uiState.dismissingRequest = false;
     renderHeader();
@@ -2227,15 +2331,15 @@ async function handleDismissSuggestions(): Promise<void> {
 /**
  * 保存插件设置变更并立即同步最新面板状态。
  *
- * @param {Partial<Pick<PluginSettings, "enabled" | "enableCli" | "model" | "suggestionCount">>} patch 待更新的设置字段
+ * @param {Partial<Pick<PluginSettings, "enabled" | "model" | "suggestionCount">>} patch 待更新的设置字段
  * @returns {Promise<void>}
  */
 async function handleUpdateSettings(
   patch: Partial<
     Pick<
       PluginSettings,
+      | "language"
       | "enabled"
-      | "enableCli"
       | "overlayEnabled"
       | "overlayGlassEnabled"
       | "enableCombinedTitle"
@@ -2274,12 +2378,12 @@ async function handleUpdateSettings(
     const { payload, errorText } = extractPayloadFromToolResult(result);
     if (payload) {
       applyPayload(payload);
-      showToast("设置已保存", "success");
+      showToast(t("ui.toastSettingsSaved"), "success");
     } else if (errorText) {
       showToast(errorText, "error");
     }
   } catch (error) {
-    showToast(`保存设置失败：${formatErrorMessage(error)}`, "error");
+    showToast(t("ui.toastSettingsSaveFailed", { error: formatErrorMessage(error) }), "error");
   } finally {
     uiState.settingsSaving = false;
     renderSettingsDrawer();
@@ -2393,6 +2497,18 @@ function bindDomEvents(): void {
     },
   );
 
+  dom.settingLanguage.addEventListener(
+    "change",
+    /**
+     * 处理界面语言下拉选择变更，持久化至 config.json 并实时热切换。
+     *
+     * @returns {void}
+     */
+    () => {
+      void handleUpdateSettings({ language: dom.settingLanguage.value });
+    },
+  );
+
   dom.settingEnabled.addEventListener(
     "change",
     /**
@@ -2457,18 +2573,6 @@ function bindDomEvents(): void {
     },
   );
 
-  dom.settingOverlayEnabled.addEventListener(
-    "change",
-    /**
-     * 处理桌面悬浮窗开关切换。
-     *
-     * @returns {void}
-     */
-    () => {
-      void handleUpdateSettings({ overlayEnabled: dom.settingOverlayEnabled.checked });
-    },
-  );
-
   dom.settingOverlayGlass.addEventListener(
     "change",
     /**
@@ -2493,18 +2597,6 @@ function bindDomEvents(): void {
       if (Number.isInteger(minutes) && minutes >= 1 && minutes <= 60) {
         void handleUpdateSettings({ quotaRefreshMinutes: minutes });
       }
-    },
-  );
-
-  dom.settingEnableCli.addEventListener(
-    "change",
-    /**
-     * 处理包含 CLI 会话开关切换。
-     *
-     * @returns {void}
-     */
-    () => {
-      void handleUpdateSettings({ enableCli: dom.settingEnableCli.checked });
     },
   );
 
@@ -2739,7 +2831,7 @@ function bindDomEvents(): void {
             event.code !== "ShiftRight"
           ) {
             showToast(
-              meta.modifiersOnly ? "请按住修饰键再按 1~3" : "需搭配至少一个修饰键（或 F1~F12）",
+              meta.modifiersOnly ? t("ui.recordNeedModifiers") : t("ui.recordNeedModifierOrFn"),
               "error",
             );
           }
@@ -2841,7 +2933,7 @@ function registerAppHandlers(): void {
       renderSettingsDrawer();
       renderGeneratingBar();
       if (params?.reason) {
-        showToast(`操作已取消：${params.reason}`, "info");
+        showToast(t("ui.toastActionCancelled", { reason: params.reason }), "info");
       }
     };
 
@@ -2887,6 +2979,7 @@ function startRelativeTimeTicker(): void {
  * @returns {Promise<void>}
  */
 async function bootstrap(): Promise<void> {
+  applyStaticI18n();
   bindDomEvents();
   registerAppHandlers();
   renderHeader();
@@ -2916,7 +3009,7 @@ async function bootstrap(): Promise<void> {
     }
   } catch (error) {
     uiState.connected = false;
-    uiState.connectingError = `无法建立 MCP App 连接：${formatErrorMessage(error)}`;
+    uiState.connectingError = t("ui.errorConnectFailed", { error: formatErrorMessage(error) });
     renderHeader();
     renderFooter();
     renderContentArea(true);

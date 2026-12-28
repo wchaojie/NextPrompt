@@ -15,6 +15,7 @@ import {
   validateModelId,
 } from './config.mjs';
 import { withFileLock } from './storage.mjs';
+import { t } from './i18n.mjs';
 
 /** 幂等迁移完成标记文件名 */
 export const MIGRATION_MARKER_NAME = '.migrated-v1';
@@ -221,13 +222,21 @@ export function inspectLegacyPlugins(options = {}) {
   const active = Boolean(legacyDir) && !disabled && hasValidLegacyTitleHook(legacyDir);
   const skillConflict = Boolean(legacyDir) && !disabled && fs.existsSync(path.join(legacyDir, 'skills', 'agy-title', 'SKILL.md'));
 
+  const localeOpts = {
+    locale: options.locale,
+    language: options.language ?? options.config?.language,
+    env,
+  };
   const warnings = [];
   if (active || skillConflict) {
-    warnings.push('检测到旧版 agy-title 插件仍处于启用状态，建议卸载（历史标题锁已自动继承）');
+    warnings.push(t('backend.migration.legacyTitle', undefined, localeOpts));
   }
   if (legacyNpActive) {
-    warnings.push('检测到更名前的旧插件入口 agy-next-prompt 残留，建议卸载或移除旧软链接避免重复加载');
+    warnings.push(t('backend.migration.legacyNextPrompt', undefined, localeOpts));
   }
+
+  const sep = t('backend.migration.warningSep', undefined, localeOpts);
+  const end = t('backend.migration.warningEnd', undefined, localeOpts);
 
   return {
     installed: Boolean(legacyDir),
@@ -236,7 +245,7 @@ export function inspectLegacyPlugins(options = {}) {
     pluginDir: legacyDir,
     legacyNextPromptInstalled: legacyNpInstalled,
     legacyNextPromptDir: legacyNpInstalled ? legacyNpPath : null,
-    warning: warnings.length > 0 ? `${warnings.join('；')}。` : null,
+    warning: warnings.length > 0 ? `${warnings.join(sep)}${end}` : null,
   };
 }
 

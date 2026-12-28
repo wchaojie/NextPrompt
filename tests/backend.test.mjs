@@ -123,7 +123,7 @@ test('配置读写、默认模型与安全校验', (t) => {
   assert.equal(initial.model, 'gemini-helium-low');
   assert.equal(DEFAULT_MODEL, 'gemini-helium-low');
   assert.deepEqual(initial, DEFAULT_CONFIG);
-  assert.equal(initial.enableCli, false);
+  assert.equal('enableCli' in initial, false);
   assert.equal(initial.suggestionCount, 3);
   assert.equal(initial.overlayScale, 1.0);
   assert.equal(initial.overlaySyncFocusedConversation, true);
@@ -136,15 +136,15 @@ test('配置读写、默认模型与安全校验', (t) => {
     (m) => m.id === 'gemini-helium-low',
   ));
 
-  // 验证补丁原子写入与重新读取
+  // 验证补丁原子写入与重新读取（并确认旧字段 enableCli 会被安全忽略）
   const updated = saveConfigPatch(dataDir, {
     enabled: false,
-    enableCli: true,
+    enableCli: false,
     model: 'gemini-helium-medium',
     suggestionCount: 2,
   });
   assert.equal(updated.enabled, false);
-  assert.equal(updated.enableCli, true);
+  assert.equal('enableCli' in updated, false);
   assert.equal(updated.model, 'gemini-helium-medium');
   assert.equal(updated.suggestionCount, 2);
   assert.deepEqual(loadConfig(dataDir), updated);
@@ -825,13 +825,12 @@ test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t
     name: 'update_settings',
     arguments: {
       enabled: true,
-      enableCli: true,
       model: 'gemini-helium-high',
       suggestionCount: 2,
       overlayShortcuts: { regenerate: 'ctrl+opt+r', toggleCollapsed: '' },
     },
   });
-  assert.equal(updateRes.structuredContent.settings.enableCli, true);
+  assert.equal('enableCli' in updateRes.structuredContent.settings, false);
   assert.equal(updateRes.structuredContent.settings.model, 'gemini-helium-high');
   assert.equal(updateRes.structuredContent.settings.suggestionCount, 2);
   assert.equal(updateRes.structuredContent.settings.overlayShortcuts.regenerate, 'ctrl+opt+r');
@@ -1268,7 +1267,6 @@ test('CLI 来源终端应用识别与 Stop Hook 透传持久化', (t) => {
     name: '',
   });
 
-  saveConfigPatch(dataDir, { enableCli: true });
   const dispatched = [];
   const res = handleHookEvent(
     { hookEventName: 'Stop', conversationId: cid, transcriptPath, cwd: '/work/cli-demo' },

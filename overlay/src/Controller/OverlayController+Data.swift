@@ -18,7 +18,7 @@ extension OverlayController {
                 if hotkeyManager?.isRegistered != true {
                     hotkeyManager?.registerAll()
                 }
-                showToast("辅助功能已授权，现在支持一键填充与发送", showPermissionAction: false)
+                showToast(L("overlay.toast.accessibilityGranted"), showPermissionAction: false)
             }
         }
         let nextPluginStatus = PluginInstaller.inspect()
@@ -72,6 +72,17 @@ extension OverlayController {
             return
         }
         let isUiReady = (panel != nil && petPanel != nil)
+        let nextLang = I18n.normalizeLanguageSetting(cfg.language) ?? "auto"
+        let localeChanged = I18n.shared.setLanguage(nextLang)
+        currentLanguage = I18n.shared.configuredLanguage
+        if localeChanged {
+            lastDataSignature = ""
+            lastDisplayedResetKey = ""
+            if isUiReady {
+                rebuildUI()
+                applyUsageFooterState()
+            }
+        }
         if let model = cfg.model, !model.isEmpty {
             currentModel = model
         }
@@ -531,6 +542,7 @@ extension OverlayController {
         let permFlag = lastAccessibilityTrusted ? "1" : "0"
         let enabledFlag = autoPredictEnabled ? "1" : "0"
         let scaleFlag = "\(Int(round(overlayScale * 100)))"
+        let langFlag = "\(I18n.shared.configuredLanguage):\(I18n.shared.activeLocale)"
         let shortcutFlag = overlayShortcuts.signature
         let counts = clientTabCounts()
         let tabFlag = "\(activeClientTab.rawValue)|a\(counts[.app] ?? 0)|c\(counts[.cli] ?? 0)|i\(counts[.ide] ?? 0)"
@@ -546,9 +558,12 @@ extension OverlayController {
             return "\(cid.prefix(8)):\(t):\(ts)"
         }.joined(separator: ",")
         guard let t = displayThread else {
-            return "none|\(tabFlag)|\(latestFlag)|\(historyFlag)|\(collapsedFlag)|\(compactFlag)|\(layoutFlag)|\(settingsFlag)|\(pinFlag)|\(permFlag)|\(enabledFlag)|sc\(scaleFlag)|hk\(shortcutFlag)|pi\(pluginFlag)|tl\(titleListFlag)|m\(minuteBucket)|\(toastFlag)"
+            return "none|\(tabFlag)|\(latestFlag)|\(historyFlag)|\(collapsedFlag)|\(compactFlag)|\(layoutFlag)|\(settingsFlag)|\(pinFlag)|\(permFlag)|\(enabledFlag)|sc\(scaleFlag)|lg\(langFlag)|hk\(shortcutFlag)|pi\(pluginFlag)|tl\(titleListFlag)|m\(minuteBucket)|\(toastFlag)"
         }
-        let ids = (t.suggestions ?? []).map { "\($0.id):\($0.tag):\($0.prompt)" }.joined(separator: ";")
-        return "\(t.conversationId)|\(t.status)|\(t.title ?? "")|\(t.updatedAt ?? 0)|\(t.error ?? "")|\(ids)|\(tabFlag)|\(latestFlag)|\(historyFlag)|\(collapsedFlag)|\(compactFlag)|\(layoutFlag)|\(settingsFlag)|\(pinFlag)|\(permFlag)|\(enabledFlag)|sc\(scaleFlag)|hk\(shortcutFlag)|pi\(pluginFlag)|tl\(titleListFlag)|m\(minuteBucket)|\(toastFlag)"
+        let ids = (t.suggestions ?? []).map { item in
+            let used = isSuggestionUsed(item, in: t) ? "1" : "0"
+            return "\(item.id):\(item.tag):\(item.prompt):u\(used)"
+        }.joined(separator: ";")
+        return "\(t.conversationId)|\(t.status)|\(t.title ?? "")|\(t.updatedAt ?? 0)|\(t.error ?? "")|\(ids)|\(tabFlag)|\(latestFlag)|\(historyFlag)|\(collapsedFlag)|\(compactFlag)|\(layoutFlag)|\(settingsFlag)|\(pinFlag)|\(permFlag)|\(enabledFlag)|sc\(scaleFlag)|lg\(langFlag)|hk\(shortcutFlag)|pi\(pluginFlag)|tl\(titleListFlag)|m\(minuteBucket)|\(toastFlag)"
     }
 }

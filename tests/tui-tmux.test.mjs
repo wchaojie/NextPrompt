@@ -139,7 +139,7 @@ test('Stop Hook 与 Worker 透传持久化 tmuxPane/tmuxSocket，且面板输出
     'utf8',
   );
 
-  saveConfigPatch(dataDir, { enableCli: true, enableCombinedTitle: false });
+  saveConfigPatch(dataDir, { enableCombinedTitle: false });
 
   let capturedPayload = null;
   const hookEnv = {
@@ -442,12 +442,12 @@ test('parseCliArgs、runInjectCommand 与 config/doctor CLI 子命令工作正�
   // 通过子进程验证 config 与 doctor 子命令
   const cfgProc = spawnSync(
     process.execPath,
-    [HOOK_SCRIPT, 'config', '--data-dir', dataDir, '--enable-cli', 'true', '--overlay', 'false', '--suggestion-count', '2'],
+    [HOOK_SCRIPT, 'config', '--data-dir', dataDir, '--overlay', 'false', '--suggestion-count', '2'],
     { encoding: 'utf8', env: { ...process.env, AGY_NEXT_PROMPT_DISABLE_OVERLAY: '1' } },
   );
   assert.equal(cfgProc.status, 0, cfgProc.stderr);
   const cfgOut = JSON.parse(cfgProc.stdout);
-  assert.equal(cfgOut.config.enableCli, true);
+  assert.equal('enableCli' in cfgOut.config, false);
   assert.equal(cfgOut.config.overlayEnabled, false);
   assert.equal(cfgOut.config.suggestionCount, 2);
 
@@ -475,7 +475,6 @@ test('TUI 中文宽度裁剪、按键解析、窄屏渲染与 popup 交互状态
 
   const dataDir = createTempDir(t);
   const cid = 'eeeeeeee-5555-4555-8555-555555555555';
-  saveConfigPatch(dataDir, { enableCli: false });
   saveThreadState(dataDir, cid, {
     client: 'cli',
     title: '🔧 Debian TUI 验证会话',
@@ -502,7 +501,7 @@ test('TUI 中文宽度裁剪、按键解析、窄屏渲染与 popup 交互状态
     assert.equal(displayWidth(stripAnsi(line)) <= 60, true, `超出窄屏宽度：${stripAnsi(line)}`);
   }
 
-  // 模拟 popup 模式按键流：先按 e 一键开启 enableCli，再按 2 填入第 2 条并自动退出
+  // 模拟 popup 模式按键流：按 2 填入第 2 条并自动退出
   const stdin = createMockTtyStdin();
   const stdout = createMockTtyStdout({ columns: 88, rows: 14 });
   const injectedRecords = [];
@@ -524,9 +523,6 @@ test('TUI 中文宽度裁剪、按键解析、窄屏渲染与 popup 交互状态
       return { ok: true, action: 'injected', pane: String(opts.pane) };
     },
   });
-
-  stdin.emit('data', 'e');
-  assert.equal(loadConfig(dataDir).enableCli, true);
 
   stdin.emit('data', '2');
   const exitCode = await tuiPromise;

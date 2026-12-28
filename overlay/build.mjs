@@ -95,7 +95,18 @@ function buildInfoPlist(appVersion) {
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
+  <string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>en</string>
+    <string>ja</string>
+    <string>ko</string>
+    <string>es</string>
+    <string>fr</string>
+    <string>de</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>NextPrompt</string>
   <key>CFBundleIdentifier</key>
@@ -188,7 +199,7 @@ function copyDirectoryRecursive(srcDir, dstDir) {
 /**
  * 在 .app Resources 中组装零 node_modules 依赖的离线插件包（plugin-bundle）：
  * - 使用 esbuild 将 src/mcp-server.mjs 打包为单文件 dist/mcp-server.mjs；
- * - 复制 plugin.json、hooks.json、prompts/、skills/、src/、assets/logo.svg 与 dist/panel.html；
+ * - 复制 plugin.json、hooks.json、prompts/、skills/、src/、assets/logo.png 与 dist/panel.html；
  * - 生成指向 dist/mcp-server.mjs 的 mcp_config.json 与最小 package.json（保留 type: module）。
  * @param {string} resourcesDir NextPrompt.app/Contents/Resources 目录
  * @returns {Promise<{ bundleDir: string, mcpSizeKiB: string }>} 打包结果
@@ -229,7 +240,7 @@ async function buildEmbeddedPluginBundle(resourcesDir) {
   });
 
   // 复制静态清单、脚本、提示词、Skill 与已构建面板 HTML
-  for (const relFile of ['plugin.json', 'hooks.json', path.join('assets', 'logo.svg'), path.join('dist', 'panel.html')]) {
+  for (const relFile of ['plugin.json', 'hooks.json', path.join('assets', 'logo.png'), path.join('dist', 'panel.html')]) {
     const srcPath = path.join(PLUGIN_PROJECT_ROOT, relFile);
     if (!fs.existsSync(srcPath)) {
       throw new Error(`缺少内置插件包必需文件：${srcPath}`);
@@ -239,7 +250,7 @@ async function buildEmbeddedPluginBundle(resourcesDir) {
     fs.copyFileSync(srcPath, dstPath);
   }
 
-  for (const relDir of ['prompts', 'skills', 'src']) {
+  for (const relDir of ['prompts', 'skills', 'src', 'locales']) {
     copyDirectoryRecursive(path.join(PLUGIN_PROJECT_ROOT, relDir), path.join(bundleDir, relDir));
   }
 
@@ -309,6 +320,12 @@ async function buildOverlayApp() {
   if (fs.existsSync(iconSrc)) {
     fs.copyFileSync(iconSrc, iconDst);
   }
+
+  // 同步复制多语言词条目录至 .app Resources/locales，供原生 Swift 悬浮窗运行时热加载
+  const localesSrc = path.join(PLUGIN_PROJECT_ROOT, 'locales');
+  const localesDst = path.join(resourcesDir, 'locales');
+  fs.rmSync(localesDst, { recursive: true, force: true });
+  copyDirectoryRecursive(localesSrc, localesDst);
 
   // 组装零 node_modules 依赖的离线插件包到 Resources/plugin-bundle
   const { mcpSizeKiB } = await buildEmbeddedPluginBundle(resourcesDir);

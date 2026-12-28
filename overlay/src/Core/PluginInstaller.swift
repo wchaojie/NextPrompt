@@ -44,14 +44,14 @@ enum PluginInstallError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .bundleMissing:
-            return "应用内缺少完整内置插件包，请通过 npm run build:overlay 重新构建"
+            return L("overlay.plugin.errBundleMissing")
         case .symlinkProtected(let path, let broken):
             if broken {
-                return "目标路径是已失效的软链接（\(path)），请先手动移除后再点击一键安装"
+                return L("overlay.plugin.errSymlinkBroken", ["path": path])
             }
-            return "目标路径已是软链接（\(path)），为保护开发目录已跳过覆盖"
+            return L("overlay.plugin.errSymlinkProtected", ["path": path])
         case .copyFailed(let detail):
-            return "安装插件失败：\(detail)"
+            return L("overlay.plugin.errCopyFailed", ["detail": detail])
         }
     }
 }
@@ -247,12 +247,12 @@ enum PluginInstaller {
         var warnings: [String] = []
         let nodeInfo = detectNodeRuntime(preferredNodeBin: preferredNodeBin)
         if nodeInfo.path == nil {
-            warnings.append("未检测到 Node.js，请安装 Node.js >= 22.13.0")
+            warnings.append(L("overlay.plugin.warnNoNode"))
         } else if !nodeInfo.meetsMinimum {
-            warnings.append("当前 Node \(nodeInfo.version ?? "") 低于 22.13.0，建议升级以启用完整 SQLite 能力")
+            warnings.append(L("overlay.plugin.warnOldNode", ["ver": nodeInfo.version ?? ""]))
         }
         if !hasAgyCli() {
-            warnings.append("未检测到 agy CLI，请确认已安装并登录 agy")
+            warnings.append(L("overlay.plugin.warnNoAgy"))
         }
 
         do {

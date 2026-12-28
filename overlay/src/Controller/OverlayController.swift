@@ -67,6 +67,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 当前手动选中的历史会话 ID；为 nil 时表示自动跟随最新会话
     var selectedConversationId: String? = nil
     var currentModel: String = "gemini-helium-low"
+    /// 当前配置的界面语言（"auto" 或 8 语种代码，与 config.json 的 language 双向同步）
+    var currentLanguage: String = "auto"
     /// 自动预测总开关（与 config.json 的 enabled 双向同步）
     var autoPredictEnabled: Bool = true
     /// 悬浮窗外层底色不透明度（对应 config.json 的 overlayOpacity，范围 0.3～1.0，支持热更新）
@@ -145,6 +147,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 当前轻提示归属的建议卡片 ID；为 nil 时作为全局提示展示
     var toastTargetItemId: String?
     var toastShowPermissionAction: Bool = false
+    /// 已执行过点击填充、复制或发送操作的建议指纹集合（用于整张提示词卡片置灰反馈）
+    var usedSuggestionKeys: Set<String> = []
+    /// 已使用建议指纹的插入顺序队列（用于超出上限时按 FIFO 淘汰旧记录，控制常驻内存占用）
+    var usedSuggestionOrder: [String] = []
+    /// 允许保留的已使用建议指纹最大数量
+    let maxUsedSuggestionHistory: Int = 256
     var isAntigravityActive: Bool = true
     /// Antigravity 主窗口当前是否在任意显示器的活跃 Space 上可见（未最小化、未隐藏、未切走）
     var isAntigravityVisibleOnScreen: Bool = true
@@ -245,6 +253,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         self.pluginRoot = pluginRoot
         self.nodeBin = nodeBin
         self.windowState = OverlayController.loadWindowState(dataDir: dataDir)
+        I18n.shared.configure(pluginRoot: pluginRoot, language: nil)
         super.init()
     }
 
@@ -825,6 +834,33 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// - Returns: 匹配到的运行应用实例，未运行时返回 nil
     func findRunningAntigravityApp() -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first(where: { isAntigravityDesktopApp($0) })
+    }
+
+    /// 精确判断给定运行应用是否为 Antigravity IDE 主进程（排除桌面端、Helper 与悬浮窗自身）
+    /// - Parameter app: 待判断的运行应用
+    /// - Returns: 是 Antigravity IDE 主进程返回 true
+    func isAntigravityIdeApp(_ app: NSRunningApplication) -> Bool {
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return false
+        }
+        guard app.activationPolicy == .regular else {
+            return false
+        }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        if bid == "com.google.antigravity-ide" {
+            return true
+        }
+        if !bid.isEmpty {
+            return false
+        }
+        let name = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return name == "antigravity ide"
+    }
+
+    /// 查找运行中的 Antigravity IDE 主应用
+    /// - Returns: 匹配到的运行应用实例，未运行时返回 nil
+    func findRunningAntigravityIdeApp() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first(where: { isAntigravityIdeApp($0) })
     }
 
     /// 判断目标运行应用是否属于 Antigravity 桌面端或悬浮窗自身

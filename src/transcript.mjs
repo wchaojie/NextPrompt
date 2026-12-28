@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { expandHome } from './config.mjs';
+import { t } from './i18n.mjs';
 import { validateConversationId } from './storage.mjs';
 
 /** 上下文提取与指纹策略版本号，规则变更时递增以触发重新预测 */
@@ -182,7 +183,7 @@ export function checkSqliteAvailability() {
   }
   return {
     ok: false,
-    reason: `当前 Node (${process.version}) 不支持免标志 node:sqlite，请升级至 Node.js >= 22.13.0`,
+    reason: t('backend.transcript.sqliteUnsupported', { version: process.version }),
   };
 }
 

@@ -13,16 +13,18 @@
       <div class="header-row header-top">
         <div class="header-brand">
           <h1 class="panel-title">Next Prompt</h1>
-          <span id="auto-status-badge" class="status-pill is-on" title="自动预测状态">
+          <span id="auto-status-badge" class="status-pill is-on" data-i18n-title="ui.autoStatusTitle" title="自动预测状态">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="auto-status-text">自动开启</span>
+            <span id="auto-status-text" data-i18n="ui.autoOn">自动开启</span>
           </span>
         </div>
-        <div class="header-actions" role="toolbar" aria-label="面板操作">
+        <div class="header-actions" role="toolbar" data-i18n-aria-label="ui.toolbarAria" aria-label="面板操作">
           <button
             id="btn-regenerate"
             type="button"
             class="icon-btn"
+            data-i18n-title="ui.regenerateTitle"
+            data-i18n-aria-label="ui.regenerateAria"
             title="重新生成建议 (R)"
             aria-label="重新生成建议"
           >
@@ -35,6 +37,8 @@
             id="btn-dismiss"
             type="button"
             class="icon-btn"
+            data-i18n-title="ui.dismissTitle"
+            data-i18n-aria-label="ui.dismissTitle"
             title="清空当前建议"
             aria-label="清空当前建议"
             disabled
@@ -51,6 +55,8 @@
             id="btn-settings"
             type="button"
             class="icon-btn is-active"
+            data-i18n-title="ui.settingsTitle"
+            data-i18n-aria-label="ui.settingsToggleAria"
             title="面板设置"
             aria-label="展开或收起设置"
             aria-expanded="true"
@@ -75,7 +81,7 @@
           <line x1="12" y1="16" x2="12" y2="12" />
           <line x1="12" y1="8" x2="12.01" y2="8" />
         </svg>
-        <span>当前视图不支持直接发送消息，可使用复制功能粘贴到对话</span>
+        <span data-i18n="ui.capabilityBanner">当前视图不支持直接发送消息，可使用复制功能粘贴到对话</span>
       </div>
 
       <!-- 检测到旧版独立 agy-title 插件残留时的卸载提醒条 -->
@@ -90,11 +96,26 @@
     </header>
 
     <!-- 可折叠内联设置抽屉（默认展开） -->
-    <section id="settings-drawer" class="settings-drawer" aria-label="插件设置">
+    <section id="settings-drawer" class="settings-drawer" data-i18n-aria-label="ui.settingsDrawerAria" aria-label="插件设置">
       <div class="setting-row">
         <div class="setting-info">
-          <span class="setting-label">自动预测提示词</span>
-          <span class="setting-desc">每轮对话结束后自动在后台生成</span>
+          <label class="setting-label" for="setting-language" data-i18n="common.languageLabel">界面语言</label>
+          <span class="setting-desc" data-i18n="common.languageDesc">默认自动读取系统语言，也可手动指定</span>
+        </div>
+        <div class="select-wrap setting-select-wrap">
+          <select id="setting-language" class="setting-select">
+            <option value="auto">跟随系统</option>
+          </select>
+          <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-label" data-i18n="ui.settingAutoPredict">自动预测提示词</span>
+          <span class="setting-desc" data-i18n="ui.settingAutoPredictDesc">每轮对话结束后自动在后台生成</span>
         </div>
         <label class="toggle-switch">
           <input id="setting-enabled" type="checkbox" checked />
@@ -103,7 +124,7 @@
       </div>
 
       <div class="setting-row">
-        <label class="setting-label" for="setting-model">预测模型</label>
+        <label class="setting-label" for="setting-model" data-i18n="ui.settingModel">预测模型</label>
         <div class="select-wrap setting-select-wrap">
           <select id="setting-model" class="setting-select">
             <option value="gemini-helium-low">gemini-helium-low</option>
@@ -115,8 +136,8 @@
       </div>
 
       <div class="setting-row">
-        <span class="setting-label">建议条数</span>
-        <div id="setting-count-group" class="segmented-control" role="radiogroup" aria-label="建议条数">
+        <span class="setting-label" data-i18n="ui.settingCount">建议条数</span>
+        <div id="setting-count-group" class="segmented-control" role="radiogroup" data-i18n-aria-label="ui.settingCount" aria-label="建议条数">
           <button type="button" class="seg-btn" data-count="1" aria-checked="false" role="radio">1 条</button>
           <button type="button" class="seg-btn" data-count="2" aria-checked="false" role="radio">2 条</button>
           <button type="button" class="seg-btn is-active" data-count="3" aria-checked="true" role="radio">3 条</button>
@@ -125,8 +146,8 @@
 
       <div class="setting-row">
         <div class="setting-info">
-          <span class="setting-label">自动维护会话标题</span>
-          <span class="setting-desc">开启预测时单次合并生成；停用预测时自动切换纯命名模式</span>
+          <span class="setting-label" data-i18n="ui.settingCombinedTitle">自动维护会话标题</span>
+          <span class="setting-desc" data-i18n="ui.settingCombinedTitleDesc">开启预测时单次合并生成；停用预测时自动切换纯命名模式</span>
         </div>
         <label class="toggle-switch">
           <input id="setting-combined-title" type="checkbox" checked />
@@ -136,8 +157,8 @@
 
       <div class="setting-row">
         <div class="setting-info">
-          <span class="setting-label">CLI 自动命名</span>
-          <span class="setting-desc">为 agy CLI 终端会话自动维护「emoji 对象｜目标」标题</span>
+          <span class="setting-label" data-i18n="ui.settingTitleEnableCli">CLI 自动命名</span>
+          <span class="setting-desc" data-i18n="ui.settingTitleEnableCliDesc">为 agy CLI 终端会话自动维护「emoji 对象｜目标」标题</span>
         </div>
         <label class="toggle-switch">
           <input id="setting-title-enable-cli" type="checkbox" checked />
@@ -146,10 +167,10 @@
       </div>
 
       <div class="setting-row">
-        <label class="setting-label" for="setting-title-model">纯命名轻量模型</label>
+        <label class="setting-label" for="setting-title-model" data-i18n="ui.settingTitleModel">纯命名轻量模型</label>
         <div class="select-wrap setting-select-wrap">
           <select id="setting-title-model" class="setting-select">
-            <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low</option>
+            <option value="gemini-helium-low">gemini-helium-low</option>
           </select>
           <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="6 9 12 15 18 9" />
@@ -159,19 +180,8 @@
 
       <div class="setting-row">
         <div class="setting-info">
-          <span class="setting-label">桌面悬浮窗</span>
-          <span class="setting-desc">悬浮显示建议，点击文本填充，右侧按钮发送或复制</span>
-        </div>
-        <label class="toggle-switch">
-          <input id="setting-overlay-enabled" type="checkbox" checked />
-          <span class="toggle-track" aria-hidden="true"></span>
-        </label>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-label">悬浮窗磨砂玻璃</span>
-          <span class="setting-desc">开启实时模糊背景；切桌面闪灰时可关闭</span>
+          <span class="setting-label" data-i18n="ui.settingOverlayGlass">悬浮窗磨砂玻璃</span>
+          <span class="setting-desc" data-i18n="ui.settingOverlayGlassDesc">开启实时模糊背景；切桌面闪灰时可关闭</span>
         </div>
         <label class="toggle-switch">
           <input id="setting-overlay-glass" type="checkbox" checked />
@@ -180,7 +190,7 @@
       </div>
 
       <div class="setting-row">
-        <label class="setting-label" for="setting-quota-refresh">额度刷新间隔</label>
+        <label class="setting-label" for="setting-quota-refresh" data-i18n="ui.settingQuotaRefresh">额度刷新间隔</label>
         <div class="select-wrap setting-select-wrap">
           <select id="setting-quota-refresh" class="setting-select">
             <option value="1">1 分钟</option>
@@ -196,17 +206,6 @@
         </div>
       </div>
 
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-label">包含 CLI 会话</span>
-          <span class="setting-desc">同时监听终端 CLI 会话并生成建议</span>
-        </div>
-        <label class="toggle-switch">
-          <input id="setting-enable-cli" type="checkbox" />
-          <span class="toggle-track" aria-hidden="true"></span>
-        </label>
-      </div>
-
       <!-- 悬浮窗全局快捷键配置区（与 macOS 悬浮窗设置页双向同步） -->
       <div class="setting-shortcuts-section">
         <div class="setting-shortcuts-header">
@@ -220,13 +219,15 @@
             <svg class="shortcut-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="9 6 15 12 9 18" />
             </svg>
-            <span class="setting-label">全局快捷键</span>
-            <span id="setting-shortcuts-badge" class="shortcut-badge" hidden>已自定义</span>
+            <span class="setting-label" data-i18n="ui.settingShortcuts">全局快捷键</span>
+            <span id="setting-shortcuts-badge" class="shortcut-badge" data-i18n="ui.settingShortcutsCustomized" hidden>已自定义</span>
           </button>
           <button
             id="btn-reset-shortcuts"
             type="button"
             class="shortcut-reset-btn"
+            data-i18n="ui.settingShortcutsReset"
+            data-i18n-title="ui.settingShortcutsResetTitle"
             title="将全部 15 项快捷键恢复为默认配置"
             disabled
           >
@@ -241,10 +242,10 @@
     <main id="panel-main" class="panel-main" aria-live="polite">
       <!-- 来源会话选择器（位于配置抽屉下方、建议列表上方） -->
       <div class="header-row header-selector">
-        <label class="sr-only" for="conversation-select">选择来源会话</label>
+        <label class="sr-only" for="conversation-select" data-i18n="ui.selectConversationLabel">选择来源会话</label>
         <div class="select-wrap">
-          <select id="conversation-select" class="conversation-select" aria-label="来源会话选择器">
-            <option value="">自动跟随最新会话</option>
+          <select id="conversation-select" class="conversation-select" data-i18n-aria-label="ui.selectConversationAria" aria-label="来源会话选择器">
+            <option value="" data-i18n="ui.followLatestDefault">自动跟随最新会话</option>
           </select>
           <svg class="select-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="6 9 12 15 18 9" />
@@ -259,19 +260,19 @@
           <line x1="12" y1="16" x2="12" y2="12" />
           <line x1="12" y1="8" x2="12.01" y2="8" />
         </svg>
-        <span class="history-banner-text">当前查看历史会话，发送将发往当前打开的对话</span>
-        <button id="btn-follow-latest" type="button" class="banner-link-btn">切回最新</button>
+        <span class="history-banner-text" data-i18n="ui.historyBannerText">当前查看历史会话，发送将发往当前打开的对话</span>
+        <button id="btn-follow-latest" type="button" class="banner-link-btn" data-i18n="ui.followLatestBtn">切回最新</button>
       </div>
 
       <!-- 生成中状态条 -->
       <div id="generating-bar" class="generating-bar" hidden>
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="generating-text" class="generating-text">正在预测下一步提示词…</span>
+        <span id="generating-text" class="generating-text" data-i18n="ui.generatingDefault">正在预测下一步提示词…</span>
       </div>
 
       <!-- 编辑中收到新建议时的无损提示 -->
       <div id="pending-refresh-bar" class="pending-refresh-bar" hidden>
-        <span>后台已更新建议，退出编辑后显示最新列表</span>
+        <span data-i18n="ui.pendingRefreshBanner">后台已更新建议，退出编辑后显示最新列表</span>
       </div>
 
       <!-- 建议卡片或空/错/骨架态容器 -->
@@ -283,8 +284,8 @@
 
     <!-- 底部状态栏 -->
     <footer class="panel-footer">
-      <div id="footer-meta" class="footer-meta">等待连接…</div>
-      <div class="footer-shortcuts">面板内按 Tab 快速编辑首选 · 1-3 快捷微调</div>
+      <div id="footer-meta" class="footer-meta" data-i18n="ui.footerWaiting">等待连接…</div>
+      <div class="footer-shortcuts" data-i18n="ui.footerShortcuts">面板内按 Tab 快速编辑首选 · 1-3 快捷微调</div>
     </footer>
   </div>
 

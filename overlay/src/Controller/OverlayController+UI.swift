@@ -35,13 +35,15 @@ extension OverlayController {
         let statusHint: String
         if let preview = manualPetPose {
             let label = ClawdPoseCatalog.entries.first(where: { $0.key == preview })?.label ?? preview
-            statusHint = "预览：\(label)"
+            statusHint = L("overlay.tip.petPreview", ["pose": label])
         } else {
             statusHint = autoPredictEnabled
                 ? visualStatus.bubbleMessage(suggestionCount: count)
-                : "自动预测已暂停"
+                : L("overlay.tip.autoPaused")
         }
-        let toggleHint = windowState.collapsed ? "点击展开 · 右键切换/预览" : "点击隐藏 · 右键切换/预览"
+        let toggleHint = windowState.collapsed
+            ? L("overlay.tip.petClickExpand")
+            : L("overlay.tip.petClickHide")
         let tipText = "\(currentKind.shortName) · \(statusHint) · \(toggleHint)"
         let statusToken = [
             visualStatus.rawValue,
@@ -211,6 +213,7 @@ extension OverlayController {
                 showRecommendedBadge: false,
                 compactTitle: (sessionTitle?.isEmpty == false) ? sessionTitle : nil,
                 isGenerating: isGenerating,
+                isUsed: isSuggestionUsed(firstItem, in: currentThread),
                 onExpandCompact: { [weak self] in
                     self?.handleToggleCompactMode()
                 },
@@ -421,7 +424,7 @@ extension OverlayController {
         let locked = windowState.positionLocked
         let lockBtn = HoverIconButton(
             symbolName: locked ? "lock.fill" : "lock.open",
-            tooltip: locked ? "解锁位置（允许拖动）" : "锁定位置（禁止拖动）",
+            tooltip: locked ? L("overlay.tip.unlockPos") : L("overlay.tip.lockPos"),
             tint: locked ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
             width: width,
             height: height,
@@ -446,7 +449,10 @@ extension OverlayController {
         let pinShortcut = OverlayShortcutConfig.current.display(for: .toggleAlwaysVisible)
         let pinBtn = HoverIconButton(
             symbolName: pinned ? "pin.fill" : "pin",
-            tooltip: ShortcutBinding.tooltip(pinned ? "取消置顶" : "全局置顶", shortcut: pinShortcut),
+            tooltip: ShortcutBinding.tooltip(
+                pinned ? L("overlay.tip.unpin") : L("overlay.tip.pin"),
+                shortcut: pinShortcut
+            ),
             tint: pinned ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
             width: width,
             height: OverlayScale.s(22),
@@ -469,7 +475,7 @@ extension OverlayController {
     func makeSettingsButton(width: CGFloat = OverlayScale.s(22), symbolPointSize: CGFloat = OverlayScale.f(11.5)) -> HoverIconButton {
         let btn = HoverIconButton(
             symbolName: showingSettings ? "gearshape.fill" : "gearshape",
-            tooltip: showingSettings ? "返回建议列表" : "设置",
+            tooltip: showingSettings ? L("overlay.tip.backToSuggestions") : L("overlay.tip.settings"),
             tint: showingSettings ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
             width: width,
             height: OverlayScale.s(22),
@@ -497,7 +503,10 @@ extension OverlayController {
         let layoutShortcut = OverlayShortcutConfig.current.display(for: .toggleHorizontalLayout)
         let btn = HoverIconButton(
             symbolName: symbol,
-            tooltip: ShortcutBinding.tooltip(isHorizontal ? "竖向布局" : "横向布局", shortcut: layoutShortcut),
+            tooltip: ShortcutBinding.tooltip(
+                isHorizontal ? L("overlay.tip.verticalLayout") : L("overlay.tip.horizontalLayout"),
+                shortcut: layoutShortcut
+            ),
             tint: isHorizontal ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
             width: width,
             height: OverlayScale.s(22),
@@ -533,7 +542,7 @@ extension OverlayController {
     private func makeUsageRefreshButton() -> HoverIconButton {
         let refreshBtn = HoverIconButton(
             symbolName: "arrow.triangle.2.circlepath",
-            tooltip: "刷新用量（每 \(quotaRefreshMinutes) 分钟）",
+            tooltip: L("overlay.tip.refreshUsage", ["minutes": "\(quotaRefreshMinutes)"]),
             tint: OverviewTheme.secondaryText(),
             width: OverlayScale.s(20),
             height: OverlayScale.s(18),
@@ -645,7 +654,7 @@ extension OverlayController {
         let shortcuts = OverlayShortcutConfig.current
         let backBtn = HoverIconButton(
             symbolName: "chevron.left",
-            tooltip: ShortcutBinding.tooltip("上一条", shortcut: shortcuts.display(for: .historyBack)),
+            tooltip: ShortcutBinding.tooltip(L("overlay.tip.prevHistory"), shortcut: shortcuts.display(for: .historyBack)),
             tint: OverviewTheme.secondaryText(),
             width: navBtnWidth,
             height: toolBtnHeight,
@@ -657,7 +666,7 @@ extension OverlayController {
 
         let forwardBtn = HoverIconButton(
             symbolName: "chevron.right",
-            tooltip: ShortcutBinding.tooltip("下一条", shortcut: shortcuts.display(for: .historyForward)),
+            tooltip: ShortcutBinding.tooltip(L("overlay.tip.nextHistory"), shortcut: shortcuts.display(for: .historyForward)),
             tint: OverviewTheme.secondaryText(),
             width: navBtnWidth,
             height: toolBtnHeight,
@@ -689,8 +698,8 @@ extension OverlayController {
         let clearHistoryBtn = HoverIconButton(
             symbolName: "trash",
             tooltip: historyTotal > 0
-                ? ShortcutBinding.tooltip("清空", shortcut: shortcuts.display(for: .clearHistory))
-                : "暂无记录",
+                ? ShortcutBinding.tooltip(L("overlay.tip.clear"), shortcut: shortcuts.display(for: .clearHistory))
+                : L("overlay.tip.noHistory"),
             tint: OverviewTheme.secondaryText(),
             width: navBtnWidth,
             height: toolBtnHeight,
@@ -708,7 +717,7 @@ extension OverlayController {
         let pauseBtn = HoverIconButton(
             symbolName: autoPredictEnabled ? "pause.fill" : "play.fill",
             tooltip: ShortcutBinding.tooltip(
-                autoPredictEnabled ? "暂停预测" : "恢复预测",
+                autoPredictEnabled ? L("overlay.tip.pause") : L("overlay.tip.resume"),
                 shortcut: shortcuts.display(for: .togglePause)
             ),
             tint: autoPredictEnabled ? OverviewTheme.secondaryText() : NSColor.systemOrange,
@@ -724,7 +733,7 @@ extension OverlayController {
 
         let refreshBtn = HoverIconButton(
             symbolName: "arrow.clockwise",
-            tooltip: ShortcutBinding.tooltip("重新生成", shortcut: shortcuts.display(for: .regenerate)),
+            tooltip: ShortcutBinding.tooltip(L("overlay.tip.regenerate"), shortcut: shortcuts.display(for: .regenerate)),
             tint: OverviewTheme.secondaryText(),
             width: actionBtnWidth,
             height: toolBtnHeight,
@@ -743,7 +752,7 @@ extension OverlayController {
         let compactBtn = HoverIconButton(
             symbolName: compactSymbol,
             tooltip: ShortcutBinding.tooltip(
-                windowState.compactMode ? "显示全部" : "精简模式",
+                windowState.compactMode ? L("overlay.tip.showAll") : L("overlay.tip.compactMode"),
                 shortcut: shortcuts.display(for: .toggleCompactMode)
             ),
             tint: windowState.compactMode ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
@@ -789,7 +798,7 @@ extension OverlayController {
 
         let collapseBtn = HoverIconButton(
             symbolName: "minus",
-            tooltip: ShortcutBinding.tooltip("隐藏", shortcut: shortcuts.display(for: .toggleCollapsed)),
+            tooltip: ShortcutBinding.tooltip(L("overlay.tip.hide"), shortcut: shortcuts.display(for: .toggleCollapsed)),
             tint: OverviewTheme.secondaryText(),
             width: actionBtnWidth,
             height: toolBtnHeight,
@@ -800,7 +809,7 @@ extension OverlayController {
 
         let closeBtn = HoverIconButton(
             symbolName: "xmark",
-            tooltip: "退出程序",
+            tooltip: L("overlay.tip.quit"),
             tint: OverviewTheme.secondaryText(),
             width: actionBtnWidth,
             height: toolBtnHeight,
@@ -819,7 +828,7 @@ extension OverlayController {
         if !lastAccessibilityTrusted {
             let permBtn = HoverIconButton(
                 symbolName: "lock.shield",
-                tooltip: "未授辅助功能权限（当前降级为复制，点击开启一键填充）",
+                tooltip: L("overlay.tip.noAccessibility"),
                 tint: NSColor.systemOrange,
                 width: actionBtnWidth,
                 height: toolBtnHeight,
@@ -836,8 +845,8 @@ extension OverlayController {
         headerActions.addArrangedSubview(compactBtn)
         headerActions.addArrangedSubview(themeBtn)
         headerActions.addArrangedSubview(layoutBtn)
-        headerActions.addArrangedSubview(pinBtn)
         headerActions.addArrangedSubview(lockBtn)
+        headerActions.addArrangedSubview(pinBtn)
         headerActions.addArrangedSubview(settingsBtn)
 
         // 功能图标组与窗口操作（隐藏 / 关闭）之间的细分隔竖线
@@ -1215,6 +1224,7 @@ extension OverlayController {
                     cardHeight: isHorizontal ? OverlayScale.s(62) : SuggestionCardView.fixedHeight,
                     maxPromptLines: 2,
                     accentColor: badgeAccent,
+                    isUsed: isSuggestionUsed(item, in: currentThread),
                     onFill: { [weak self] selected in
                         self?.performFill(selected, autoSend: false)
                     },
@@ -1331,21 +1341,21 @@ extension OverlayController {
         }
         iconView.setContentHuggingPriority(.required, for: .horizontal)
 
-        let titleLabel = NSTextField(labelWithString: "未安装 Next Prompt 插件")
+        let titleLabel = NSTextField(labelWithString: L("overlay.plugin.notInstalledTitle"))
         titleLabel.font = OverlayScale.font(ofSize: compact ? 11.5 : 12.5, weight: .semibold)
         titleLabel.textColor = OverviewTheme.headerTitle()
         titleLabel.alignment = compact ? .left : .center
 
         let descLabel = NSTextField(labelWithString: bundleAvailable
-            ? "安装后可自动预测下一步提示词并维护会话标题"
-            : "请通过源码目录构建含内置插件包的悬浮窗")
+            ? L("overlay.plugin.notInstalledSubAvailable")
+            : L("overlay.plugin.notInstalledSubMissing"))
         descLabel.font = OverlayScale.font(ofSize: 10.5, weight: .regular)
         descLabel.textColor = OverviewTheme.secondaryText()
         descLabel.alignment = compact ? .left : .center
         descLabel.lineBreakMode = .byTruncatingTail
 
         let installBtn = NSButton(
-            title: isInstallingPlugin ? "正在安装…" : "一键安装插件",
+            title: isInstallingPlugin ? L("overlay.plugin.installing") : L("overlay.plugin.installBtn"),
             target: self,
             action: #selector(handleInstallPluginTap)
         )
@@ -1396,7 +1406,7 @@ extension OverlayController {
         row.spacing = OverlayScale.s(6)
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let label = NSTextField(labelWithString: "未检测到 Next Prompt 插件，无法接收新建议")
+        let label = NSTextField(labelWithString: L("overlay.plugin.bannerMissing"))
         label.font = OverlayScale.font(ofSize: 10.8, weight: .medium)
         label.textColor = NSColor.systemOrange
         label.lineBreakMode = .byTruncatingTail
@@ -1406,7 +1416,7 @@ extension OverlayController {
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
 
         let btn = NSButton(
-            title: isInstallingPlugin ? "安装中…" : "一键安装",
+            title: isInstallingPlugin ? L("overlay.plugin.installingShort") : L("overlay.plugin.installBtnShort"),
             target: self,
             action: #selector(handleInstallPluginTap)
         )
@@ -1564,7 +1574,7 @@ extension OverlayController {
     /// 复用当天时分格式化器，避免每次界面重绘重复创建
     private static let titleTodayTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.locale = Locale.autoupdatingCurrent
         fmt.dateFormat = "HH:mm"
         return fmt
     }()
@@ -1572,7 +1582,7 @@ extension OverlayController {
     /// 复用跨天月日时分格式化器
     private static let titleCrossDayTimeFormatter: DateFormatter = {
         let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.locale = Locale.autoupdatingCurrent
         fmt.dateFormat = "MM-dd HH:mm"
         return fmt
     }()
@@ -1586,11 +1596,11 @@ extension OverlayController {
         let now = Date().timeIntervalSince1970
         let diff = now - seconds
         if diff < 60 {
-            return "刚刚"
+            return L("common.timeJustNow")
         }
         if diff < 3600 {
             let mins = max(1, Int(diff / 60))
-            return "\(mins)分钟前"
+            return L("common.timeMinutesAgoCompact", ["n": "\(mins)"])
         }
         let date = Date(timeIntervalSince1970: seconds)
         if Calendar.current.isDateInToday(date) {
@@ -1695,7 +1705,7 @@ extension OverlayController {
 
             if bannerInfo.showAuthButton {
                 hideTimeLabel = true
-                let authBtn = NSButton(title: "去授权", target: self, action: #selector(handleOpenAccessibilityGuide))
+                let authBtn = NSButton(title: L("overlay.btn.authorize"), target: self, action: #selector(handleOpenAccessibilityGuide))
                 authBtn.bezelStyle = .rounded
                 authBtn.controlSize = OverlayScale.controlSize()
                 authBtn.font = OverlayScale.font(ofSize: 10, weight: .medium)
@@ -1779,7 +1789,7 @@ extension OverlayController {
             if isErrorRow {
                 let retryBtn = HoverIconButton(
                     symbolName: "arrow.clockwise",
-                    tooltip: "重新刷新预测",
+                    tooltip: L("overlay.tip.refreshPredict"),
                     tint: NSColor.systemRed.withAlphaComponent(0.88),
                     width: deleteBtnSize,
                     height: deleteBtnSize,
@@ -1795,7 +1805,7 @@ extension OverlayController {
 
             let deleteBtn = HoverIconButton(
                 symbolName: "trash",
-                tooltip: "删除此条历史",
+                tooltip: L("overlay.tip.deleteHistory"),
                 tint: OverviewTheme.secondaryText().withAlphaComponent(0.72),
                 width: deleteBtnSize,
                 height: deleteBtnSize,
@@ -1928,7 +1938,7 @@ extension OverlayController {
         if bannerInfo.showAuthButton {
             let spacerBanner = NSView()
             spacerBanner.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            let authBtn = NSButton(title: "去授权", target: self, action: #selector(handleOpenAccessibilityGuide))
+            let authBtn = NSButton(title: L("overlay.btn.authorize"), target: self, action: #selector(handleOpenAccessibilityGuide))
             authBtn.bezelStyle = .rounded
             authBtn.controlSize = OverlayScale.controlSize()
             authBtn.font = OverlayScale.font(ofSize: 10, weight: .medium)
@@ -1948,7 +1958,7 @@ extension OverlayController {
                 let retrySize = OverlayScale.s(16)
                 let retryBtn = HoverIconButton(
                     symbolName: "arrow.clockwise",
-                    tooltip: "重新刷新预测",
+                    tooltip: L("overlay.tip.refreshPredict"),
                     tint: NSColor.systemRed.withAlphaComponent(0.88),
                     width: retrySize,
                     height: retrySize,
@@ -1979,12 +1989,16 @@ extension OverlayController {
         let hasCliSourceApp = !cliTerminalBid.isEmpty || !cliTerminalName.isEmpty
         let canFocusBanner = !bannerInfo.showAuthButton && toastMessage == nil && (!isCliSession || hasCliSourceApp)
         let focusTooltip: String
+        let isIdeSession = (clientKind == "ide") || (activeClientTab == .ide && !isCliSession)
         if !canFocusBanner {
             focusTooltip = ""
         } else if isCliSession {
-            focusTooltip = "点击聚焦 \(cliTerminalName.isEmpty ? "来源终端" : cliTerminalName)"
+            let termName = cliTerminalName.isEmpty ? L("overlay.tip.sourceTerminal") : cliTerminalName
+            focusTooltip = L("overlay.tip.focusTerminal", ["name": termName])
+        } else if isIdeSession {
+            focusTooltip = L("overlay.tip.focusIde")
         } else {
-            focusTooltip = "点击聚焦 Antigravity 桌面端"
+            focusTooltip = L("overlay.tip.focusDesktop")
         }
 
         let statusBannerWrap = ClickableBannerView(frame: .zero)
@@ -2045,7 +2059,7 @@ extension OverlayController {
         }
         if currentThread?.status == "error" {
             return (
-                text: "预测失败：\(currentThread?.error ?? "未知错误")",
+                text: L("overlay.status.predictFailed", ["error": currentThread?.error ?? L("common.unknownError")]),
                 color: NSColor.systemRed,
                 fontSize: 11.5,
                 fontWeight: .medium,
@@ -2054,7 +2068,7 @@ extension OverlayController {
         }
         if !autoPredictEnabled {
             return (
-                text: "已暂停 · \(displayTitle)",
+                text: L("overlay.status.pausedWithTitle", ["title": displayTitle]),
                 color: NSColor.systemOrange,
                 fontSize: 12.0,
                 fontWeight: .medium,

@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { t } from './i18n.mjs';
 
 /** 默认允许接收注入的前台进程名称白名单（小写） */
 export const DEFAULT_ALLOWED_TMUX_COMMANDS = Object.freeze([
@@ -194,6 +195,8 @@ function withTmuxSocket(socket, rest) {
  * @returns {{ ok: boolean, pane: string, dead: boolean, currentCommand: string, allowed: boolean, reason?: string, detail?: string }} 检查结果
  */
 export function inspectTmuxPane(options) {
+  const env = options?.env || process.env;
+  const localeOpts = { locale: options?.locale, env };
   const pane = typeof options?.pane === 'string' ? options.pane.trim() : '';
   if (!isValidTmuxPane(pane)) {
     return {
@@ -203,10 +206,9 @@ export function inspectTmuxPane(options) {
       currentCommand: '',
       allowed: false,
       reason: 'invalid_pane',
-      detail: '未提供合法的 tmux pane ID',
+      detail: t('cli.tmux.invalidPane', undefined, localeOpts),
     };
   }
-  const env = options?.env || process.env;
   const tmuxBin = options?.tmuxBin || findTmuxBinary(env);
   if (!tmuxBin) {
     return {
@@ -216,7 +218,7 @@ export function inspectTmuxPane(options) {
       currentCommand: '',
       allowed: false,
       reason: 'tmux_not_found',
-      detail: '未找到 tmux 可执行文件',
+      detail: t('cli.tmux.notFound', undefined, localeOpts),
     };
   }
   const runner = options?.runner || defaultSyncRunner;
@@ -236,7 +238,7 @@ export function inspectTmuxPane(options) {
       currentCommand: '',
       allowed: false,
       reason: 'pane_unavailable',
-      detail: (res.stderr || res.error?.message || '目标 tmux pane 不存在或已关闭').trim(),
+      detail: (res.stderr || res.error?.message || t('cli.tmux.paneUnavailable', undefined, localeOpts)).trim(),
     };
   }
   const firstLine = String(res.stdout || '').split(/\r?\n/)[0] || '';
@@ -252,8 +254,8 @@ export function inspectTmuxPane(options) {
     allowed,
     reason: dead ? 'pane_dead' : (allowed ? undefined : 'unsafe_pane_command'),
     detail: dead
-      ? `目标 pane ${pane} 已结束`
-      : (allowed ? '' : `目标 pane ${pane} 当前进程为 "${currentCommand || 'unknown'}"，已拦截防误注入`),
+      ? t('cli.tmux.paneDead', { pane }, localeOpts)
+      : (allowed ? '' : t('cli.tmux.unsafeCommand', { pane, command: currentCommand || 'unknown' }, localeOpts)),
   };
 }
 
@@ -276,6 +278,8 @@ function sleepSyncMs(ms) {
  * @returns {{ ok: boolean, injected: boolean, sent: boolean, pane: string, currentCommand?: string, reason?: string, detail?: string }} 注入结果
  */
 export function injectTextToTmuxPane(text, options) {
+  const env = options?.env || process.env;
+  const localeOpts = { locale: options?.locale, env };
   const promptText = typeof text === 'string' ? text : '';
   if (!promptText.trim()) {
     return {
@@ -284,7 +288,7 @@ export function injectTextToTmuxPane(text, options) {
       sent: false,
       pane: '',
       reason: 'empty_text',
-      detail: '待填入的提示词为空',
+      detail: t('cli.tmux.emptyText', undefined, localeOpts),
     };
   }
 
@@ -292,11 +296,10 @@ export function injectTextToTmuxPane(text, options) {
   const socket = typeof options?.socket === 'string' ? options.socket : '';
   const send = Boolean(options?.send);
   const forcePane = Boolean(options?.forcePane);
-  const env = options?.env || process.env;
   const tmuxBin = options?.tmuxBin || findTmuxBinary(env);
   const runner = options?.runner || defaultSyncRunner;
 
-  const inspect = inspectTmuxPane({ pane, socket, env, tmuxBin, runner });
+  const inspect = inspectTmuxPane({ pane, socket, env, locale: options?.locale, tmuxBin, runner });
   if (!inspect.ok) {
     return {
       ok: false,
@@ -331,7 +334,7 @@ export function injectTextToTmuxPane(text, options) {
       pane,
       currentCommand: inspect.currentCommand,
       reason: 'load_buffer_failed',
-      detail: (loadRes.stderr || loadRes.error?.message || 'tmux load-buffer 失败').trim(),
+      detail: (loadRes.stderr || loadRes.error?.message || t('cli.tmux.loadBufferFailed', undefined, localeOpts)).trim(),
     };
   }
 
@@ -355,7 +358,7 @@ export function injectTextToTmuxPane(text, options) {
       pane,
       currentCommand: inspect.currentCommand,
       reason: 'paste_buffer_failed',
-      detail: (pasteRes.stderr || pasteRes.error?.message || 'tmux paste-buffer 失败').trim(),
+      detail: (pasteRes.stderr || pasteRes.error?.message || t('cli.tmux.pasteBufferFailed', undefined, localeOpts)).trim(),
     };
   }
 
@@ -375,7 +378,7 @@ export function injectTextToTmuxPane(text, options) {
         pane,
         currentCommand: inspect.currentCommand,
         reason: 'send_enter_failed',
-        detail: (enterRes.stderr || enterRes.error?.message || '已填入文本但发送 Enter 失败').trim(),
+        detail: (enterRes.stderr || enterRes.error?.message || t('cli.tmux.sendEnterFailed', undefined, localeOpts)).trim(),
       };
     }
     sent = true;
@@ -413,12 +416,13 @@ export function buildOsc52Sequence(text) {
  * @returns {{ copied: boolean, method: string, detail?: string }} 复制结果
  */
 export function copyToClipboard(text, options = {}) {
+  const env = options.env || process.env;
+  const localeOpts = { locale: options.locale, env };
   const content = typeof text === 'string' ? text : '';
   if (!content) {
-    return { copied: false, method: 'none', detail: '复制内容为空' };
+    return { copied: false, method: 'none', detail: t('cli.tmux.copyEmpty', undefined, localeOpts) };
   }
 
-  const env = options.env || process.env;
   const platform = options.platform || process.platform;
   const runner = options.runner || defaultSyncRunner;
   const finder = options.findBin || findExecutable;
@@ -468,17 +472,18 @@ export function copyToClipboard(text, options = {}) {
   return {
     copied: false,
     method: 'none',
-    detail: '当前环境无可用剪贴板通道（非 TTY 且未检测到 wl-copy/xclip/xsel）',
+    detail: t('cli.tmux.noClipboard', undefined, localeOpts),
   };
 }
 
 /**
  * 优先安全注入到目标 tmux pane；若不可注入（无 tmux、pane 失效或进程被安全拦截）则自动降级复制到剪贴板。
  * @param {string} text 待填入文本
- * @param {{ pane?: string, socket?: string, send?: boolean, forcePane?: boolean, sendDelayMs?: number, env?: NodeJS.ProcessEnv, tmuxBin?: string, runner?: typeof defaultSyncRunner, findBin?: typeof findExecutable, stream?: { isTTY?: boolean, write: (chunk: string) => unknown } }} [options={}] 执行选项
+ * @param {{ pane?: string, socket?: string, send?: boolean, forcePane?: boolean, sendDelayMs?: number, env?: NodeJS.ProcessEnv, locale?: string, tmuxBin?: string, runner?: typeof defaultSyncRunner, findBin?: typeof findExecutable, stream?: { isTTY?: boolean, write: (chunk: string) => unknown } }} [options={}] 执行选项
  * @returns {{ ok: boolean, action: 'sent' | 'injected' | 'copied' | 'failed', pane: string, currentCommand?: string, method?: string, reason?: string, detail?: string }} 执行结果
  */
 export function injectOrFallbackCopy(text, options = {}) {
+  const localeOpts = { locale: options.locale, env: options.env || process.env };
   const pane = typeof options.pane === 'string' ? options.pane.trim() : '';
   if (isValidTmuxPane(pane)) {
     const injected = injectTextToTmuxPane(text, { ...options, pane });
@@ -499,7 +504,10 @@ export function injectOrFallbackCopy(text, options = {}) {
         currentCommand: injected.currentCommand,
         method: copied.method,
         reason: injected.reason,
-        detail: `${injected.detail || '注入受限'}，已自动降级为复制（${copied.method}）`,
+        detail: t('cli.tmux.fallbackCopied', {
+          detail: injected.detail || t('cli.tmux.injectLimited', undefined, localeOpts),
+          method: copied.method,
+        }, localeOpts),
       };
     }
     return {
@@ -508,7 +516,7 @@ export function injectOrFallbackCopy(text, options = {}) {
       pane,
       currentCommand: injected.currentCommand,
       reason: injected.reason,
-      detail: injected.detail || copied.detail || '注入与复制均失败',
+      detail: injected.detail || copied.detail || t('cli.tmux.injectAndCopyFailed', undefined, localeOpts),
     };
   }
 
@@ -520,7 +528,7 @@ export function injectOrFallbackCopy(text, options = {}) {
       pane: '',
       method: copied.method,
       reason: 'no_tmux_pane',
-      detail: `未绑定 tmux pane，已复制到剪贴板（${copied.method}）`,
+      detail: t('cli.tmux.noPaneCopied', { method: copied.method }, localeOpts),
     };
   }
   return {
@@ -528,7 +536,7 @@ export function injectOrFallbackCopy(text, options = {}) {
     action: 'failed',
     pane: '',
     reason: 'no_tmux_pane',
-    detail: copied.detail || '未绑定 tmux pane 且无可用剪贴板',
+    detail: copied.detail || t('cli.tmux.noPaneNoClipboard', undefined, localeOpts),
   };
 }
 

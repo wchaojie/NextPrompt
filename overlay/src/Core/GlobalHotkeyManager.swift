@@ -27,25 +27,9 @@ enum ShortcutActionKey: String, CaseIterable {
         self == .fillSuggestion || self == .sendSuggestion
     }
 
-    /// 设置页展示的中文动作名称
+    /// 设置页展示的本地化动作名称
     var title: String {
-        switch self {
-        case .fillSuggestion: return "填入建议 (1/2/3)"
-        case .sendSuggestion: return "发送建议 (1/2/3)"
-        case .tabApp: return "切换 APP 标签"
-        case .tabCli: return "切换 CLI 标签"
-        case .tabIde: return "切换 IDE 标签"
-        case .historyBack: return "上一条历史"
-        case .historyForward: return "下一条历史"
-        case .clearHistory: return "清空当前历史"
-        case .togglePause: return "暂停 / 恢复预测"
-        case .regenerate: return "重新生成建议"
-        case .toggleCompactMode: return "精简 / 展开模式"
-        case .toggleHorizontalLayout: return "横 / 竖向布局"
-        case .cycleAppearanceMode: return "切换外观主题"
-        case .toggleAlwaysVisible: return "全局置顶开关"
-        case .toggleCollapsed: return "隐藏 / 展开悬浮窗"
-        }
+        L("common.shortcut.\(rawValue)")
     }
 
     /// 默认规范快捷键字符串（与历史版本默认快捷键保持完全一致）
@@ -100,15 +84,15 @@ enum SideModifier: String, Equatable {
         }
     }
 
-    /// 界面显示文本（如 ⌘ / 左⌘ / 右⌘）
+    /// 界面显示文本（如 ⌘ / 左⌘ / 右⌘ 或 L⌘ / R⌘）
     /// - Parameter symbol: 修饰键符号（"⌘" 或 "⌥"）
     /// - Returns: 显示文案
     func display(symbol: String) -> String {
         switch self {
         case .none: return ""
         case .any: return symbol
-        case .left: return "左\(symbol)"
-        case .right: return "右\(symbol)"
+        case .left: return "\(L("common.shortcutLeft"))\(symbol)"
+        case .right: return "\(L("common.shortcutRight"))\(symbol)"
         }
     }
 
@@ -345,10 +329,7 @@ struct ShortcutBinding: Equatable {
     ///   - shortcut: 当前快捷键显示文本（nil 或空串时省略）
     /// - Returns: 完整提示文案
     static func tooltip(_ base: String, shortcut: String?) -> String {
-        guard let sc = shortcut, !sc.isEmpty else {
-            return base
-        }
-        return "\(base)（\(sc)）"
+        I18n.shared.formatShortcutTooltip(base, shortcut: shortcut)
     }
 
     /// 校验实时 CGEventFlags 是否严格匹配本条快捷键的修饰键要求
@@ -474,7 +455,7 @@ struct OverlayShortcutConfig: Equatable {
     /// - Returns: 设置页胶囊文案
     func listDisplay(for key: ShortcutActionKey) -> String {
         guard let text = display(for: key), !text.isEmpty else {
-            return "未设置"
+            return L("common.shortcutUnset")
         }
         return key.isModifiersOnly ? "\(text)1-3" : text
     }

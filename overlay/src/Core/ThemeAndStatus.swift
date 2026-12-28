@@ -205,6 +205,58 @@ enum OverviewTheme {
         return NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.15)
     }
 
+    /// 提示词卡片在点击、复制或发送后的整体置灰底色
+    /// - Parameter appearance: 视图有效外观
+    /// - Returns: 已使用卡片背景色
+    static func usedItemBg(_ appearance: NSAppearance? = nil) -> NSColor {
+        if isDark(appearance) {
+            return NSColor(srgbRed: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 0.08)
+        }
+        return NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.065)
+    }
+
+    /// 提示词卡片在已使用态下悬停时的略深灰底色
+    /// - Parameter appearance: 视图有效外观
+    /// - Returns: 已使用卡片悬停背景色
+    static func usedItemHoverBg(_ appearance: NSAppearance? = nil) -> NSColor {
+        if isDark(appearance) {
+            return NSColor(srgbRed: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 0.12)
+        }
+        return NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.095)
+    }
+
+    /// 提示词卡片在已使用态下的柔和灰色描边
+    /// - Parameter appearance: 视图有效外观
+    /// - Returns: 已使用卡片边框色
+    static func usedItemBorder(_ appearance: NSAppearance? = nil) -> NSColor {
+        if isDark(appearance) {
+            return NSColor(srgbRed: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 0.14)
+        }
+        return NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.12)
+    }
+
+    /// 提示词卡片在已使用态下的弱化文字色（动态跟随系统明暗主题）
+    /// - Returns: 已使用卡片正文与标题灰色
+    static func usedItemText() -> NSColor {
+        NSColor(name: nil) { appearance in
+            if isDark(appearance) {
+                return NSColor(srgbRed: 148.0 / 255.0, green: 156.0 / 255.0, blue: 176.0 / 255.0, alpha: 0.72)
+            }
+            return NSColor(srgbRed: 100.0 / 255.0, green: 116.0 / 255.0, blue: 139.0 / 255.0, alpha: 0.92)
+        }
+    }
+
+    /// 提示词卡片在已使用态下的中性灰强调色（用于序号圆标、推荐标签与发送/复制图标）
+    /// - Returns: 已使用卡片图标与徽标灰色
+    static func usedItemMuted() -> NSColor {
+        NSColor(name: nil) { appearance in
+            if isDark(appearance) {
+                return NSColor(srgbRed: 132.0 / 255.0, green: 142.0 / 255.0, blue: 162.0 / 255.0, alpha: 0.68)
+            }
+            return NSColor(srgbRed: 120.0 / 255.0, green: 132.0 / 255.0, blue: 150.0 / 255.0, alpha: 0.88)
+        }
+    }
+
     /// 就绪状态翡翠绿色（有可用建议）
     /// - Parameter appearance: 视图有效外观
     /// - Returns: 就绪状态色
@@ -299,21 +351,23 @@ enum OverlayVisualStatus: String {
         }
     }
 
-    /// 生成状态切换时在上方气泡展示的中文提示文案
+    /// 生成状态切换时在上方气泡展示的本地化提示文案
     /// - Parameter suggestionCount: 当前建议条数
     /// - Returns: 气泡文案
     func bubbleMessage(suggestionCount: Int) -> String {
         switch self {
         case .generating:
-            return "正在预测下一步…"
+            return L("overlay.bubble.generating")
         case .ready:
-            return suggestionCount > 0 ? "已生成 \(suggestionCount) 条下一步建议" : "下一步建议已就绪"
+            return suggestionCount > 0
+                ? L("overlay.bubble.readyCount", ["count": "\(suggestionCount)"])
+                : L("overlay.bubble.ready")
         case .error:
-            return "预测失败，点击展开重试"
+            return L("overlay.bubble.error")
         case .skipped:
-            return "本轮已跳过预测"
+            return L("overlay.bubble.skipped")
         case .idle:
-            return "暂无待发送建议"
+            return L("overlay.bubble.idle")
         }
     }
 }

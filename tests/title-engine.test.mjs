@@ -134,22 +134,24 @@ test('主从门控公式与 saveConfigPatch 定向同步杜绝 CLI 假暂停与�
   const root = makeTempDir(t);
   const dataDir = path.join(root, 'data');
 
-  // 1. 默认配置：桌面端 combined，CLI 端 title_only
+  // 1. 默认配置：桌面端、IDE 与 CLI 全部走 combined（CLI 监听始终随 enabled 生效）
   const defCfg = loadConfig(dataDir);
   assert.equal(resolveExecutionMode('desktop', defCfg), 'combined');
   assert.equal(resolveExecutionMode('ide', defCfg), 'combined');
-  assert.equal(resolveExecutionMode('cli', defCfg), 'title_only');
+  assert.equal(resolveExecutionMode('cli', defCfg), 'combined');
 
-  // 2. CLI 开启建议后若暂停主开关 enabled=false，CLI 必须真正暂停提示词（不假暂停），仅保留 title_only
-  const pausedSuggest = saveConfigPatch(dataDir, { enableCli: true, enabled: false });
+  // 2. 暂停提示词主开关 enabled=false 时，桌面端与 CLI 均真正暂停提示词（不假暂停），仅保留 title_only
+  const pausedSuggest = saveConfigPatch(dataDir, { enabled: false });
   assert.equal(resolveExecutionMode('cli', pausedSuggest), 'title_only');
   assert.equal(resolveExecutionMode('desktop', pausedSuggest), 'title_only');
 
   // 3. 标题主开关 titleEnabled=false 时即使 titleEnableCli=true，CLI 自动命名也必须暂停（不复活）
-  const pausedTitle = saveConfigPatch(dataDir, { enabled: true, enableCli: false, titleEnabled: false, titleEnableCli: true });
+  const pausedTitle = saveConfigPatch(dataDir, { enabled: true, titleEnabled: false, titleEnableCli: true });
   assert.equal(pausedTitle.enableCombinedTitle, false);
-  assert.equal(resolveExecutionMode('cli', pausedTitle), 'skip');
+  assert.equal(resolveExecutionMode('cli', pausedTitle), 'suggest_only');
   assert.equal(resolveExecutionMode('desktop', pausedTitle), 'suggest_only');
+  const allPaused = saveConfigPatch(dataDir, { enabled: false, titleEnabled: false, titleEnableCli: true });
+  assert.equal(resolveExecutionMode('cli', allPaused), 'skip');
 
   // 4. 定向同步：仅传入旧别名 enableCombinedTitle=true 时同步恢复 titleEnabled=true
   const viaLegacyAlias = saveConfigPatch(dataDir, { enableCombinedTitle: true });
@@ -359,7 +361,8 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
     { user: '帮我重构支付回调的幂等校验逻辑', assistant: '好的，我先查看支付回调模块。' },
   ]);
 
-  // 1. CLI 默认配置下 Stop Hook 路由至 title_only，且绝不写 threads/ 和 index.json
+  // 1. 停用提示词预测（enabled=false）后，Stop Hook 路由至 title_only，且绝不写 threads/ 和 index.json
+  saveConfigPatch(dataDir, { enabled: false });
   const spawned = [];
   const hookRes = handleHookEvent(
     { hookEventName: 'Stop', conversationId: cid, transcriptPath, cwd: '/work/pay-service' },

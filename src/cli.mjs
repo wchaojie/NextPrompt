@@ -55,6 +55,7 @@ import {
 } from './overlay.mjs';
 import { getTmuxEnvironmentStatus } from './tmux.mjs';
 import { startTui } from './tui.mjs';
+import { resolveLocale, t } from './i18n.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -101,7 +102,7 @@ export async function runDoctor(dataDir, conversationId, options = {}) {
   }
 
   const sqliteStatus = checkSqliteAvailability();
-  const legacyPlugins = inspectLegacyPlugins({ env });
+  const legacyPlugins = inspectLegacyPlugins({ env, config });
 
   const report = {
     node: process.version,
@@ -178,11 +179,10 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
         titleAllowPbtxtFallback: config.titleAllowPbtxtFallback,
         combinedModel: config.model,
         suggestionsEnabled: config.enabled,
-        suggestionsEnableCli: config.enableCli,
       },
       data_dir: titleDataDir,
       tracked_conversations: countTrackedTitleStates(titleDataDir),
-      legacy_plugins: inspectLegacyPlugins({ env }),
+      legacy_plugins: inspectLegacyPlugins({ env, config }),
       recent_events: readRecentTitleAuditLogs(titleDataDir, 5),
     };
     stdout.write(`${JSON.stringify(out, null, 2)}\n`);
@@ -247,11 +247,12 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
     const rawCid = rest[0] || env.ANTIGRAVITY_CONVERSATION_ID || '';
     const cid = validateConversationId(rawCid);
     const appDataDir = resolveConversationAppDataDir(cid, { enableCli: true, env });
+    const config = loadConfig(dataDir);
     const res = await setTitleLockState(titleDataDir, cid, subCmd === 'lock', {
       lockDataDir: dataDir,
       appDataDir,
       env,
-      reason: '用户设置',
+      reason: t('backend.mcp.lockReasonUser', undefined, { config, env }),
     });
     stdout.write(`${JSON.stringify(res)}\n`);
     return 0;
@@ -305,7 +306,7 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
           { waitMs: Math.max(5_000, Number(config.modelTimeoutSeconds || 45) * 1000), staleMs },
         );
         if (!slotRes.acquired) {
-          throw new Error('后台命名并发槽位已满，请稍后再试');
+          throw new Error(t('cli.titleSlotsFull', undefined, { config, env }));
         }
         return slotRes.value;
       },
@@ -320,7 +321,8 @@ export async function runTitleCommand(subPositional, flags, dataDir, io = {}) {
     return 0;
   }
 
-  stderr.write('用法: node ./src/cli.mjs title <status|usage|doctor|rename|lock|unlock|pause|resume|configure> [options]\n');
+  const locale = resolveLocale(loadConfig(dataDir).language, { env });
+  stderr.write(`${t('cli.usageTitle', undefined, { locale })}\n`);
   return 1;
 }
 
@@ -359,7 +361,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       latestConversationId: index.latestConversationId,
       trackedCount: Object.keys(index.conversations).length,
       trackedTitleCount: countTrackedTitleStates(titleDataDir),
-      legacyPlugins: inspectLegacyPlugins({ env }),
+      legacyPlugins: inspectLegacyPlugins({ env, config }),
       recentConversations: Object.values(index.conversations),
     }, null, 2)}\n`);
     return 0;
@@ -434,24 +436,25 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (flags.json) {
       stdout.write(`${JSON.stringify(out, null, 2)}\n`);
     } else if (out.ok) {
+      const cfg = loadConfig(dataDir);
+      const locale = resolveLocale(cfg.language, { env });
       const res = out.result || {};
       const msg = res.action === 'sent'
-        ? `已发送第 ${out.index} 条建议至 ${res.pane}`
+        ? t('cli.injectSent', { index: out.index, pane: res.pane }, { locale })
         : res.action === 'injected'
-          ? `已填入第 ${out.index} 条建议至 ${res.pane}`
-          : (res.detail || `已复制第 ${out.index} 条建议`);
+          ? t('cli.injectFilled', { index: out.index, pane: res.pane }, { locale })
+          : (res.detail || t('cli.injectCopied', { index: out.index }, { locale }));
       stdout.write(`${msg}\n`);
     } else {
-      stderr.write(`${out.error || '注入失败'}\n`);
+      const cfg = loadConfig(dataDir);
+      const locale = resolveLocale(cfg.language, { env });
+      stderr.write(`${out.error || t('cli.injectFailed', undefined, { locale })}\n`);
     }
     return out.ok ? 0 : 1;
   }
 
   if (command === 'config') {
     const patch = {};
-    if (flags['enable-cli'] !== undefined) {
-      patch.enableCli = parseBooleanFlagValue(flags['enable-cli'], 'enable-cli');
-    }
     if (flags.enabled !== undefined) {
       patch.enabled = parseBooleanFlagValue(flags.enabled, 'enabled');
     }
@@ -479,6 +482,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (typeof flags['title-model'] === 'string' && flags['title-model'].trim()) {
       patch.titleModel = flags['title-model'].trim();
     }
+    if (typeof flags.language === 'string' && flags.language.trim()) {
+      patch.language = flags.language.trim();
+    }
     if (flags['suggestion-count'] !== undefined) {
       patch.suggestionCount = Number.parseInt(String(flags['suggestion-count']), 10);
     }
@@ -496,7 +502,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     return 0;
   }
 
-  stderr.write('用法: node ./src/cli.mjs <status|doctor|suggest|overlay|tui|inject|config|title> [options]\n');
+  const locale = resolveLocale(loadConfig(dataDir).language, { env });
+  stderr.write(`${t('cli.usageMain', undefined, { locale })}\n`);
   return 1;
 }
 

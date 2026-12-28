@@ -43,10 +43,13 @@ struct ThreadState: Codable, Equatable {
     let sourceAppBundleId: String?
     /// CLI 会话来源终端应用展示名（如 iTerm / Terminal / Ghostty）
     let sourceAppName: String?
+    /// 会话所属工作区目录路径（用于 IDE 多窗口按项目目录名精准抬升）
+    let cwd: String?
 }
 
 /// 插件配置结构（仅读取悬浮窗关注字段）
 struct PluginConfig: Codable {
+    let language: String?
     let enabled: Bool?
     let overlayEnabled: Bool?
     let model: String?
@@ -133,22 +136,22 @@ enum OverlayAppearanceMode: String, CaseIterable {
         }
     }
 
-    /// 中文展示名
+    /// 本地化展示名
     var displayName: String {
         switch self {
-        case .system: return "跟随系统"
-        case .light: return "明亮模式"
-        case .dark: return "暗黑模式"
+        case .system: return L("overlay.appearance.system")
+        case .light: return L("overlay.appearance.light")
+        case .dark: return L("overlay.appearance.dark")
         }
     }
 
-    /// 工具栏精简悬停提示（动态跟随快捷键配置）
+    /// 工具栏精简悬停提示（动态跟随快捷键配置与当前语言）
     var tooltip: String {
         let sc = OverlayShortcutConfig.current.display(for: .cycleAppearanceMode)
         switch self {
-        case .system: return ShortcutBinding.tooltip("外观：跟随系统", shortcut: sc)
-        case .light: return ShortcutBinding.tooltip("外观：明亮", shortcut: sc)
-        case .dark: return ShortcutBinding.tooltip("外观：暗黑", shortcut: sc)
+        case .system: return ShortcutBinding.tooltip(L("overlay.appearance.tipSystem"), shortcut: sc)
+        case .light: return ShortcutBinding.tooltip(L("overlay.appearance.tipLight"), shortcut: sc)
+        case .dark: return ShortcutBinding.tooltip(L("overlay.appearance.tipDark"), shortcut: sc)
         }
     }
 

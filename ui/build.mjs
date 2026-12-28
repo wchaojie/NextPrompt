@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, transform } from "esbuild";
@@ -10,9 +10,38 @@ const projectRoot = path.resolve(__dirname, "..");
 const HTML_TEMPLATE_PATH = path.join(__dirname, "src", "index.html");
 const CSS_PATH = path.join(__dirname, "src", "styles.css");
 const ENTRY_TS_PATH = path.join(__dirname, "src", "app.ts");
+const LOCALES_DIR = path.join(projectRoot, "locales");
 const OUTPUT_DIR = path.join(projectRoot, "dist");
 const OUTPUT_HTML_PATH = path.join(OUTPUT_DIR, "panel.html");
 const MAX_BUNDLE_BYTES = 1024 * 1024;
+
+/**
+ * 读取 locales/*.json 并仅裁剪提取前端所需的 common 与 ui 命名空间，控制单文件 HTML 体积。
+ *
+ * @returns {Record<string, { common: Record<string, string>, ui: Record<string, string> }>} 前端词条包映射
+ */
+function loadTrimmedUiLocales() {
+  const result = {};
+  const files = readdirSync(LOCALES_DIR)
+    .filter(
+      /**
+       * 仅匹配 JSON 词条文件。
+       * @param {string} name 文件名
+       * @returns {boolean} 是否为 JSON 文件
+       */
+      (name) => name.endsWith(".json"),
+    )
+    .sort();
+  for (const file of files) {
+    const locale = file.slice(0, -".json".length);
+    const parsed = JSON.parse(readFileSync(path.join(LOCALES_DIR, file), "utf8"));
+    result[locale] = {
+      common: parsed?.common && typeof parsed.common === "object" ? parsed.common : {},
+      ui: parsed?.ui && typeof parsed.ui === "object" ? parsed.ui : {},
+    };
+  }
+  return result;
+}
 
 /**
  * 安全转义内联脚本中的结束标签，防止脚本文本中意外出现 `</script>` 截断 HTML 文档。
@@ -57,6 +86,7 @@ function replacePlaceholder(template, placeholder, content) {
 async function buildPanelHtml() {
   const htmlTemplate = readFileSync(HTML_TEMPLATE_PATH, "utf8");
   const cssContent = readFileSync(CSS_PATH, "utf8");
+  const uiLocales = loadTrimmedUiLocales();
 
   const [jsResult, cssResult] = await Promise.all([
     build({
@@ -66,11 +96,13 @@ async function buildPanelHtml() {
       platform: "browser",
       target: ["es2022", "chrome110"],
       minify: true,
+      charset: "utf8",
       sourcemap: false,
       write: false,
       legalComments: "none",
       define: {
         "process.env.NODE_ENV": '"production"',
+        __UI_LOCALES__: JSON.stringify(uiLocales),
       },
     }),
     transform(cssContent, {

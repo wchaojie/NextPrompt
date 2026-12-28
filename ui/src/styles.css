@@ -365,6 +365,9 @@ input {
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .setting-desc {
@@ -374,8 +377,8 @@ input {
 }
 
 .setting-select-wrap {
-  width: 158px;
-  max-width: 58%;
+  width: 228px;
+  max-width: 66%;
   flex-shrink: 0;
 }
 
@@ -955,6 +958,11 @@ input {
 
   .settings-drawer {
     padding: 9px 10px;
+  }
+
+  .setting-select-wrap {
+    width: 172px;
+    max-width: 60%;
   }
 
   .suggestion-card {

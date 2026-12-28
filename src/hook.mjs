@@ -47,6 +47,7 @@ import {
 } from './migration.mjs';
 import { ensureOverlayRunning } from './overlay.mjs';
 import { injectOrFallbackCopy, isValidTmuxPane, parseTmuxSocket } from './tmux.mjs';
+import { t } from './i18n.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,6 +79,7 @@ const VALUE_FLAGS = new Set([
   'model',
   'title-model',
   'agy-bin',
+  'language',
   'days',
   'suggestion-count',
   'enable-cli',
@@ -176,7 +178,7 @@ export function isRecursiveWorkerEnv(env = process.env) {
 }
 
 /**
- * 根据客户端类型与统一配置，按“全局主开关 + CLI 子开关”门控公式决定本轮执行模式。
+ * 根据客户端类型与统一配置，决定本轮执行模式（提示词预测始终覆盖桌面端、IDE 与 CLI，自动命名保留 CLI 子开关）。
  * @param {'desktop' | 'cli' | 'ide'} client 客户端类型
  * @param {Record<string, unknown>} config 插件配置对象
  * @returns {'combined' | 'suggest_only' | 'title_only' | 'skip'} 本轮执行模式
@@ -185,8 +187,7 @@ export function resolveExecutionMode(client, config) {
   const titleMainEnabled = config?.titleEnabled !== undefined
     ? Boolean(config.titleEnabled)
     : config?.enableCombinedTitle !== false;
-  const wantSuggestions = Boolean(config?.enabled)
-    && (client === 'cli' ? Boolean(config?.enableCli) : true);
+  const wantSuggestions = Boolean(config?.enabled);
   const wantTitle = titleMainEnabled
     && (client === 'cli' ? config?.titleEnableCli !== false : true);
 
@@ -264,7 +265,7 @@ export function handleHookEvent(event, options) {
   }
 
   const allowCliDiscovery = Boolean(
-    (config.enabled && config.enableCli)
+    config.enabled
     || (titleMainEnabled && config.titleEnableCli !== false),
   );
   const targetAppDataDir = resolveHookAppDataDir(event, { enableCli: allowCliDiscovery, env });
@@ -471,7 +472,7 @@ async function runTitleOnlyWorker(payload, options) {
             { waitMs: slotWaitMs, staleMs },
           );
           if (!slotRes.acquired) {
-            throw new Error('后台命名并发槽位已满；本次保留原标题');
+            throw new Error(t('backend.hook.titleSlotsFull', undefined, { config: latestConfig, env }));
           }
           return slotRes.value;
         },
@@ -761,7 +762,7 @@ export async function runWorker(payload, options = {}) {
             client,
             status: 'error',
             model: latestConfig.model,
-            error: '后台预测并发槽位已满，请稍后重试',
+            error: t('backend.hook.predictSlotsFull', undefined, { config: latestConfig, env }),
             skipReason: '',
             transcriptPath,
             appDataDir,
@@ -899,7 +900,7 @@ export function parseBooleanFlagValue(raw, flagName) {
   if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') {
     return false;
   }
-  throw new Error(`参数 --${flagName} 必须是布尔值（true/false），当前值：${String(raw)}`);
+  throw new Error(t('backend.hook.flagBoolean', { flag: flagName, value: String(raw) }));
 }
 
 /**
@@ -951,14 +952,21 @@ export function parseCliArgs(argv) {
  * @returns {{ ok: boolean, conversationId?: string, index?: number, prompt?: string, result?: Record<string, unknown>, error?: string }} 执行摘要
  */
 export function runInjectCommand(dataDir, options) {
+  const env = options?.env || process.env;
+  let localeConfig = { language: 'auto' };
+  try {
+    localeConfig = loadConfig(dataDir);
+  } catch {
+    // 忽略配置读取失败，按系统语言兜底
+  }
+  const localeOpts = { config: localeConfig, env };
   const idxNum = Number(options?.indexNum);
   if (!Number.isInteger(idxNum) || idxNum < 1 || idxNum > 3) {
-    return { ok: false, error: '建议序号必须是 1、2 或 3' };
+    return { ok: false, error: t('backend.hook.indexInvalid', undefined, localeOpts) };
   }
-  const env = options?.env || process.env;
   const rawExplicitPane = typeof options?.pane === 'string' ? options.pane.trim() : '';
   if (rawExplicitPane && !isValidTmuxPane(rawExplicitPane)) {
-    return { ok: false, error: `非法的 tmux pane ID：${rawExplicitPane}（应形如 %0）` };
+    return { ok: false, error: t('backend.hook.paneInvalid', { pane: rawExplicitPane }, localeOpts) };
   }
   const requestedPane = rawExplicitPane
     || (isValidTmuxPane(env?.TMUX_PANE) ? String(env.TMUX_PANE).trim() : '');
@@ -969,7 +977,7 @@ export function runInjectCommand(dataDir, options) {
     preferCli: true,
   });
   if (!resolved.conversationId) {
-    return { ok: false, error: '当前没有已记录的会话建议' };
+    return { ok: false, error: t('backend.hook.noRecordedSuggestions', undefined, localeOpts) };
   }
 
   const thread = readThreadState(dataDir, resolved.conversationId);
@@ -980,7 +988,7 @@ export function runInjectCommand(dataDir, options) {
       ok: false,
       conversationId: resolved.conversationId,
       index: idxNum,
-      error: `当前会话仅包含 ${suggestions.length} 条建议，无法选取第 ${idxNum} 条`,
+      error: t('backend.hook.indexOutOfRange', { count: suggestions.length, index: idxNum }, localeOpts),
     };
   }
 
@@ -993,6 +1001,7 @@ export function runInjectCommand(dataDir, options) {
     send: Boolean(options?.send),
     forcePane: Boolean(options?.forcePane),
     env,
+    locale: localeConfig.language,
     stream: options?.stream,
   });
 
@@ -1002,7 +1011,7 @@ export function runInjectCommand(dataDir, options) {
     index: idxNum,
     prompt: item.prompt,
     result,
-    error: result.ok ? undefined : (result.detail || result.reason || '注入失败'),
+    error: result.ok ? undefined : (result.detail || result.reason || t('backend.hook.injectFailed', undefined, localeOpts)),
   };
 }
 

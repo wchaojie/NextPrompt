@@ -8,6 +8,7 @@ final class SuggestionCardView: NSView {
     private let item: SuggestionItem
     private let isRecommended: Bool
     private let isGenerating: Bool
+    private let isUsed: Bool
     private let onFill: (SuggestionItem) -> Void
     private let onSend: (SuggestionItem) -> Void
     private let onCopy: (SuggestionItem) -> Void
@@ -33,6 +34,7 @@ final class SuggestionCardView: NSView {
     ///   - showRecommendedBadge: 是否展示「推荐」胶囊标签（精简模式传 false）
     ///   - compactTitle: 可选精简模式会话标题；传入且无内联提示时显示在标题行末尾，超长尾部省略
     ///   - isGenerating: 是否处于推理中状态；为 true 时将正文区域替换为加载转圈图标并禁用填充、发送与复制
+    ///   - isUsed: 是否已执行过点击填充、复制或发送操作；为 true 时整张卡片呈现灰色已使用态
     ///   - onExpandCompact: 可选精简模式切回完整模式的回调；传入时在客户端标签前显示展开按钮
     ///   - inlineToast: 显示在该项标题后的内联轻提示文案
     ///   - inlineToastIsWarning: 内联提示是否为橙色警告样式（如未授辅助功能权限）
@@ -51,6 +53,7 @@ final class SuggestionCardView: NSView {
         showRecommendedBadge: Bool = true,
         compactTitle: String? = nil,
         isGenerating: Bool = false,
+        isUsed: Bool = false,
         onExpandCompact: (() -> Void)? = nil,
         inlineToast: String? = nil,
         inlineToastIsWarning: Bool = false,
@@ -62,6 +65,7 @@ final class SuggestionCardView: NSView {
         self.item = item
         self.isRecommended = (index == 0)
         self.isGenerating = isGenerating
+        self.isUsed = isUsed
         self.onFill = onFill
         self.onSend = onSend
         self.onCopy = onCopy
@@ -76,17 +80,17 @@ final class SuggestionCardView: NSView {
         let slotNum = index + 1
         let computedToolTip: String
         if isGenerating {
-            computedToolTip = "正在预测下一步…"
+            computedToolTip = L("overlay.bubble.generating")
         } else if (0..<3).contains(index) {
             let shortcuts = OverlayShortcutConfig.current
-            let fillPart = ShortcutBinding.tooltip("点击一键填充", shortcut: shortcuts.slotDisplay(for: .fillSuggestion, slot: slotNum))
+            let fillPart = ShortcutBinding.tooltip(L("overlay.tip.clickFill"), shortcut: shortcuts.slotDisplay(for: .fillSuggestion, slot: slotNum))
             if let sendSc = shortcuts.slotDisplay(for: .sendSuggestion, slot: slotNum) {
-                computedToolTip = "\(fillPart) · 发送（\(sendSc)）"
+                computedToolTip = "\(fillPart) · \(L("overlay.tip.sendWithShortcut", ["shortcut": sendSc]))"
             } else {
                 computedToolTip = fillPart
             }
         } else {
-            computedToolTip = "点击一键填充到输入框"
+            computedToolTip = L("overlay.tip.clickFillInput")
         }
         self.defaultToolTip = computedToolTip
         self.toolTip = computedToolTip
@@ -178,7 +182,7 @@ final class SuggestionCardView: NSView {
             let expandBtn = HoverIconButton(
                 symbolName: expandSymbol,
                 tooltip: ShortcutBinding.tooltip(
-                    "显示全部",
+                    L("overlay.tip.showAll"),
                     shortcut: OverlayShortcutConfig.current.display(for: .toggleCompactMode)
                 ),
                 tint: OverviewTheme.secondaryText(),
@@ -193,17 +197,19 @@ final class SuggestionCardView: NSView {
             metaRow.addArrangedSubview(expandBtn)
         }
 
+        let effectiveAccent = isUsed ? OverviewTheme.usedItemMuted() : accentColor
         if let badgeText = clientBadgeLabel, !badgeText.isEmpty {
-            let clientBadge = PillBadgeView(text: badgeText, tint: accentColor, solid: true)
+            let clientBadge = PillBadgeView(text: badgeText, tint: effectiveAccent, solid: true)
             clientBadge.setContentHuggingPriority(.required, for: .horizontal)
             clientBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
             metaRow.addArrangedSubview(clientBadge)
         } else {
             let badge = CircularBadgeView(
                 text: "\(index + 1)",
-                baseColor: accentColor,
+                baseColor: effectiveAccent,
                 index: index,
-                diameter: OverlayScale.s(16)
+                diameter: OverlayScale.s(16),
+                showCheckmark: isUsed
             )
             metaRow.addArrangedSubview(badge)
         }
@@ -218,14 +224,16 @@ final class SuggestionCardView: NSView {
         }
 
         if isRecommended && showRecommendedBadge {
-            // 暗色用柔和浅绿 #6EE7B7，浅色加深为 #059669 保证描边与文字清晰度
-            let greenTint = NSColor(name: nil) { appearance in
-                if OverviewTheme.isDark(appearance) {
-                    return NSColor(srgbRed: 110.0 / 255.0, green: 231.0 / 255.0, blue: 183.0 / 255.0, alpha: 1.0)
+            // 已使用态统一置灰；未用态暗色用柔和浅绿 #6EE7B7，浅色加深为 #059669 保证描边与文字清晰度
+            let recTint: NSColor = isUsed
+                ? OverviewTheme.usedItemMuted()
+                : NSColor(name: nil) { appearance in
+                    if OverviewTheme.isDark(appearance) {
+                        return NSColor(srgbRed: 110.0 / 255.0, green: 231.0 / 255.0, blue: 183.0 / 255.0, alpha: 1.0)
+                    }
+                    return NSColor(srgbRed: 5.0 / 255.0, green: 150.0 / 255.0, blue: 105.0 / 255.0, alpha: 1.0)
                 }
-                return NSColor(srgbRed: 5.0 / 255.0, green: 150.0 / 255.0, blue: 105.0 / 255.0, alpha: 1.0)
-            }
-            let recBadge = PillBadgeView(text: "推荐", tint: greenTint)
+            let recBadge = PillBadgeView(text: L("common.recommendedBadge"), tint: recTint)
             recBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
             metaRow.addArrangedSubview(recBadge)
         }
@@ -254,7 +262,7 @@ final class SuggestionCardView: NSView {
             metaRow.addArrangedSubview(toastLabel)
 
             if inlineToastIsWarning, onOpenAccessibility != nil {
-                let authBtn = NSButton(title: "去授权", target: self, action: #selector(handleOpenAuthTap))
+                let authBtn = NSButton(title: L("overlay.btn.authorize"), target: self, action: #selector(handleOpenAuthTap))
                 authBtn.bezelStyle = .rounded
                 authBtn.controlSize = OverlayScale.controlSize()
                 authBtn.font = OverlayScale.font(ofSize: 9.5, weight: .medium)
@@ -290,7 +298,7 @@ final class SuggestionCardView: NSView {
                 string: item.prompt,
                 attributes: [
                     .font: promptFont,
-                    .foregroundColor: OverviewTheme.primaryText(),
+                    .foregroundColor: isUsed ? OverviewTheme.usedItemText() : OverviewTheme.primaryText(),
                     .paragraphStyle: paragraphStyle,
                 ]
             )
@@ -324,16 +332,16 @@ final class SuggestionCardView: NSView {
         let sendTooltip: String
         if (0..<3).contains(index) {
             sendTooltip = ShortcutBinding.tooltip(
-                "填充并发送",
+                L("overlay.tip.fillAndSend"),
                 shortcut: OverlayShortcutConfig.current.slotDisplay(for: .sendSuggestion, slot: index + 1)
             )
         } else {
-            sendTooltip = "填充并直接发送"
+            sendTooltip = L("overlay.tip.fillAndSendDirect")
         }
         let sendBtn = HoverIconButton(
             symbolName: "arrow.up.circle.fill",
-            tooltip: isGenerating ? "正在预测下一步…" : sendTooltip,
-            tint: OverviewTheme.accent(),
+            tooltip: isGenerating ? L("overlay.bubble.generating") : sendTooltip,
+            tint: isUsed ? OverviewTheme.usedItemMuted() : OverviewTheme.accent(),
             width: actionButtonWidth,
             height: actionButtonHeight,
             symbolPointSize: OverlayScale.f(14.5)
@@ -344,8 +352,8 @@ final class SuggestionCardView: NSView {
 
         let copyBtn = HoverIconButton(
             symbolName: "doc.on.doc",
-            tooltip: isGenerating ? "正在预测下一步…" : "复制文本",
-            tint: OverviewTheme.secondaryText(),
+            tooltip: isGenerating ? L("overlay.bubble.generating") : L("overlay.tip.copyText"),
+            tint: isUsed ? OverviewTheme.usedItemMuted() : OverviewTheme.secondaryText(),
             width: actionButtonWidth,
             height: actionButtonHeight,
             symbolPointSize: OverlayScale.f(13.5)
@@ -524,21 +532,31 @@ final class SuggestionCardView: NSView {
         updateBorderAndBackground()
     }
 
-    /// 同步建议项底色、边框与加粗标题标签文字色（暗色纯白、浅色深灰保证可读）
+    /// 同步建议项底色、边框与加粗标题标签文字色（已使用态整体置灰，未用态暗色纯白、浅色深灰保证可读）
     private func updateBorderAndBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            tagLabel?.textColor = OverviewTheme.isDark(effectiveAppearance)
-                ? .white
-                : OverviewTheme.primaryText(effectiveAppearance)
-            if isHovered {
-                layer?.backgroundColor = OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
-                layer?.borderColor = OverviewTheme.itemHoverBorder(effectiveAppearance).cgColor
-            } else if isRecommended {
-                layer?.backgroundColor = OverviewTheme.recommendedIdleBg(effectiveAppearance).cgColor
-                layer?.borderColor = NSColor.clear.cgColor
+            if isUsed {
+                tagLabel?.textColor = OverviewTheme.usedItemText()
+                layer?.backgroundColor = (isHovered
+                    ? OverviewTheme.usedItemHoverBg(effectiveAppearance)
+                    : OverviewTheme.usedItemBg(effectiveAppearance)).cgColor
+                layer?.borderColor = (isHovered
+                    ? OverviewTheme.itemHoverBorder(effectiveAppearance)
+                    : OverviewTheme.usedItemBorder(effectiveAppearance)).cgColor
             } else {
-                layer?.backgroundColor = NSColor.clear.cgColor
-                layer?.borderColor = NSColor.clear.cgColor
+                tagLabel?.textColor = OverviewTheme.isDark(effectiveAppearance)
+                    ? .white
+                    : OverviewTheme.primaryText(effectiveAppearance)
+                if isHovered {
+                    layer?.backgroundColor = OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
+                    layer?.borderColor = OverviewTheme.itemHoverBorder(effectiveAppearance).cgColor
+                } else if isRecommended {
+                    layer?.backgroundColor = OverviewTheme.recommendedIdleBg(effectiveAppearance).cgColor
+                    layer?.borderColor = NSColor.clear.cgColor
+                } else {
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                    layer?.borderColor = NSColor.clear.cgColor
+                }
             }
         }
     }

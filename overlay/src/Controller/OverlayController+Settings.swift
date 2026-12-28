@@ -3,15 +3,6 @@ import Foundation
 
 // MARK: - 悬浮窗内嵌设置视图与配置持久化
 
-/// 可选预测模型列表（与 src/config.mjs 的 AVAILABLE_MODELS 保持一致）
-private let kAvailableModelOptions: [(id: String, label: String)] = [
-    ("gemini-helium-low", "Gemini Helium (Low · 推荐)"),
-    ("gemini-helium-medium", "Gemini Helium (Medium)"),
-    ("gemini-helium-high", "Gemini Helium (High)"),
-    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low · 极速)"),
-    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
-]
-
 /// 面向界面缩放的刻度滑块：在 AppKit 同步追踪循环结束（鼠标真正松手）后可靠通知控制器应用缩放，
 /// 避免拖动到目标刻度后原地松手未补发 action 导致窗口尺寸未更新
 private final class ScaleTickSlider: NSSlider {
@@ -140,13 +131,15 @@ final class ShortcutRecorderButton: NSView {
         }
 
         if recording {
-            titleLabel.stringValue = actionKey.isModifiersOnly ? "按修饰键+1~3…" : "请按组合键…"
-            hoverTip = "按下新快捷键，Esc 取消，⌫ 禁用"
+            titleLabel.stringValue = actionKey.isModifiersOnly
+                ? L("overlay.settings.recordPromptMod")
+                : L("overlay.settings.recordPromptCombo")
+            hoverTip = L("overlay.settings.recordHoverRecording")
         } else {
             titleLabel.stringValue = config.listDisplay(for: actionKey)
             hoverTip = actionKey.isModifiersOnly
-                ? "点击录制修饰键（按修饰键+1~3），右键可切换任意 ⌘ 或恢复默认"
-                : "点击录制快捷键，右键可切换任意 ⌘ / 恢复默认 / 禁用"
+                ? L("overlay.settings.recordTipMod")
+                : L("overlay.settings.recordTipCombo")
         }
         updateStyle()
     }
@@ -179,7 +172,7 @@ final class ShortcutRecorderButton: NSView {
         let menu = NSMenu()
         if canConvertToAnyCmd {
             let anyCmdItem = NSMenuItem(
-                title: "切换为任意 ⌘（不限左右）",
+                title: L("overlay.settings.menuAnyCmd"),
                 action: #selector(handleMenuAnyCmd),
                 keyEquivalent: ""
             )
@@ -188,7 +181,7 @@ final class ShortcutRecorderButton: NSView {
         }
         if isModifiedFromDefault {
             let resetItem = NSMenuItem(
-                title: "恢复此项默认",
+                title: L("overlay.settings.menuResetOne"),
                 action: #selector(handleMenuResetDefault),
                 keyEquivalent: ""
             )
@@ -197,7 +190,7 @@ final class ShortcutRecorderButton: NSView {
         }
         if !isDisabledValue {
             let disableItem = NSMenuItem(
-                title: "禁用此快捷键",
+                title: L("overlay.settings.menuDisable"),
                 action: #selector(handleMenuDisable),
                 keyEquivalent: ""
             )
@@ -261,6 +254,7 @@ final class ShortcutRecorderButton: NSView {
 
 /// 设置页读取的 config.json 快照（仅包含悬浮窗内嵌设置页展示的字段）
 private struct OverlaySettingsSnapshot {
+    var language: String
     var model: String
     var suggestionCount: Int
     var quotaRefreshMinutes: Int
@@ -329,7 +323,7 @@ extension OverlayController {
             }
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
-            showToast("保存配置失败", showPermissionAction: false)
+            showToast(L("overlay.toast.saveConfigFailed"), showPermissionAction: false)
         }
     }
 
@@ -342,6 +336,7 @@ extension OverlayController {
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             raw = obj
         }
+        let language = I18n.normalizeLanguageSetting(raw["language"] as? String) ?? currentLanguage
         let model = ((raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? currentModel
         let rawCount = (raw["suggestionCount"] as? Int) ?? 3
         let suggestionCount = max(1, min(3, rawCount))
@@ -359,6 +354,7 @@ extension OverlayController {
         let scale = OverlayScale.normalized(rawScale)
         let shortcuts = OverlayShortcutConfig.from(rawMap: raw["overlayShortcuts"] as? [String: String])
         return OverlaySettingsSnapshot(
+            language: language,
             model: model,
             suggestionCount: suggestionCount,
             quotaRefreshMinutes: quotaMinutes,
@@ -455,7 +451,7 @@ extension OverlayController {
 
         let backBtn = HoverIconButton(
             symbolName: "chevron.left",
-            tooltip: "返回建议列表",
+            tooltip: L("overlay.tip.backToSuggestions"),
             tint: OverviewTheme.secondaryText(),
             width: btnSize,
             height: btnSize,
@@ -464,7 +460,7 @@ extension OverlayController {
         backBtn.target = self
         backBtn.action = #selector(handleToggleSettings)
 
-        let titleLabel = NSTextField(labelWithString: "设置")
+        let titleLabel = NSTextField(labelWithString: L("overlay.settings.title"))
         titleLabel.font = OverlayScale.font(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = OverviewTheme.headerTitle()
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -474,7 +470,7 @@ extension OverlayController {
 
         let openDirBtn = HoverIconButton(
             symbolName: "folder",
-            tooltip: "打开数据目录",
+            tooltip: L("overlay.tip.openDataDir"),
             tint: OverviewTheme.secondaryText(),
             width: btnSize,
             height: btnSize,
@@ -496,7 +492,7 @@ extension OverlayController {
 
         let collapseBtn = HoverIconButton(
             symbolName: "minus",
-            tooltip: ShortcutBinding.tooltip("隐藏", shortcut: overlayShortcuts.display(for: .toggleCollapsed)),
+            tooltip: ShortcutBinding.tooltip(L("overlay.tip.hide"), shortcut: overlayShortcuts.display(for: .toggleCollapsed)),
             tint: OverviewTheme.secondaryText(),
             width: btnSize,
             height: btnSize,
@@ -508,7 +504,7 @@ extension OverlayController {
 
         let closeBtn = HoverIconButton(
             symbolName: "xmark",
-            tooltip: "退出程序",
+            tooltip: L("overlay.tip.quit"),
             tint: OverviewTheme.secondaryText(),
             width: btnSize,
             height: btnSize,
@@ -584,18 +580,19 @@ extension OverlayController {
             contentStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -padH),
         ])
 
-        // 3. 构建配置行（建议条数在前、预测模型在后 + 显示与外观含界面缩放 + 数据管理）
+        // 3. 构建配置行（语言/建议条数/预测模型 + 显示与外观含界面缩放 + 数据管理）
         // 注：「自动预测」「合并维护会话标题」「启用 CLI 预测」统一在 Antigravity 插件管理中设置
+        let languageRow = makeSettingsLanguageRow(selectedLanguage: snapshot.language)
         let countRow = makeSettingsCountRow(selectedCount: snapshot.suggestionCount)
         let modelRow = makeSettingsModelRow(selectedModel: snapshot.model)
         let refreshRow = makeSettingsQuotaRefreshRow(selectedMinutes: snapshot.quotaRefreshMinutes)
         let syncConvRow = makeSettingsSwitchRow(
-            title: "同步聚焦 APP 会话",
+            title: L("overlay.settings.syncFocused"),
             isOn: snapshot.overlaySyncFocusedConversation,
             action: #selector(handleSettingSyncConversationChanged(_:))
         )
         let glassRow = makeSettingsSwitchRow(
-            title: "实时磨砂玻璃",
+            title: L("overlay.settings.glass"),
             isOn: snapshot.overlayGlassEnabled,
             action: #selector(handleSettingGlassChanged(_:))
         )
@@ -605,8 +602,8 @@ extension OverlayController {
         let clearAllRow = makeSettingsClearAllDataRow()
 
         if isHorizontal {
-            // 横向模式下采用左右双列均衡排布（左列条数/模型/刷新，右列同步会话/磨砂/透明度/缩放），底部追加数据管理整行
-            let leftCol = NSStackView(views: [countRow, modelRow, refreshRow])
+            // 横向模式下采用左右双列均衡排布（左列语言/条数/模型/刷新，右列同步会话/磨砂/透明度/缩放），底部追加数据管理整行
+            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, refreshRow])
             leftCol.orientation = .vertical
             leftCol.alignment = .leading
             leftCol.spacing = OverlayScale.s(8)
@@ -677,10 +674,10 @@ extension OverlayController {
             contentStack.addArrangedSubview(versionFooter)
             versionFooter.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         } else {
-            // 竖向模式下按「预测 / 悬浮窗与额度 / 数据管理 / 快捷键」分四组单列排布
-            let groupPredictLabel = makeSettingsSectionLabel("预测设置")
-            let groupOverlayLabel = makeSettingsSectionLabel("悬浮窗与额度")
-            let groupDataLabel = makeSettingsSectionLabel("数据管理")
+            // 竖向模式下按「预测 / 悬浮窗与额度 / 数据管理 / 快捷键」分四组单列排布（语言置顶方便快速切换）
+            let groupPredictLabel = makeSettingsSectionLabel(L("overlay.settings.groupPredict"))
+            let groupOverlayLabel = makeSettingsSectionLabel(L("overlay.settings.groupOverlay"))
+            let groupDataLabel = makeSettingsSectionLabel(L("overlay.settings.groupData"))
             let shortcutHeader = makeSettingsShortcutSectionHeader()
 
             let midDivider = NSView()
@@ -702,6 +699,7 @@ extension OverlayController {
             shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
             var rows: [NSView] = [
+                languageRow,
                 groupPredictLabel,
                 countRow,
                 modelRow,
@@ -774,9 +772,9 @@ extension OverlayController {
         return label
     }
 
-    /// 创建带标题的通用设置行容器（左标题 + 弹性留白 + 右控件）
+    /// 创建带标题的通用设置行容器（左标题支持窄屏省略 + 悬停完整提示，右侧固定控件不被挤压）
     /// - Parameters:
-    ///   - title: 设置项中文名称
+    ///   - title: 设置项本地化名称
     ///   - control: 右侧交互控件
     ///   - rowHeight: 基准行高（默认 24pt，随缩放等比调整）
     /// - Returns: 水平容器视图
@@ -784,10 +782,14 @@ extension OverlayController {
         let label = NSTextField(labelWithString: title)
         label.font = OverlayScale.font(ofSize: 12, weight: .regular)
         label.textColor = OverviewTheme.primaryText()
-        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.lineBreakMode = .byTruncatingTail
+        label.toolTip = title
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
         let row = NSStackView(views: [label, spacer, control])
         row.orientation = .horizontal
@@ -796,6 +798,35 @@ extension OverlayController {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.heightAnchor.constraint(equalToConstant: OverlayScale.s(rowHeight)).isActive = true
         return row
+    }
+
+    /// 创建「界面语言」下拉选择行（首项显示跟随系统及当前解析结果，其余采用母语原名防误切）
+    /// - Parameter selectedLanguage: 当前配置的语言值（"auto" 或 8 语种代码）
+    /// - Returns: 完整设置行
+    private func makeSettingsLanguageRow(selectedLanguage: String) -> NSStackView {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = OverlayScale.controlSize()
+        popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(176)).isActive = true
+
+        popup.addItem(withTitle: I18n.shared.formatAutoLanguageLabel())
+        popup.lastItem?.representedObject = "auto"
+        if selectedLanguage == "auto" {
+            popup.select(popup.lastItem)
+        }
+
+        for code in I18n.supportedLocales {
+            let nativeName = I18n.nativeNames[code] ?? code
+            popup.addItem(withTitle: nativeName)
+            popup.lastItem?.representedObject = code
+            if code == selectedLanguage {
+                popup.select(popup.lastItem)
+            }
+        }
+        popup.target = self
+        popup.action = #selector(handleSettingLanguageChanged(_:))
+        return makeSettingsRow(title: L("overlay.settings.language"), control: popup)
     }
 
     /// 创建开关类设置行（随缩放匹配原生控件尺寸档位）
@@ -822,10 +853,10 @@ extension OverlayController {
         popup.controlSize = OverlayScale.controlSize()
         popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
         popup.translatesAutoresizingMaskIntoConstraints = false
-        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(196)).isActive = true
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(212)).isActive = true
 
         var found = false
-        for item in kAvailableModelOptions {
+        for item in I18n.shared.availableModelOptions() {
             popup.addItem(withTitle: item.label)
             popup.lastItem?.representedObject = item.id
             if item.id == selectedModel {
@@ -840,7 +871,7 @@ extension OverlayController {
         }
         popup.target = self
         popup.action = #selector(handleSettingModelChanged(_:))
-        return makeSettingsRow(title: "预测模型", control: popup)
+        return makeSettingsRow(title: L("overlay.settings.model"), control: popup)
     }
 
     /// 创建建议条数分段选择行（1 / 2 / 3 条）
@@ -861,7 +892,7 @@ extension OverlayController {
         seg.setWidth(segWidth, forSegment: 1)
         seg.setWidth(segWidth, forSegment: 2)
         seg.setContentHuggingPriority(.required, for: .horizontal)
-        return makeSettingsRow(title: "建议条数", control: seg)
+        return makeSettingsRow(title: L("overlay.settings.count"), control: seg)
     }
 
     /// 创建配额刷新间隔下拉选择行（保留非预设自定义分钟值）
@@ -872,7 +903,7 @@ extension OverlayController {
         popup.controlSize = OverlayScale.controlSize()
         popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
         popup.translatesAutoresizingMaskIntoConstraints = false
-        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(96)).isActive = true
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(110)).isActive = true
 
         var values = kQuotaRefreshPresets
         if !values.contains(selectedMinutes) {
@@ -880,7 +911,7 @@ extension OverlayController {
             values.sort()
         }
         for minutes in values {
-            popup.addItem(withTitle: "每 \(minutes) 分钟")
+            popup.addItem(withTitle: L("common.everyMinutes", ["n": "\(minutes)"]))
             popup.lastItem?.tag = minutes
             if minutes == selectedMinutes {
                 popup.select(popup.lastItem)
@@ -888,7 +919,7 @@ extension OverlayController {
         }
         popup.target = self
         popup.action = #selector(handleSettingQuotaRefreshChanged(_:))
-        return makeSettingsRow(title: "配额刷新", control: popup)
+        return makeSettingsRow(title: L("overlay.settings.quotaRefresh"), control: popup)
     }
 
     /// 创建背景不透明度滑块设置行（实时预览百分比并防抖写盘）
@@ -920,7 +951,7 @@ extension OverlayController {
         rightWrap.alignment = .centerY
         rightWrap.spacing = OverlayScale.s(6)
         rightWrap.setContentHuggingPriority(.required, for: .horizontal)
-        return makeSettingsRow(title: "背景不透明度", control: rightWrap)
+        return makeSettingsRow(title: L("overlay.settings.opacity"), control: rightWrap)
     }
 
     /// 创建「界面缩放」5 档刻度吸附滑块行（80%～120%，步进 10%，松手立即生效并支持双击百分比复位为 100%）
@@ -932,7 +963,7 @@ extension OverlayController {
         pctLabel.font = OverlayScale.monoDigitFont(ofSize: 11, weight: .medium)
         pctLabel.textColor = OverviewTheme.secondaryText()
         pctLabel.alignment = .right
-        pctLabel.toolTip = "双击恢复 100%"
+        pctLabel.toolTip = L("overlay.settings.scaleResetTip")
         pctLabel.translatesAutoresizingMaskIntoConstraints = false
         pctLabel.widthAnchor.constraint(equalToConstant: OverlayScale.s(38)).isActive = true
         let resetGesture = NSClickGestureRecognizer(target: self, action: #selector(handleResetOverlayScale))
@@ -952,7 +983,7 @@ extension OverlayController {
         slider.allowsTickMarkValuesOnly = true
         slider.tickMarkPosition = .below
         slider.isContinuous = true
-        slider.toolTip = "拖动刻度调整整体缩放（80%～120%），松手生效；双击右侧百分比恢复 100%"
+        slider.toolTip = L("overlay.settings.scaleSliderTip")
         slider.onTrackingEnded = { [weak self] rawValue in
             guard let self = self else { return }
             let snapped = OverlayScale.normalized(rawValue)
@@ -969,7 +1000,7 @@ extension OverlayController {
         rightWrap.alignment = .centerY
         rightWrap.spacing = OverlayScale.s(6)
         rightWrap.setContentHuggingPriority(.required, for: .horizontal)
-        return makeSettingsRow(title: "界面缩放", control: rightWrap, rowHeight: 28)
+        return makeSettingsRow(title: L("overlay.settings.scale"), control: rightWrap, rowHeight: 28)
     }
 
     /// 创建「Antigravity 插件」安装状态行（已安装展示版本，未安装提供一键离线安装按钮）
@@ -977,16 +1008,18 @@ extension OverlayController {
     private func makeSettingsPluginStatusRow() -> NSStackView {
         switch pluginInstallStatus {
         case .installed(_, let version, let isSymlink):
-            let verText = version.map { "v\($0)" } ?? "已就绪"
-            let desc = isSymlink ? "已安装 \(verText) · 软链接" : "已安装 \(verText)"
+            let verText = version.map { "v\($0)" } ?? L("overlay.plugin.statusReady")
+            let desc = isSymlink
+                ? L("overlay.plugin.statusInstalledSymlink", ["ver": verText])
+                : L("overlay.plugin.statusInstalled", ["ver": verText])
             let badge = NSTextField(labelWithString: desc)
             badge.font = OverlayScale.font(ofSize: 11.0, weight: .medium)
             badge.textColor = NSColor.systemGreen
             badge.setContentHuggingPriority(.required, for: .horizontal)
-            return makeSettingsRow(title: "Antigravity 插件", control: badge)
+            return makeSettingsRow(title: L("overlay.plugin.settingsTitle"), control: badge)
         case .notInstalled(_, let bundleAvailable):
             let btn = NSButton(
-                title: isInstallingPlugin ? "安装中…" : "一键安装",
+                title: isInstallingPlugin ? L("overlay.plugin.installingShort") : L("overlay.plugin.installBtnShort"),
                 target: self,
                 action: #selector(handleInstallPluginTap)
             )
@@ -995,7 +1028,7 @@ extension OverlayController {
             btn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
             btn.isEnabled = bundleAvailable && !isInstallingPlugin
             btn.setContentHuggingPriority(.required, for: .horizontal)
-            return makeSettingsRow(title: "Antigravity 插件（未安装）", control: btn)
+            return makeSettingsRow(title: L("overlay.plugin.settingsTitleMissing"), control: btn)
         }
     }
 
@@ -1003,12 +1036,18 @@ extension OverlayController {
     /// - Returns: 完整设置行
     private func makeSettingsClearAllDataRow() -> NSStackView {
         let count = countClearableThreadFiles()
-        let countLabel = NSTextField(labelWithString: count > 0 ? "共 \(count) 条历史（保留配置）" : "暂无历史数据")
+        let countLabel = NSTextField(
+            labelWithString: count > 0
+                ? L("overlay.settings.clearAllCount", ["count": "\(count)"])
+                : L("overlay.settings.clearAllEmpty")
+        )
         countLabel.font = OverlayScale.font(ofSize: 10.5, weight: .regular)
         countLabel.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.78)
-        countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.lineBreakMode = .byTruncatingTail
+        countLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-        let clearBtn = BubbleActionButton(title: "清空", isDestructive: true, width: 52, height: 22)
+        let clearBtn = BubbleActionButton(title: L("overlay.settings.clearBtn"), isDestructive: true, width: 52, height: 22)
+        clearBtn.applyScale()
         clearBtn.isEnabled = count > 0
         clearBtn.target = self
         clearBtn.action = #selector(handleClearAllDataTap(_:))
@@ -1019,7 +1058,7 @@ extension OverlayController {
         rightWrap.alignment = .centerY
         rightWrap.spacing = OverlayScale.s(8)
         rightWrap.setContentHuggingPriority(.required, for: .horizontal)
-        return makeSettingsRow(title: "清空全部数据", control: rightWrap)
+        return makeSettingsRow(title: L("overlay.settings.clearAllTitle"), control: rightWrap)
     }
 
     /// 枚举 threads 目录下可清理的合法会话建议缓存文件（不触碰子目录与隐藏文件）
@@ -1063,7 +1102,7 @@ extension OverlayController {
             return
         }
         ConfirmBubblePresenter.shared.show(
-            message: "清空全部 \(count) 条历史？（保留配置）",
+            message: L("overlay.confirm.clearAll", ["count": "\(count)"]),
             anchor: anchor,
             onConfirm: { [weak self] in
                 self?.performClearAllData()
@@ -1094,7 +1133,7 @@ extension OverlayController {
                 }
             } catch {
                 try? FileManager.default.removeItem(at: tmpURL)
-                showToast("清空全部数据失败", showPermissionAction: false)
+                showToast(L("overlay.toast.clearAllFailed"), showPermissionAction: false)
                 return
             }
         }
@@ -1121,9 +1160,9 @@ extension OverlayController {
         lastObservedStatusKey = "none|idle|0|0"
 
         if deleteFailed {
-            showToast("索引已清空，部分缓存移除失败", showPermissionAction: true)
+            showToast(L("overlay.toast.clearAllPartial"), showPermissionAction: true)
         } else {
-            showToast("已清空全部 \(removedCount) 条历史", showPermissionAction: false)
+            showToast(L("overlay.toast.clearAllDone", ["count": "\(removedCount)"]), showPermissionAction: false)
         }
     }
 
@@ -1131,6 +1170,21 @@ extension OverlayController {
     @objc func handleOpenDataDirectory() {
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dataDir)
+    }
+
+    /// 响应「界面语言」下拉选择变更：立即切换运行时语言、落盘 config.json 并实时重绘悬浮窗与桌宠
+    /// - Parameter sender: 下拉框控件
+    @objc private func handleSettingLanguageChanged(_ sender: NSPopUpButton) {
+        guard let rawLang = sender.selectedItem?.representedObject as? String, !rawLang.isEmpty else {
+            return
+        }
+        I18n.shared.setLanguage(rawLang)
+        currentLanguage = I18n.shared.configuredLanguage
+        updateConfigValues(["language": currentLanguage])
+        lastDataSignature = ""
+        lastDisplayedResetKey = ""
+        rebuildUI()
+        applyUsageFooterState()
     }
 
     /// 响应「预测模型」下拉选择变更
@@ -1228,17 +1282,17 @@ extension OverlayController {
     /// 构建「快捷键」分组头部（左侧分组标题 + 右侧「恢复默认」按钮）
     /// - Returns: 分组头部容器
     private func makeSettingsShortcutSectionHeader() -> NSStackView {
-        let title = makeSettingsSectionLabel("快捷键")
+        let title = makeSettingsSectionLabel(L("overlay.settings.groupShortcuts"))
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let resetBtn = NSButton(title: "恢复默认", target: self, action: #selector(handleResetAllShortcuts))
+        let resetBtn = NSButton(title: L("overlay.settings.resetShortcuts"), target: self, action: #selector(handleResetAllShortcuts))
         resetBtn.isBordered = false
         resetBtn.font = OverlayScale.font(ofSize: 10.5, weight: .medium)
         resetBtn.contentTintColor = OverviewTheme.accent()
         resetBtn.isEnabled = !overlayShortcuts.isAllDefault
         resetBtn.alphaValue = overlayShortcuts.isAllDefault ? 0.45 : 1.0
-        resetBtn.toolTip = "将全部 15 项快捷键恢复为默认配置"
+        resetBtn.toolTip = L("overlay.settings.resetShortcutsTip")
         resetBtn.setContentHuggingPriority(.required, for: .horizontal)
         self.shortcutResetAllButton = resetBtn
 
@@ -1308,7 +1362,7 @@ extension OverlayController {
 
         let clearBtn = HoverIconButton(
             symbolName: "xmark.circle.fill",
-            tooltip: "清除并禁用此快捷键",
+            tooltip: L("overlay.settings.shortcutClearTip"),
             tint: OverviewTheme.secondaryText().withAlphaComponent(0.75),
             width: OverlayScale.s(18),
             height: OverlayScale.s(18),
@@ -1363,12 +1417,14 @@ extension OverlayController {
         shortcutRecordTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in
             guard let self = self, self.recordingShortcutKey != nil else { return }
             self.stopShortcutRecording()
-            self.showSettingsInlineToast("录制已超时取消", isWarning: true)
+            self.showSettingsInlineToast(L("overlay.settings.recordTimeout"), isWarning: true)
         }
 
         refreshShortcutSettingsUI()
         showSettingsInlineToast(
-            key.isModifiersOnly ? "请按修饰键+1~3（Esc 取消）" : "请按新组合键（Esc 取消）",
+            key.isModifiersOnly
+                ? L("overlay.settings.recordPromptModToast")
+                : L("overlay.settings.recordPromptComboToast"),
             isWarning: false
         )
     }
@@ -1403,7 +1459,7 @@ extension OverlayController {
         // Esc（53）取消录制
         if keyCode == 53 {
             stopShortcutRecording()
-            showSettingsInlineToast("已取消录制", isWarning: false)
+            showSettingsInlineToast(L("overlay.settings.recordCancelled"), isWarning: false)
             return
         }
 
@@ -1420,7 +1476,9 @@ extension OverlayController {
             modifiersOnly: targetKey.isModifiersOnly
         ) else {
             showSettingsInlineToast(
-                targetKey.isModifiersOnly ? "需按住修饰键再按 1~3" : "需搭配至少一个修饰键（或 F1~F12）",
+                targetKey.isModifiersOnly
+                    ? L("overlay.settings.recordNeedMod")
+                    : L("overlay.settings.recordNeedModOrFn"),
                 isWarning: true
             )
             return
@@ -1428,7 +1486,7 @@ extension OverlayController {
 
         let canonical = parsed.canonicalString
         if let conflictKey = overlayShortcuts.findConflict(for: targetKey, candidate: canonical) {
-            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            showSettingsInlineToast(L("overlay.settings.recordConflict", ["action": conflictKey.title]), isWarning: true)
             return
         }
 
@@ -1443,7 +1501,7 @@ extension OverlayController {
         let updated = binding.withAnyCommand()
         let canonical = updated.canonicalString
         if let conflictKey = overlayShortcuts.findConflict(for: key, candidate: canonical) {
-            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            showSettingsInlineToast(L("overlay.settings.recordConflict", ["action": conflictKey.title]), isWarning: true)
             return
         }
         applyShortcutChange(for: key, canonical: canonical)
@@ -1473,7 +1531,7 @@ extension OverlayController {
         updateConfigValues(["overlayShortcuts": overlayShortcuts.toDictionary()])
         lastDataSignature = ""
         refreshShortcutSettingsUI()
-        showSettingsInlineToast("已恢复默认快捷键", isWarning: false)
+        showSettingsInlineToast(L("overlay.settings.recordResetAllDone"), isWarning: false)
     }
 
     /// 应用单条快捷键变更、热更新事件监听、同步写入 config.json 并原地刷新设置页展示
@@ -1482,7 +1540,7 @@ extension OverlayController {
     ///   - canonical: 规范化后的快捷键字符串（"" 表示禁用）
     private func applyShortcutChange(for key: ShortcutActionKey, canonical: String) {
         if let conflictKey = overlayShortcuts.findConflict(for: key, candidate: canonical) {
-            showSettingsInlineToast("与「\(conflictKey.title)」快捷键冲突", isWarning: true)
+            showSettingsInlineToast(L("overlay.settings.recordConflict", ["action": conflictKey.title]), isWarning: true)
             return
         }
         var next = overlayShortcuts
@@ -1497,7 +1555,9 @@ extension OverlayController {
         updateConfigValues(["overlayShortcuts": next.toDictionary()])
         lastDataSignature = ""
         refreshShortcutSettingsUI()
-        let desc = canonical.isEmpty ? "已禁用「\(key.title)」" : "已更新：\(next.listDisplay(for: key))"
+        let desc = canonical.isEmpty
+            ? L("overlay.settings.recordDisabled", ["action": key.title])
+            : L("overlay.settings.recordUpdated", ["shortcut": next.listDisplay(for: key)])
         showSettingsInlineToast(desc, isWarning: false)
     }
 
@@ -1517,7 +1577,7 @@ extension OverlayController {
         }
         if let collapseBtn = settingsCollapseButton {
             collapseBtn.hoverTooltipText = ShortcutBinding.tooltip(
-                "隐藏",
+                L("overlay.tip.hide"),
                 shortcut: overlayShortcuts.display(for: .toggleCollapsed)
             )
         }

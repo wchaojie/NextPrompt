@@ -21,12 +21,20 @@ struct ClawdFrame {
 struct ClawdPoseEntry {
     /// 姿态键名（与 dual-mascot-rig.js 一致）
     let key: String
-    /// 右键菜单展示的简体中文名称
-    let label: String
-    /// 所属菜单分组
-    let group: String
+    /// 所属菜单分组键名（对应 overlay.poseGroup.<groupKey>）
+    let groupKey: String
     /// 适用物种集合（为空表示全部四宠通用）
     let kinds: Set<String>
+
+    /// 当前语言下的右键菜单姿态名称
+    var label: String {
+        L("overlay.pose.\(key)")
+    }
+
+    /// 当前语言下的所属菜单分组名称
+    var group: String {
+        L("overlay.poseGroup.\(groupKey)")
+    }
 }
 
 /// 四宠全量像素图集与调色板

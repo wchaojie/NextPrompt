@@ -25,6 +25,7 @@ import { spawnWorkerDetached } from './hook.mjs';
 import { resolveTitleDataDir, setTitleLockState } from './title-sync.mjs';
 import { inspectLegacyPlugins, migrateLegacyDataIfNeeded } from './migration.mjs';
 import { ensureOverlayRunning, syncOverlayWithConfig } from './overlay.mjs';
+import { createTranslator, resolveLocale, t, translateSkipReason } from './i18n.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,7 +63,7 @@ export function parseDataDirArg(argv) {
  * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
  * @returns {string} HTML 文本内容
  */
-export function loadPanelHtml(pluginRoot, env = process.env) {
+export function loadPanelHtml(pluginRoot, env = process.env, locale) {
   const targetPath = (typeof env?.AGY_NEXT_PROMPT_PANEL_HTML === 'string' && env.AGY_NEXT_PROMPT_PANEL_HTML.trim())
     ? env.AGY_NEXT_PROMPT_PANEL_HTML.trim()
     : path.join(pluginRoot, 'dist', 'panel.html');
@@ -73,42 +74,63 @@ export function loadPanelHtml(pluginRoot, env = process.env) {
   } catch {
     // 读取异常时走降级提示 HTML
   }
+  const activeLocale = resolveLocale(locale || 'auto', { env });
+  const title = t('backend.mcp.panelNotBuiltTitle', undefined, { locale: activeLocale });
+  const body = t('backend.mcp.panelNotBuiltBody', undefined, { locale: activeLocale });
   return [
     '<!doctype html>',
-    '<html lang="zh-CN">',
+    `<html lang="${activeLocale}">`,
     '<head><meta charset="utf-8"><title>Next Prompt</title></head>',
     '<body style="font-family:system-ui,sans-serif;padding:16px;color:#333;">',
-    '<h3>Next Prompt 面板尚未构建</h3>',
-    '<p>请先在插件目录运行 <code>npm run build:ui</code> 生成 <code>dist/panel.html</code>。</p>',
+    `<h3>${title}</h3>`,
+    `<p>${body}</p>`,
     '</body>',
     '</html>',
   ].join('\n');
 }
 
 /**
- * 根据当前 PanelPayload 生成简明中文摘要文本，用于工具返回中的 text 内容块。
+ * 根据当前 PanelPayload 生成简明本地化摘要文本，用于工具返回中的 text 内容块。
  * @param {Record<string, unknown>} payload 面板数据结构
- * @returns {string} 简明中文摘要
+ * @param {string} [locale] 目标语种代码
+ * @returns {string} 本地化摘要
  */
-function formatPanelSummary(payload) {
+function formatPanelSummary(payload, locale) {
+  const activeLocale = locale || payload?.settings?.resolvedLanguage || 'en';
+  const tr = createTranslator(activeLocale).t;
   const active = payload?.active;
   if (!active) {
-    return '已打开 Next Prompt 面板，当前暂无已追踪的会话建议。';
+    return tr('backend.mcp.summaryEmpty');
   }
-  const titlePart = active.title ? `「${active.title}」` : `会话 ${active.conversationId.slice(0, 8)}`;
+  const titlePart = active.title
+    ? tr('backend.mcp.titleQuoted', { title: active.title })
+    : tr('common.conversationShort', { id: active.conversationId.slice(0, 8) });
   if (active.status === 'ready' && Array.isArray(active.suggestions) && active.suggestions.length > 0) {
-    return `${titlePart} 已有 ${active.suggestions.length} 条下一步提示词建议（模型：${active.model}）。`;
+    return tr('backend.mcp.summaryReady', {
+      title: titlePart,
+      count: active.suggestions.length,
+      model: active.model,
+    });
   }
   if (active.status === 'generating') {
-    return `${titlePart} 正在后台生成下一步提示词建议（模型：${active.model}）。`;
+    return tr('backend.mcp.summaryGenerating', {
+      title: titlePart,
+      model: active.model,
+    });
   }
   if (active.status === 'error') {
-    return `${titlePart} 生成失败：${active.error || '未知错误'}`;
+    return tr('backend.mcp.summaryError', {
+      title: titlePart,
+      error: active.error || tr('common.unknownError'),
+    });
   }
   if (active.status === 'skipped') {
-    return `${titlePart} 本轮已跳过预测（原因：${active.skipReason || 'unspecified'}）。`;
+    return tr('backend.mcp.summarySkipped', {
+      title: titlePart,
+      reason: translateSkipReason(active.skipReason, activeLocale),
+    });
   }
-  return `${titlePart} 当前暂无待展示建议。`;
+  return tr('backend.mcp.summaryIdle', { title: titlePart });
 }
 
 /**
@@ -129,15 +151,30 @@ export function createNextPromptServer(options) {
   });
 
   /**
+   * 解析当前配置生效的语种代码。
+   * @returns {string} 标准语种代码
+   */
+  const getCurrentLocale = () => {
+    try {
+      const cfg = loadConfig(dataDir);
+      return resolveLocale(cfg.language, { env });
+    } catch {
+      return resolveLocale('auto', { env });
+    }
+  };
+
+  /**
    * 构造包含旧插件冲突提醒的统一 PanelPayload。
    * @param {string} [conversationId] 可选会话 UUID
    * @returns {Record<string, unknown>} 面板载荷
    */
   const buildPayloadWithWarnings = (conversationId) => {
-    const legacy = inspectLegacyPlugins({ env });
+    const locale = getCurrentLocale();
+    const legacy = inspectLegacyPlugins({ env, locale });
     return buildPanelPayload(dataDir, {
       conversationId,
       legacyPluginWarning: legacy.warning,
+      env,
     });
   };
 
@@ -164,7 +201,7 @@ export function createNextPromptServer(options) {
         {
           uri: uri.toString(),
           mimeType: PANEL_MIME_TYPE,
-          text: loadPanelHtml(pluginRoot, env),
+          text: loadPanelHtml(pluginRoot, env, getCurrentLocale()),
           _meta: {
             ui: {
               prefersBorder: false,
@@ -202,7 +239,7 @@ export function createNextPromptServer(options) {
     async (args) => {
       const payload = buildPayloadWithWarnings(args?.conversationId);
       return {
-        content: [{ type: 'text', text: formatPanelSummary(payload) }],
+        content: [{ type: 'text', text: formatPanelSummary(payload, getCurrentLocale()) }],
         structuredContent: payload,
       };
     },
@@ -264,7 +301,7 @@ export function createNextPromptServer(options) {
       if (!rawTarget) {
         const payload = buildPayloadWithWarnings();
         return {
-          content: [{ type: 'text', text: '当前暂无可重新生成的会话。' }],
+          content: [{ type: 'text', text: t('backend.mcp.noRegenerateTarget', undefined, { locale: getCurrentLocale() }) }],
           structuredContent: payload,
         };
       }
@@ -309,7 +346,7 @@ export function createNextPromptServer(options) {
 
       const payload = buildPayloadWithWarnings(cid);
       return {
-        content: [{ type: 'text', text: '已触发后台重新生成下一步提示词。' }],
+        content: [{ type: 'text', text: t('backend.mcp.regenerateTriggered', undefined, { locale: getCurrentLocale() }) }],
         structuredContent: payload,
       };
     },
@@ -319,10 +356,10 @@ export function createNextPromptServer(options) {
     'update_settings',
     {
       title: '更新插件配置',
-      description: '更新开关、自动命名配置、CLI 支持、预测模型或建议条数配置，并返回最新面板数据。',
+      description: '更新开关、自动命名配置、预测模型或建议条数配置，并返回最新面板数据。',
       inputSchema: {
+        language: z.string().optional(),
         enabled: z.boolean().optional(),
-        enableCli: z.boolean().optional(),
         overlayEnabled: z.boolean().optional(),
         overlayGlassEnabled: z.boolean().optional(),
         enableCombinedTitle: z.boolean().optional(),
@@ -344,13 +381,13 @@ export function createNextPromptServer(options) {
     },
     /**
      * 校验并保存配置补丁，随后同步桌面悬浮窗状态并返回更新后的 PanelPayload。
-     * @param {{ enabled?: boolean, enableCli?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
+     * @param {{ language?: string, enabled?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
      * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
      */
     async (args) => {
       const updated = saveConfigPatch(dataDir, {
+        language: args?.language,
         enabled: args?.enabled,
-        enableCli: args?.enableCli,
         overlayEnabled: args?.overlayEnabled,
         overlayGlassEnabled: args?.overlayGlassEnabled,
         enableCombinedTitle: args?.enableCombinedTitle,
@@ -372,7 +409,7 @@ export function createNextPromptServer(options) {
       }
       const payload = buildPayloadWithWarnings(args?.conversationId);
       return {
-        content: [{ type: 'text', text: '配置已更新。' }],
+        content: [{ type: 'text', text: t('backend.mcp.settingsUpdated', undefined, { locale: getCurrentLocale() }) }],
         structuredContent: payload,
       };
     },
@@ -403,15 +440,21 @@ export function createNextPromptServer(options) {
       const existing = readThreadState(dataDir, cid);
       const appDataDir = existing?.appDataDir || resolveConversationAppDataDir(cid, { enableCli: true, env });
       const titleDataDir = resolveTitleDataDir(env, dataDir);
+      const locale = getCurrentLocale();
       await setTitleLockState(titleDataDir, cid, Boolean(args.locked), {
         lockDataDir: dataDir,
         appDataDir,
         env,
-        reason: '面板设置',
+        reason: t('backend.mcp.lockReasonPanel', undefined, { locale }),
       });
       const payload = buildPayloadWithWarnings(cid);
       return {
-        content: [{ type: 'text', text: args.locked ? '已锁定该会话标题。' : '已解锁该会话标题。' }],
+        content: [{
+          type: 'text',
+          text: args.locked
+            ? t('backend.mcp.titleLocked', undefined, { locale })
+            : t('backend.mcp.titleUnlocked', undefined, { locale }),
+        }],
         structuredContent: payload,
       };
     },
@@ -441,7 +484,7 @@ export function createNextPromptServer(options) {
       dismissThreadSuggestions(dataDir, cid);
       const payload = buildPayloadWithWarnings(cid);
       return {
-        content: [{ type: 'text', text: '已清空该会话的建议。' }],
+        content: [{ type: 'text', text: t('backend.mcp.dismissed', undefined, { locale: getCurrentLocale() }) }],
         structuredContent: payload,
       };
     },

@@ -37,12 +37,15 @@ final class BubbleActionButton: NSButton {
         updateAppearance()
     }
 
-    /// 按当前 OverlayScale 刷新按钮尺寸、圆角与字号（供单例确认气泡复用时调用）
+    /// 按当前 OverlayScale 与文案长度动态刷新按钮尺寸、圆角与字号（适配欧语/日语较长按钮文案）
     func applyScale() {
-        widthConstraint?.constant = OverlayScale.s(baseWidth)
+        let targetFont = OverlayScale.font(ofSize: 11, weight: isDestructive ? .semibold : .medium)
+        font = targetFont
+        let textWidth = ceil((title as NSString).size(withAttributes: [.font: targetFont]).width)
+        let adaptiveWidth = max(OverlayScale.s(baseWidth), textWidth + OverlayScale.s(14))
+        widthConstraint?.constant = adaptiveWidth
         heightConstraint?.constant = OverlayScale.s(baseHeight)
         layer?.cornerRadius = OverlayScale.s(6)
-        font = OverlayScale.font(ofSize: 11, weight: isDestructive ? .semibold : .medium)
         updateAppearance()
     }
 
@@ -162,8 +165,8 @@ final class ConfirmBubblePresenter: NSObject {
         messageLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         messageLabel.lineBreakMode = .byTruncatingTail
 
-        cancelButton = BubbleActionButton(title: "取消", isDestructive: false)
-        confirmButton = BubbleActionButton(title: "确定", isDestructive: true)
+        cancelButton = BubbleActionButton(title: L("common.cancel"), isDestructive: false)
+        confirmButton = BubbleActionButton(title: L("common.confirm"), isDestructive: true)
 
         super.init()
 
@@ -239,12 +242,18 @@ final class ConfirmBubblePresenter: NSObject {
         messageLabel.font = OverlayScale.font(ofSize: 11.5, weight: .medium)
         messageLabel.stringValue = message
         messageLabel.textColor = OverviewTheme.primaryText(appearance)
+        cancelButton.title = L("common.cancel")
+        confirmButton.title = L("common.confirm")
         cancelButton.applyScale()
         confirmButton.applyScale()
         canvas.borderAccentColor = OverviewTheme.cardBorder(appearance)
 
         let textWidth = ceil(messageLabel.intrinsicContentSize.width)
-        let width = max(OverlayScale.s(148), textWidth + OverlayScale.s(24))
+        let btnFont = OverlayScale.font(ofSize: 11, weight: .semibold)
+        let cancelW = max(OverlayScale.s(46), ceil((cancelButton.title as NSString).size(withAttributes: [.font: btnFont]).width) + OverlayScale.s(14))
+        let confirmW = max(OverlayScale.s(46), ceil((confirmButton.title as NSString).size(withAttributes: [.font: btnFont]).width) + OverlayScale.s(14))
+        let minButtonsWidth = cancelW + confirmW + OverlayScale.s(30)
+        let width = max(OverlayScale.s(148), max(textWidth + OverlayScale.s(24), minButtonsWidth))
         let height: CGFloat = OverlayScale.s(64) + canvas.arrowHeight
 
         let anchorInWindow = anchor.convert(anchor.bounds, to: nil)

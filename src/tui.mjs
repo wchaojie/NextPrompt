@@ -23,6 +23,14 @@ import {
   isValidTmuxPane,
   parseTmuxSocket,
 } from './tmux.mjs';
+import {
+  ALLOWED_LANGUAGES,
+  createTranslator,
+  formatLanguageLabel,
+  resolveLocale,
+  t,
+  translateSkipReason,
+} from './i18n.mjs';
 
 /** ANSI 终端控制常量 */
 const ANSI = Object.freeze({
@@ -201,8 +209,8 @@ export function parseTuiKey(chunk) {
   if (raw === 'p' || raw === 'P') {
     return { type: 'toggle_pause' };
   }
-  if (raw === 'e' || raw === 'E') {
-    return { type: 'enable_cli' };
+  if (raw === 'l' || raw === 'L') {
+    return { type: 'cycle_language' };
   }
   if (raw === 'q' || raw === 'Q') {
     return { type: 'quit' };
@@ -298,29 +306,29 @@ export function loadTuiSnapshot(dataDir, options = {}) {
  * @param {Record<string, unknown> | null} thread 当前会话状态
  * @returns {{ label: string, color: string }} 状态标签与 ANSI 颜色
  */
-function formatStatusBadge(config, thread) {
+function formatStatusBadge(config, thread, tr) {
   if (!config?.enabled) {
-    return { label: '⏸ 已暂停', color: ANSI.yellow };
+    return { label: tr('cli.tui.badgePaused'), color: ANSI.yellow };
   }
   const status = String(thread?.status || 'idle');
   if (status === 'generating') {
-    return { label: '◌ 预测中...', color: ANSI.cyan };
+    return { label: tr('cli.tui.badgeGenerating'), color: ANSI.cyan };
   }
   if (status === 'ready') {
-    return { label: '● 就绪', color: ANSI.green };
+    return { label: tr('cli.tui.badgeReady'), color: ANSI.green };
   }
   if (status === 'error') {
-    return { label: '✖ 失败', color: ANSI.red };
+    return { label: tr('cli.tui.badgeError'), color: ANSI.red };
   }
   if (status === 'skipped') {
-    return { label: '○ 已跳过', color: ANSI.gray };
+    return { label: tr('cli.tui.badgeSkipped'), color: ANSI.gray };
   }
-  return { label: '○ 待机', color: ANSI.gray };
+  return { label: tr('cli.tui.badgeIdle'), color: ANSI.gray };
 }
 
 /**
  * 纯函数：根据当前快照、光标位置、提示消息与终端尺寸渲染完整 TUI 画面。
- * @param {{ snapshot: ReturnType<typeof loadTuiSnapshot>, selectedIndex: number, notice?: { text: string, tone?: 'info' | 'ok' | 'warn' | 'err' } | null, columns?: number, rows?: number, popup?: boolean }} state 渲染状态
+ * @param {{ snapshot: ReturnType<typeof loadTuiSnapshot>, selectedIndex: number, notice?: { text: string, tone?: 'info' | 'ok' | 'warn' | 'err' } | null, columns?: number, rows?: number, popup?: boolean, locale?: string }} state 渲染状态
  * @returns {string} 包含 ANSI 控制码的多行渲染字符串
  */
 export function renderTuiFrame(state) {
@@ -328,6 +336,7 @@ export function renderTuiFrame(state) {
   const rows = Math.max(6, Math.floor(Number(state?.rows) || 12));
   const snapshot = state.snapshot;
   const config = snapshot?.config || {};
+  const { locale, t: tr } = createTranslator(state?.locale || config.language || 'auto');
   const thread = snapshot?.activeThread || null;
   const conversations = Array.isArray(snapshot?.conversations) ? snapshot.conversations : [];
   const suggestions = Array.isArray(thread?.suggestions) ? thread.suggestions : [];
@@ -339,14 +348,16 @@ export function renderTuiFrame(state) {
   const divider = `${ANSI.gray}${'─'.repeat(cols)}${ANSI.reset}`;
 
   // 第 1 行：顶栏（标题、目标 pane、页码、运行状态）
-  const paneTag = snapshot?.effectivePane ? `CLI · ${snapshot.effectivePane}` : 'CLI · 复制模式';
+  const paneTag = snapshot?.effectivePane ? `CLI · ${snapshot.effectivePane}` : tr('cli.tui.copyMode');
   const pager = conversations.length > 0
     ? `${(snapshot?.activeIndex || 0) + 1}/${conversations.length}`
     : '0/0';
-  const badge = formatStatusBadge(config, thread);
+  const badge = formatStatusBadge(config, thread, tr);
   const rawTitle = thread?.title
     ? String(thread.title)
-    : (thread?.conversationId ? `会话 ${String(thread.conversationId).slice(0, 8)}` : '等待新对话');
+    : (thread?.conversationId
+      ? tr('common.conversationShort', { id: String(thread.conversationId).slice(0, 8) })
+      : tr('cli.tui.waitingConv'));
   const rightPlain = `${pager}  ${badge.label}`;
   const leftBudget = Math.max(12, cols - displayWidth(rightPlain) - 2);
   const leftHeader = truncateByWidth(`Next Prompt [${paneTag}] ${rawTitle}`, leftBudget);
@@ -356,14 +367,7 @@ export function renderTuiFrame(state) {
   );
   lines.push(divider);
 
-  // 可选提醒行：未开启 enableCli 时醒目提示按 e 一键启用
-  const showEnableCliBanner = config.enableCli === false;
-  if (showEnableCliBanner) {
-    const warnLine = truncateByWidth('⚠ CLI 自动预测未开启，按 [e] 一键开启 enableCli 以便监听 agy CLI 会话', cols);
-    lines.push(`${ANSI.yellow}${warnLine}${ANSI.reset}`);
-  }
-
-  // 计算中间内容区可用行数（扣除顶部、底部与可选提示行）
+  // 计算中间内容区可用行数（扣除顶部与底部提示行）
   const hasNotice = Boolean(state?.notice?.text);
   const footerLines = hasNotice ? 3 : 2;
   const bodyBudget = Math.max(2, rows - lines.length - footerLines);
@@ -392,16 +396,22 @@ export function renderTuiFrame(state) {
       }
     }
   } else {
-    let emptyMsg = '暂无下一步提示词建议，完成一轮 agy 对话后将自动生成（按 r 可手动重算）。';
+    let emptyMsg = tr('cli.tui.emptyDefault');
     let emptyColor = ANSI.gray;
     if (thread?.status === 'generating') {
-      emptyMsg = `正在使用 ${thread.model || config.model || '轻量模型'} 生成下一步建议...`;
+      emptyMsg = tr('cli.tui.emptyGenerating', {
+        model: thread.model || config.model || tr('cli.tui.defaultModelName'),
+      });
       emptyColor = ANSI.cyan;
     } else if (thread?.status === 'error') {
-      emptyMsg = `预测失败：${thread.error || '未知错误'}（按 r 重试）`;
+      emptyMsg = tr('cli.tui.emptyError', {
+        error: thread.error || tr('common.unknownError'),
+      });
       emptyColor = ANSI.red;
     } else if (thread?.status === 'skipped') {
-      emptyMsg = `本轮已跳过预测（原因：${thread.skipReason || 'unspecified'}），按 r 可强制重算。`;
+      emptyMsg = tr('cli.tui.emptySkipped', {
+        reason: translateSkipReason(thread.skipReason, locale),
+      });
       emptyColor = ANSI.yellow;
     }
     lines.push(`${emptyColor}${truncateByWidth(emptyMsg, cols)}${ANSI.reset}`);
@@ -425,10 +435,11 @@ export function renderTuiFrame(state) {
     lines.push(`${toneColor}${truncateByWidth(state.notice.text, cols)}${ANSI.reset}`);
   }
 
-  const pauseHint = config.enabled ? 'p 暂停' : 'p 恢复';
-  const exitHint = state?.popup ? 'Esc/q 关闭' : 'q 退出';
+  const pauseHint = config.enabled ? tr('cli.tui.pauseHint') : tr('cli.tui.resumeHint');
+  const exitHint = state?.popup ? tr('cli.tui.closeHint') : tr('cli.tui.quitHint');
+  const langHint = tr('cli.tui.langHint');
   const footerText = truncateByWidth(
-    `1-3/Enter 填入 │ s 发送 │ c 复制 │ ←/→ 历史 │ r 重算 │ ${pauseHint} │ ${exitHint}`,
+    tr('cli.tui.footer', { pause: pauseHint, lang: langHint, exit: exitHint }),
     cols,
   );
   lines.push(`${ANSI.gray}${footerText}${ANSI.reset}`);
@@ -452,7 +463,13 @@ export async function startTui(options) {
   const copier = options.copier || copyToClipboard;
 
   if (!stdin?.isTTY || !stdout?.isTTY) {
-    process.stderr.write('Next Prompt TUI 需要在交互式 TTY 终端中运行。\n');
+    let initLocale = resolveLocale('auto', { env });
+    try {
+      initLocale = resolveLocale(loadConfig(dataDir).language, { env });
+    } catch {
+      // 忽略读取异常
+    }
+    process.stderr.write(`${t('cli.tui.needTty', undefined, { locale: initLocale })}\n`);
     return 1;
   }
 
@@ -497,6 +514,12 @@ export async function startTui(options) {
   };
 
   /**
+   * 返回当前快照配置对应的实时翻译函数与生效语种。
+   * @returns {{ locale: string, t: (key: string, params?: Record<string, unknown>) => string }} 翻译器
+   */
+  const getTr = () => createTranslator(snapshot?.config?.language || 'auto', { env });
+
+  /**
    * 将当前最新状态渲染到备用屏幕缓冲区。
    */
   const draw = () => {
@@ -510,6 +533,7 @@ export async function startTui(options) {
       columns: stdout.columns || 80,
       rows: stdout.rows || 12,
       popup,
+      locale: getTr().locale,
     });
     stdout.write(`${ANSI.clearHome}${frame}`);
   };
@@ -539,7 +563,7 @@ export async function startTui(options) {
       }
       draw();
     } catch (err) {
-      setNotice(`✖ 状态读取异常：${err instanceof Error ? err.message : String(err)}`, 'err');
+      setNotice(getTr().t('cli.tui.readError', { error: err instanceof Error ? err.message : String(err) }), 'err');
     }
   };
 
@@ -573,10 +597,11 @@ export async function startTui(options) {
    * @returns {boolean} 是否触发 popup 自动退出
    */
   const runSuggestionAction = (idx, actionCfg) => {
+    const { locale, t: tr } = getTr();
     const thread = snapshot?.activeThread;
     const suggestions = Array.isArray(thread?.suggestions) ? thread.suggestions : [];
     if (idx < 0 || idx >= suggestions.length) {
-      setNotice('当前没有可操作的建议条目。', 'warn');
+      setNotice(tr('cli.tui.noActionableItem'), 'warn');
       return false;
     }
     selectedIndex = idx;
@@ -585,12 +610,12 @@ export async function startTui(options) {
     const socket = String(thread?.tmuxSocket || parseTmuxSocket(env?.TMUX) || '');
 
     if (actionCfg.mode === 'copy') {
-      const copied = copier(target.prompt, { env, stream: stdout });
+      const copied = copier(target.prompt, { env, locale, stream: stdout });
       if (copied.copied) {
-        setNotice(`✓ 已复制第 ${idx + 1} 条建议（${copied.method}）`, 'ok');
+        setNotice(tr('cli.tui.copiedItem', { index: idx + 1, method: copied.method }), 'ok');
         return popup;
       }
-      setNotice(`✖ 复制失败：${copied.detail || '无可用剪贴板'}`, 'err');
+      setNotice(tr('cli.tui.copyFailed', { detail: copied.detail || tr('cli.tui.noClipboardShort') }), 'err');
       return false;
     }
 
@@ -600,18 +625,19 @@ export async function startTui(options) {
       send: actionCfg.mode === 'send',
       forcePane,
       env,
+      locale,
       stream: stdout,
     });
     if (res.ok && (res.action === 'injected' || res.action === 'sent')) {
-      const verb = res.action === 'sent' ? '已发送' : '已填入';
-      setNotice(`✓ ${verb}第 ${idx + 1} 条至 ${res.pane}`, 'ok');
+      const verb = res.action === 'sent' ? tr('cli.tui.verbSent') : tr('cli.tui.verbFilled');
+      setNotice(tr('cli.tui.actionDone', { verb, index: idx + 1, pane: res.pane }), 'ok');
       return popup;
     }
     if (res.ok && res.action === 'copied') {
-      setNotice(`⚠ ${res.detail || `已降级复制（${res.method}）`}`, 'warn');
+      setNotice(`⚠ ${res.detail || tr('cli.tui.fallbackCopyNotice', { method: res.method })}`, 'warn');
       return popup;
     }
-    setNotice(`✖ 操作失败：${res.detail || res.reason || '未知错误'}`, 'err');
+    setNotice(tr('cli.tui.actionFailed', { detail: res.detail || res.reason || tr('common.unknownError') }), 'err');
     return false;
   };
 
@@ -619,13 +645,14 @@ export async function startTui(options) {
    * 触发当前活跃会话的后台重新生成。
    */
   const triggerRegenerate = () => {
+    const { t: tr } = getTr();
     const thread = snapshot?.activeThread;
     if (!thread?.conversationId) {
-      setNotice('当前暂无可重新生成的会话。', 'warn');
+      setNotice(tr('cli.tui.noRegenerateConv'), 'warn');
       return;
     }
     if (typeof options.spawnWorker !== 'function') {
-      setNotice('未配置后台 worker 派生函数，无法重算。', 'err');
+      setNotice(tr('cli.tui.noWorkerSpawner'), 'err');
       return;
     }
     const cid = validateConversationId(thread.conversationId);
@@ -669,7 +696,7 @@ export async function startTui(options) {
       { env },
     );
     reload();
-    setNotice('◌ 已触发后台重新生成...', 'info');
+    setNotice(tr('cli.tui.regenerateTriggered'), 'info');
   };
 
   return new Promise(
@@ -845,20 +872,23 @@ export async function startTui(options) {
             const nextEnabled = !snapshot.config.enabled;
             saveConfigPatch(dataDir, { enabled: nextEnabled });
             reload();
-            setNotice(nextEnabled ? '✓ 已恢复后台自动预测' : '⏸ 已暂停后台自动预测', 'info');
+            const tr = getTr().t;
+            setNotice(nextEnabled ? tr('cli.tui.resumed') : tr('cli.tui.paused'), 'info');
             return;
           }
-          if (key.type === 'enable_cli') {
-            if (snapshot.config.enableCli) {
-              setNotice('enableCli 已处于开启状态。', 'info');
-              return;
-            }
-            saveConfigPatch(dataDir, { enableCli: true });
+          if (key.type === 'cycle_language') {
+            const currentLang = String(snapshot?.config?.language || 'auto');
+            const curIdx = ALLOWED_LANGUAGES.indexOf(currentLang);
+            const nextLang = ALLOWED_LANGUAGES[(curIdx + 1) % ALLOWED_LANGUAGES.length];
+            saveConfigPatch(dataDir, { language: nextLang });
             reload();
-            setNotice('✓ 已开启 CLI 自动预测（enableCli=true）', 'ok');
+            const systemLocale = resolveLocale('auto', { env });
+            const { locale, t: tr } = getTr();
+            const label = formatLanguageLabel(nextLang, locale, systemLocale);
+            setNotice(tr('cli.tui.languageSwitched', { label }), 'ok');
           }
         } catch (err) {
-          setNotice(`✖ 操作异常：${err instanceof Error ? err.message : String(err)}`, 'err');
+          setNotice(getTr().t('cli.tui.opError', { error: err instanceof Error ? err.message : String(err) }), 'err');
         }
       };
 
