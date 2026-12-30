@@ -25,6 +25,7 @@ final class SuggestionCardView: NSView {
     private var defaultToolTip: String?
     private var tracking: NSTrackingArea?
     private var isHovered: Bool = false
+    private var actionButtons: [HoverIconButton] = []
 
     /// 构造单条建议列表项视图
     /// - Parameters:
@@ -204,6 +205,10 @@ final class SuggestionCardView: NSView {
             )
             expandBtn.target = self
             expandBtn.action = #selector(handleExpandCompactTap)
+            expandBtn.onHoverChanged = { [weak self] hovering in
+                self?.handleActionButtonHoverChanged(hovering)
+            }
+            actionButtons.append(expandBtn)
             expandBtn.setContentHuggingPriority(.required, for: .horizontal)
             expandBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             metaRow.addArrangedSubview(expandBtn)
@@ -361,18 +366,42 @@ final class SuggestionCardView: NSView {
         sendBtn.isInteractive = !isInteractionDisabled
         sendBtn.target = self
         sendBtn.action = #selector(handleSendTap)
+        sendBtn.onHoverChanged = { [weak self] hovering in
+            self?.handleActionButtonHoverChanged(hovering)
+        }
+        actionButtons.append(sendBtn)
 
+        // 复制按钮作为次级动作弱化视觉权重：图标缩小至 11pt、常态浅灰退后，悬停时加深至主文字色以提供明确反馈
+        let mutedCopyTint = isMutedAppearance
+        let copyNormalTint = NSColor(name: nil) { appearance in
+            if mutedCopyTint {
+                return OverviewTheme.isDark(appearance)
+                    ? NSColor(srgbRed: 132.0 / 255.0, green: 142.0 / 255.0, blue: 162.0 / 255.0, alpha: 0.40)
+                    : NSColor(srgbRed: 120.0 / 255.0, green: 132.0 / 255.0, blue: 150.0 / 255.0, alpha: 0.46)
+            }
+            let base = OverviewTheme.secondaryText(appearance)
+            return base.withAlphaComponent(OverviewTheme.isDark(appearance) ? 0.48 : 0.45)
+        }
+        let copyHoverTint = NSColor(name: nil) { appearance in
+            OverviewTheme.primaryText(appearance)
+        }
         let copyBtn = HoverIconButton(
             symbolName: "doc.on.doc",
             tooltip: isInteractionDisabled ? L("overlay.bubble.generating") : L("overlay.tip.copyText"),
-            tint: isMutedAppearance ? OverviewTheme.usedItemMuted() : OverviewTheme.secondaryText(),
+            tint: copyNormalTint,
             width: actionButtonWidth,
             height: actionButtonHeight,
-            symbolPointSize: OverlayScale.f(13.5)
+            symbolPointSize: OverlayScale.f(11.0)
         )
+        copyBtn.normalTintColor = copyNormalTint
+        copyBtn.hoverTintColor = copyHoverTint
         copyBtn.isInteractive = !isInteractionDisabled
         copyBtn.target = self
         copyBtn.action = #selector(handleCopyTap)
+        copyBtn.onHoverChanged = { [weak self] hovering in
+            self?.handleActionButtonHoverChanged(hovering)
+        }
+        actionButtons.append(copyBtn)
 
         if showSendButton {
             actionCol.addArrangedSubview(sendBtn)
@@ -418,8 +447,8 @@ final class SuggestionCardView: NSView {
         super.viewWillMove(toWindow: newWindow)
     }
 
-    /// 精确判断当前提示词正文在限定行数下是否发生截断省略
-    /// - Returns: 实际折行行数超过上限或高度超出可视区域时返回 true
+    /// 精确判断当前提示词正文在限定行数或可视高度下是否发生截断省略
+    /// - Returns: 实际折行行数超过上限或真实排版高度超出可视区域时返回 true
     private func isPromptTruncated() -> Bool {
         guard !isInteractionDisabled,
               let label = promptLabel,
@@ -427,14 +456,20 @@ final class SuggestionCardView: NSView {
               !item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
-        let availableWidth = label.bounds.width > 1 ? label.bounds.width : label.preferredMaxLayoutWidth
+        let availableWidth: CGFloat
+        if label.bounds.width > 1 {
+            let drawingW = label.cell?.drawingRect(forBounds: label.bounds).width ?? label.bounds.width
+            availableWidth = drawingW > 1 ? drawingW : label.bounds.width
+        } else {
+            availableWidth = label.preferredMaxLayoutWidth
+        }
         guard availableWidth > 1 else { return false }
 
-        // 使用 TextKit 精确统计当前可用宽度下的真实折行行数
+        // 与 AppKit NSTextFieldCell 保持一致的 2pt 左右内边距，精确统计真实折行行数与完整排版高度
         let textStorage = NSTextStorage(attributedString: attrStr)
         let layoutManager = NSLayoutManager()
         let textContainer = NSTextContainer(size: NSSize(width: availableWidth, height: .greatestFiniteMagnitude))
-        textContainer.lineFragmentPadding = 0
+        textContainer.lineFragmentPadding = 2.0
         textContainer.maximumNumberOfLines = 0
         layoutManager.addTextContainer(textContainer)
         textStorage.addLayoutManager(layoutManager)
@@ -454,15 +489,55 @@ final class SuggestionCardView: NSView {
         }
 
         if label.bounds.height > 1 {
-            let fullRect = attrStr.boundingRect(
-                with: NSSize(width: availableWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            )
-            if fullRect.height > label.bounds.height + 2.5 {
+            let usedRect = layoutManager.usedRect(for: textContainer)
+            if usedRect.height > label.bounds.height + 1.0 {
                 return true
             }
         }
         return false
+    }
+
+    /// 判断当前卡片局部坐标是否落在内部操作按钮（发送/复制/展开）范围内
+    /// - Parameter localPoint: 卡片自身坐标系下的点
+    /// - Returns: 位于任意可见操作按钮内返回 true
+    private func isPointInActionButton(_ localPoint: NSPoint) -> Bool {
+        for btn in actionButtons where !btn.isHidden {
+            let ptInBtn = btn.convert(localPoint, from: self)
+            if btn.bounds.contains(ptInBtn) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 按需弹出完整提示词悬停浮层（仅在正文被截断且指针未停留在右侧操作按钮上时触发）
+    private func showPromptTooltipIfNeeded() {
+        guard !isInteractionDisabled, isHovered else { return }
+        if isPromptTruncated() {
+            // 截断时使用无延迟自定义浮层完整展示提示词，并临时禁用原生 tooltip 避免遮挡
+            self.toolTip = nil
+            let bubbleMaxWidth = max(OverlayScale.s(280), min(OverlayScale.s(420), bounds.width))
+            FloatingTooltipPresenter.shared.scheduleShow(
+                text: item.prompt,
+                anchor: self,
+                maxWidth: bubbleMaxWidth
+            )
+        } else {
+            self.toolTip = defaultToolTip
+        }
+    }
+
+    /// 子操作按钮悬停状态变化时协调气泡归属：从发送/复制按钮移回卡片正文区域时立即恢复完整提示词浮层
+    /// - Parameter hoveringButton: 指针是否刚进入子操作按钮
+    private func handleActionButtonHoverChanged(_ hoveringButton: Bool) {
+        guard !hoveringButton, isHovered, !isInteractionDisabled, let win = window, win.isVisible else {
+            return
+        }
+        let localPt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(localPt), !isPointInActionButton(localPt) else {
+            return
+        }
+        showPromptTooltipIfNeeded()
     }
 
     /// 响应发送按钮点击
@@ -499,15 +574,36 @@ final class SuggestionCardView: NSView {
         onFill(item)
     }
 
-    /// 更新悬停追踪区域
+    /// 更新悬停追踪区域；并在卡片刚渲染完成且鼠标已落入卡片范围内时同步初始悬停态与完整提示词气泡
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let old = tracking {
             removeTrackingArea(old)
         }
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
+        if !isInteractionDisabled && !isHidden,
+           let win = window,
+           win.isVisible {
+            let localPt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+            let pointerInside = bounds.contains(localPt)
+            if pointerInside {
+                options.insert(.assumeInside)
+            }
+            if pointerInside && !isHovered {
+                isHovered = true
+                updateBorderAndBackground()
+                if !isPointInActionButton(localPt) {
+                    showPromptTooltipIfNeeded()
+                }
+            } else if !pointerInside && isHovered {
+                isHovered = false
+                updateBorderAndBackground()
+                FloatingTooltipPresenter.shared.hide(for: self)
+            }
+        }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -523,17 +619,9 @@ final class SuggestionCardView: NSView {
         }
         isHovered = true
         updateBorderAndBackground()
-        if isPromptTruncated() {
-            // 截断时使用无延迟自定义浮层完整展示提示词，并临时禁用原生 tooltip 避免遮挡
-            self.toolTip = nil
-            let bubbleMaxWidth = max(OverlayScale.s(280), min(OverlayScale.s(420), bounds.width))
-            FloatingTooltipPresenter.shared.scheduleShow(
-                text: item.prompt,
-                anchor: self,
-                maxWidth: bubbleMaxWidth
-            )
-        } else {
-            self.toolTip = defaultToolTip
+        let localPt = convert(event.locationInWindow, from: nil)
+        if !isPointInActionButton(localPt) {
+            showPromptTooltipIfNeeded()
         }
     }
 

@@ -22,7 +22,9 @@ extension OverlayController {
         let maintenanceDue = uptime - lastMaintenanceTime >= 15
         if maintenanceDue {
             lastMaintenanceTime = uptime
-            ensurePanelsOnVisibleScreen(animated: true)
+            if !isAnimatingExpandedResize {
+                ensurePanelsOnVisibleScreen(animated: true)
+            }
         }
 
         let trusted = InputInjector.isAccessibilityTrusted(prompt: false)
@@ -184,7 +186,7 @@ extension OverlayController {
         if sessionListLimitsChanged {
             lastDataSignature = ""
             if isUiReady {
-                if !windowState.compactMode && !windowState.horizontalLayout && !windowState.collapsed && !showingOptimize {
+                if !windowState.compactMode && (!windowState.horizontalLayout || showingSettings) && !windowState.collapsed && !showingOptimize {
                     animateExpandedResize(to: NSSize(
                         width: activeExpandedWidth + shadowInset * 2,
                         height: activeExpandedHeight + shadowInset * 2
@@ -982,7 +984,8 @@ extension OverlayController {
     /// - Parameters:
     ///   - forceRender: 是否强制重绘
     ///   - preserveCurrentViewing: 同端其他会话有新更新（generating/ready/error/skipped）时，是否保持停留在当前查看的会话；用户主动切换会话、Tab 或聚焦窗口时传 false
-    func refreshData(forceRender: Bool, preserveCurrentViewing: Bool = true) {
+    ///   - animatedResize: 是否使用尺寸与淡入淡出过渡动画更新展开窗口（用于从提示词优化视图平滑切回主视图）
+    func refreshData(forceRender: Bool, preserveCurrentViewing: Bool = true, animatedResize: Bool = false) {
         let indexURL = dataDir.appendingPathComponent("index.json")
         let snapshot = OverlayPollSnapshot()
         let indexExists = snapshot.watchFile(indexURL.path) != nil
@@ -1267,7 +1270,22 @@ extension OverlayController {
             return
         }
 
-        rebuildUI()
+        // 正在展开窗三阶段尺寸切换过渡动画期间，仅同步最新内存状态与签名，不在此刻调用 rebuildUI 打断缩放动画或覆写目标位置；
+        // 若在淡入阶段之后仍有新数据到达，动画完成回调会自动补刷。
+        if isAnimatingExpandedResize && !forceRender {
+            deferredRefreshAfterResizeAnimation = true
+            return
+        }
+
+        if animatedResize {
+            let targetHeight = windowState.compactMode ? compactExpandedHeight : activeExpandedHeight
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: targetHeight + shadowInset * 2
+            ))
+        } else {
+            rebuildUI()
+        }
 
         // 状态发生变化且小怪兽可见时，在其正上方展示 3 秒状态气泡（扣除画布顶部透明留白贴近桌宠头顶）
         if statusDidChange && petPanel.isVisible {
@@ -1282,6 +1300,14 @@ extension OverlayController {
                 cursorColor: petCursorColor
             )
         }
+    }
+
+    /// 生成当前已渲染界面对应的完整数据签名（与 refreshData 保持同构，供动画结束时同步签名防重复重绘）
+    /// - Returns: 含未读与未操作标记的完整签名字符串
+    func currentRenderedDataSignature() -> String {
+        let unreadKey = unreadTabs.map(\.rawValue).sorted().joined(separator: ",")
+        let unactedKey = unactedConversationIds.sorted().joined(separator: ",")
+        return "\(computeSignature(displayThread: currentThread, latestThread: latestThread))|u=\(unreadKey)|ua=\(unactedKey)"
     }
 
     /// 生成 UI 状态签名，用于避免无变更时的无效重绘

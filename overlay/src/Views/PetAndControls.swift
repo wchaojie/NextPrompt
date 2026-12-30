@@ -754,7 +754,8 @@ final class PillBadgeView: NSView {
             label.cell?.isScrollable = false
             label.cell?.truncatesLastVisibleLine = true
             label.setContentHuggingPriority(fixedWidth != nil ? .defaultLow : .required, for: .horizontal)
-            label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            // fixedWidth 场景允许完全让位给固定宽度约束；maxWidth 场景设为 240（高于弹性 spacer 的 1，低于窗口锁宽 500），避免被空白挤窄也绝不撑宽窗口
+            label.setContentCompressionResistancePriority(fixedWidth != nil ? .init(1) : .init(240), for: .horizontal)
         } else {
             label.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
@@ -1255,6 +1256,8 @@ final class HoverIconButton: NSButton {
     }
     /// 是否由父视图统一接管悬停状态与提示气泡（避免父子 NSTrackingArea 竞态导致图标不触发变色）
     var useExternalHover: Bool = false
+    /// 悬停状态变化回调（供父容器如 SuggestionCardView 在鼠标移出子按钮回到卡片主体时恢复卡片提示气泡）
+    var onHoverChanged: ((Bool) -> Void)? = nil
 
     /// 由父视图同步更新当前悬停状态并立即刷新图标配色
     /// - Parameter hovered: 指针是否位于按钮热区内
@@ -1655,6 +1658,7 @@ final class HoverIconButton: NSButton {
             isHovered = true
             updateAppearance()
         }
+        onHoverChanged?(true)
         if !hoverTooltipText.isEmpty {
             FloatingTooltipPresenter.shared.scheduleShow(text: hoverTooltipText, anchor: self)
         }
@@ -1666,6 +1670,7 @@ final class HoverIconButton: NSButton {
         isHovered = false
         updateAppearance()
         FloatingTooltipPresenter.shared.hide(for: self)
+        onHoverChanged?(false)
     }
 
     /// 点击按下时立刻收起悬浮提示，禁用态忽略点击动作

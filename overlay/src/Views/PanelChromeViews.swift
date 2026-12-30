@@ -732,7 +732,7 @@ final class ClickableBannerView: NSView {
 final class HoverTooltipContainerView: NSView {
     private var tracking: NSTrackingArea?
 
-    /// 悬停时展示的完整额度说明文案（为空时不触发气泡）
+    /// 悬停时展示的完整说明文案（为空时不触发气泡）
     var tooltipText: String = "" {
         didSet {
             if tooltipText.isEmpty {
@@ -740,6 +740,12 @@ final class HoverTooltipContainerView: NSView {
             }
         }
     }
+
+    /// 可选悬停气泡最大文本换行宽度（pt）；传入后自动折行展示，避免单行过长溢出卡片
+    var tooltipMaxWidth: CGFloat? = nil
+
+    /// 可选折行气泡的基准字号（未缩放，nil 时使用默认预览字号）
+    var tooltipFontSize: CGFloat? = nil
 
     /// 初始化整行悬停提示容器并内嵌内容视图
     /// - Parameter contentView: 内部实际展示的布局视图
@@ -791,11 +797,16 @@ final class HoverTooltipContainerView: NSView {
         tracking = area
     }
 
-    /// 鼠标移入整行内容区任意位置时调度显示完整额度与重置时间气泡
+    /// 鼠标移入整行内容区任意位置时调度显示悬停说明气泡
     override func mouseEntered(with event: NSEvent) {
         let tip = tooltipText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tip.isEmpty else { return }
-        FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self)
+        FloatingTooltipPresenter.shared.scheduleShow(
+            text: tip,
+            anchor: self,
+            maxWidth: tooltipMaxWidth,
+            fontSize: tooltipFontSize
+        )
     }
 
     /// 鼠标移出整行内容区时隐藏气泡

@@ -98,7 +98,13 @@ extension OverlayController {
         hotkeyManager?.updateEnabledKeys(activeHotkeyKeys)
         updateConfigValues(["overlayOptimizeAnchorEnabled": enabled])
         if !enabled && showingOptimize {
-            setShowingOptimize(false)
+            syncOptimizeAnchorVisibility(forceRescan: enabled)
+            exitOptimizeView(
+                animated: true,
+                toastMessage: L("overlay.toast.optimizeDisabled"),
+                toastShowPermissionAction: false
+            )
+            return
         }
         syncOptimizeAnchorVisibility(forceRescan: enabled)
         lastDataSignature = ""
@@ -311,6 +317,7 @@ extension OverlayController {
         if showingSettings {
             stopShortcutRecording()
             showingSettings = false
+            preSettingsHorizontalOrigin = nil
         }
         if windowState.compactMode {
             windowState.compactMode = false
@@ -360,9 +367,16 @@ extension OverlayController {
         toastTargetItemId = nil
         toastShowPermissionAction = false
         lastDataSignature = ""
-        rebuildUI()
-        if wasCollapsed && windowState.petDockedToTop {
-            syncDockedPetPosition(animated: false, persist: false)
+        if wasCollapsed {
+            rebuildUI()
+            if windowState.petDockedToTop {
+                syncDockedPetPosition(animated: false, persist: false)
+            }
+        } else {
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ))
         }
         startOptimizeWorker(stateSnapshot: optimizeState)
     }
@@ -918,7 +932,10 @@ extension OverlayController {
                         self.optimizeState.errorMessage = rawErr
                     }
                     self.lastDataSignature = ""
-                    self.rebuildUI()
+                    self.animateExpandedResize(to: NSSize(
+                        width: self.activeExpandedWidth + self.shadowInset * 2,
+                        height: self.activeExpandedHeight + self.shadowInset * 2
+                    ))
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -927,19 +944,38 @@ extension OverlayController {
                     self.optimizeState.phase = .error
                     self.optimizeState.errorMessage = error.localizedDescription
                     self.lastDataSignature = ""
-                    self.rebuildUI()
+                    self.animateExpandedResize(to: NSSize(
+                        width: self.activeExpandedWidth + self.shadowInset * 2,
+                        height: self.activeExpandedHeight + self.shadowInset * 2
+                    ))
                 }
             }
         }
     }
 
-    /// 退出「提示词优化」视图并切回「下一步建议」主视图
-    @objc func handleExitOptimizeView() {
+    /// 退出「提示词优化」视图并平滑过渡回「下一步建议」主视图（可选附带轻提示，避免同步重绘打断过渡动画）
+    /// - Parameters:
+    ///   - animated: 是否播放过渡动画
+    ///   - pendingToast: 可选退回后展示的轻提示文案
+    ///   - toastShowPermissionAction: 轻提示是否附带辅助功能授权按钮
+    func exitOptimizeView(
+        animated: Bool = true,
+        toastMessage pendingToast: String? = nil,
+        toastShowPermissionAction: Bool = false
+    ) {
         ConfirmBubblePresenter.shared.hide()
         FloatingTooltipPresenter.shared.hide()
         setShowingOptimize(false)
+        if let msg = pendingToast, !msg.isEmpty {
+            showToast(msg, showPermissionAction: toastShowPermissionAction, renderImmediately: false)
+        }
         lastDataSignature = ""
-        refreshData(forceRender: true)
+        refreshData(forceRender: true, animatedResize: animated)
+    }
+
+    /// 退出「提示词优化」视图并切回「下一步建议」主视图
+    @objc func handleExitOptimizeView() {
+        exitOptimizeView(animated: true)
     }
 
     /// 基于当前保存的原始草稿重新发起优化（不重新抢焦点读输入框，避免读到刚刚填入的候选文本）
@@ -959,7 +995,10 @@ extension OverlayController {
         let allowContext = (optimizeState.isAntigravityTarget || optimizeState.targetClient == .cli) && optimizeWithContext
         optimizeState.usedContext = allowContext && (optimizeState.conversationId != nil || optimizeState.cwd != nil)
         lastDataSignature = ""
-        rebuildUI()
+        animateExpandedResize(to: NSSize(
+            width: activeExpandedWidth + shadowInset * 2,
+            height: activeExpandedHeight + shadowInset * 2
+        ))
         startOptimizeWorker(stateSnapshot: optimizeState)
     }
 
@@ -1025,11 +1064,17 @@ extension OverlayController {
             } else {
                 InputInjector.copyToPasteboard(snap.expandDisplayText(item.prompt))
             }
+        } else if optimizeState.isAntigravityTarget,
+                  let listPayload = RichTextCodec.buildStructuredListPayloadIfNeeded(from: item.prompt) {
+            InputInjector.copyRichToPasteboard(listPayload)
         } else {
             InputInjector.copyToPasteboard(item.prompt)
         }
-        handleExitOptimizeView()
-        showToast(L("overlay.toast.copied"), showPermissionAction: false)
+        exitOptimizeView(
+            animated: true,
+            toastMessage: L("overlay.toast.copied"),
+            toastShowPermissionAction: false
+        )
     }
 
     /// 将指定文本安全写回发起优化时的目标应用输入框（支持 tmux、局部选区连续换档/还原、第三方通用文本框与 Antigravity 全量框）
@@ -1066,13 +1111,15 @@ extension OverlayController {
                         self.optimizeState.tmuxLineCount = max(1, text.components(separatedBy: .newlines).count)
                     }
                     if exitAfterSuccess {
-                        self.setShowingOptimize(false)
-                        self.lastDataSignature = ""
-                        self.refreshData(forceRender: true)
+                        self.exitOptimizeView(
+                            animated: true,
+                            toastMessage: successToast,
+                            toastShowPermissionAction: false
+                        )
                     } else {
                         self.optimizeDidFillInput = true
+                        self.showToast(successToast, showPermissionAction: false)
                     }
-                    self.showToast(successToast, showPermissionAction: false)
                 } else {
                     InputInjector.copyToPasteboard(text)
                     let detail = (resp?.error?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -1106,6 +1153,9 @@ extension OverlayController {
                 return
             }
             richPayload = rebuilt
+        } else if optimizeState.isAntigravityTarget && !isSelectionMode {
+            // 无芯片的 Antigravity 全量输入框回填：若优化文本包含 `- ` / `1. ` 等列表行，自动转为原生缩进列表节点
+            richPayload = RichTextCodec.buildStructuredListPayloadIfNeeded(from: text)
         }
 
         /// 实际执行粘贴与收尾状态切换（clearBeforePaste 由调用场景决定）
@@ -1134,13 +1184,15 @@ extension OverlayController {
                     self.optimizeState.selectionLastAppliedLength = (actualText as NSString).length
                 }
                 if exitAfterSuccess {
-                    self.setShowingOptimize(false)
-                    self.lastDataSignature = ""
-                    self.refreshData(forceRender: true)
+                    self.exitOptimizeView(
+                        animated: true,
+                        toastMessage: successToast,
+                        toastShowPermissionAction: false
+                    )
                 } else {
                     self.optimizeDidFillInput = true
+                    self.showToast(successToast, showPermissionAction: false)
                 }
-                self.showToast(successToast, showPermissionAction: false)
             case .copiedFallback:
                 self.lastAccessibilityTrusted = false
                 self.showToast(L("overlay.toast.copiedNeedAuth"), showPermissionAction: true)
@@ -1402,7 +1454,8 @@ extension OverlayController {
         let estimatedLines = max(1, Int(ceil((rect.height + OverlayScale.s(2)) / singleLineHeight)))
         let clampedLines = max(2, min(4, estimatedLines))
         let extraLines = max(0, clampedLines - 2)
-        let height = SuggestionCardView.fixedHeight + CGFloat(extraLines) * OverlayScale.s(18)
+        let perExtraLineHeight = max(OverlayScale.s(18), ceil(singleLineHeight))
+        let height = SuggestionCardView.fixedHeight + CGFloat(extraLines) * perExtraLineHeight
         return (height, clampedLines)
     }
 
@@ -1470,8 +1523,11 @@ extension OverlayController {
         let topPad = OverlayScale.s(isHorizontal ? 8 : 12)
         let mainSpacing = OverlayScale.s(isHorizontal ? 5 : 8)
         let headerHeight = OverlayScale.s(24)
-        let btnSize = OverlayScale.s(22)
-        let iconPt = OverlayScale.f(11)
+        // 右侧工具按钮规格对齐主界面 headerActions（横向 24×22 / 竖向 18×22），确保三页顶栏右侧位置一致且竖向不突破 350pt
+        let backBtnWidth = OverlayScale.s(isHorizontal ? 22 : 18)
+        let toolBtnHeight = OverlayScale.s(22)
+        let actionBtnWidth = OverlayScale.s(isHorizontal ? 24 : 18)
+        let actionIconSize = OverlayScale.f(isHorizontal ? 11.5 : 10.5)
         let shortcuts = OverlayShortcutConfig.current
 
         // 1. 顶部可拖拽栏：左侧「返回 + 标题 + 上下文微标签」，右侧「还原原文 / 重新优化 | 隐藏 / 关闭」
@@ -1495,7 +1551,7 @@ extension OverlayController {
         let headerRow = NSStackView()
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
-        headerRow.spacing = OverlayScale.s(5)
+        headerRow.spacing = OverlayScale.s(isHorizontal ? 5 : 3)
         headerRow.translatesAutoresizingMaskIntoConstraints = false
         headerBar.addSubview(headerRow)
 
@@ -1515,9 +1571,9 @@ extension OverlayController {
             symbolName: "chevron.left",
             tooltip: L("overlay.tip.backToSuggestions"),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: OverlayScale.f(11.5)
+            width: backBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         backBtn.target = self
         backBtn.action = #selector(handleExitOptimizeView)
@@ -1537,31 +1593,46 @@ extension OverlayController {
         let titleLabel = NSTextField(labelWithString: L("overlay.optimize.title"))
         titleLabel.font = OverlayScale.font(ofSize: 12, weight: .semibold)
         titleLabel.textColor = OverviewTheme.headerTitle()
+        titleLabel.usesSingleLineMode = true
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.cell?.wraps = false
+        titleLabel.cell?.isScrollable = false
+        titleLabel.cell?.truncatesLastVisibleLine = true
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        // 压缩优先级低于 NSWindow 锁宽优先级（500），多语言超长标题时截断而不撑宽悬浮窗
+        titleLabel.setContentCompressionResistancePriority(.init(300), for: .horizontal)
 
+        let badgePadH: CGFloat = isHorizontal ? 6 : 5
+        let badgeMaxW: CGFloat = OverlayScale.s(isHorizontal ? 110 : 64)
         let scopeBadge = PillBadgeView(
             text: optimizeState.isSelectionOptimize ? L("overlay.optimize.scopeSelection") : L("overlay.optimize.scopeAll"),
-            tint: optimizeState.isSelectionOptimize ? NSColor.systemOrange : OverviewTheme.accent()
+            tint: optimizeState.isSelectionOptimize ? NSColor.systemOrange : OverviewTheme.accent(),
+            paddingH: badgePadH,
+            maxWidth: badgeMaxW
         )
         scopeBadge.setContentHuggingPriority(.required, for: .horizontal)
 
         let ctxBadge = PillBadgeView(
             text: optimizeState.usedContext ? L("overlay.optimize.contextOn") : L("overlay.optimize.contextOff"),
-            tint: optimizeState.usedContext ? OverviewTheme.accent() : OverviewTheme.secondaryText()
+            tint: optimizeState.usedContext ? OverviewTheme.accent() : OverviewTheme.secondaryText(),
+            paddingH: badgePadH,
+            maxWidth: badgeMaxW
         )
         ctxBadge.setContentHuggingPriority(.required, for: .horizontal)
 
         let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
         let restoreShortcut = ShortcutBinding.parse("rcmd+z")?.displayText
         let restoreBtn = HoverIconButton(
             symbolName: "arrow.uturn.backward",
             tooltip: ShortcutBinding.tooltip(L("overlay.optimize.restoreOriginal"), shortcut: restoreShortcut),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         restoreBtn.isInteractive = !optimizeState.originalText.isEmpty
         restoreBtn.target = self
@@ -1571,9 +1642,9 @@ extension OverlayController {
             symbolName: "arrow.clockwise",
             tooltip: ShortcutBinding.tooltip(L("overlay.optimize.reoptimize"), shortcut: shortcuts.display(for: .regenerate)),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         reoptBtn.isInteractive = (optimizeState.phase != .loading)
         reoptBtn.target = self
@@ -1592,9 +1663,9 @@ extension OverlayController {
             symbolName: "minus",
             tooltip: ShortcutBinding.tooltip(L("overlay.tip.hide"), shortcut: shortcuts.display(for: .toggleCollapsed)),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         collapseBtn.target = self
         collapseBtn.action = #selector(handleCollapseTap)
@@ -1603,12 +1674,29 @@ extension OverlayController {
             symbolName: "xmark",
             tooltip: L("overlay.tip.quit"),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         closeBtn.target = self
         closeBtn.action = #selector(handleCloseTap(_:))
+
+        let headerActions = NSStackView()
+        headerActions.orientation = .horizontal
+        headerActions.alignment = .centerY
+        headerActions.spacing = OverlayScale.s(isHorizontal ? 2 : 1)
+        headerActions.translatesAutoresizingMaskIntoConstraints = false
+        headerActions.setContentHuggingPriority(.required, for: .horizontal)
+        headerActions.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        headerActions.addArrangedSubview(restoreBtn)
+        headerActions.addArrangedSubview(reoptBtn)
+        headerActions.addArrangedSubview(actionDivider)
+        let dividerGap: CGFloat = OverlayScale.s(isHorizontal ? 4 : 2)
+        headerActions.setCustomSpacing(dividerGap, after: reoptBtn)
+        headerActions.setCustomSpacing(dividerGap, after: actionDivider)
+        headerActions.addArrangedSubview(collapseBtn)
+        headerActions.addArrangedSubview(closeBtn)
 
         headerRow.addArrangedSubview(backBtn)
         headerRow.addArrangedSubview(sparkleIcon)
@@ -1624,11 +1712,7 @@ extension OverlayController {
         } else {
             headerRow.addArrangedSubview(headerSpacer)
         }
-        headerRow.addArrangedSubview(restoreBtn)
-        headerRow.addArrangedSubview(reoptBtn)
-        headerRow.addArrangedSubview(actionDivider)
-        headerRow.addArrangedSubview(collapseBtn)
-        headerRow.addArrangedSubview(closeBtn)
+        headerRow.addArrangedSubview(headerActions)
 
         let headerDivider = NSView()
         headerDivider.wantsLayer = true
@@ -1696,6 +1780,9 @@ extension OverlayController {
             label.usesSingleLineMode = true
             label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
+            label.cell?.wraps = false
+            label.cell?.isScrollable = false
+            label.cell?.truncatesLastVisibleLine = true
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             row.addArrangedSubview(label)
             if toastShowPermissionAction {
@@ -1720,10 +1807,15 @@ extension OverlayController {
         label.usesSingleLineMode = true
         label.maximumNumberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
+        label.cell?.wraps = false
+        label.cell?.isScrollable = false
+        label.cell?.truncatesLastVisibleLine = true
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let hoverWrap = HoverTooltipContainerView(contentView: label)
         hoverWrap.tooltipText = displayOriginal
+        hoverWrap.tooltipMaxWidth = OverlayScale.s(300)
+        hoverWrap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return hoverWrap
     }
 
@@ -1745,6 +1837,10 @@ extension OverlayController {
         label.font = OverlayScale.font(ofSize: 12, weight: .medium)
         label.textColor = OverviewTheme.secondaryText()
         label.alignment = .center
+        label.usesSingleLineMode = true
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let cancelBtn = NSButton(title: L("overlay.optimize.cancelBtn"), target: self, action: #selector(handleExitOptimizeView))
         cancelBtn.bezelStyle = .rounded
@@ -1777,6 +1873,8 @@ extension OverlayController {
         titleLabel.font = OverlayScale.font(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = NSColor.systemOrange
         titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let errDetail = NSTextField(wrappingLabelWithString: optimizeState.errorMessage ?? L("common.unknownError"))
         errDetail.font = OverlayScale.font(ofSize: 11, weight: .regular)
@@ -1784,6 +1882,8 @@ extension OverlayController {
         errDetail.alignment = .center
         errDetail.maximumNumberOfLines = 3
         errDetail.lineBreakMode = .byTruncatingTail
+        errDetail.preferredMaxLayoutWidth = max(OverlayScale.s(120), activeExpandedWidth - OverlayScale.s(48))
+        errDetail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let retryBtn = NSButton(title: L("overlay.optimize.retryBtn"), target: self, action: #selector(handleReoptimizeTap))
         retryBtn.bezelStyle = .rounded

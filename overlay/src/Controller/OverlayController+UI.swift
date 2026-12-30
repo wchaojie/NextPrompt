@@ -21,6 +21,11 @@ private final class CrossfadePageView: NSView {
 extension OverlayController {
     /// 同步重建常驻像素小怪兽与展开建议小窗口（两者独立存在、可同时显示）
     func rebuildUI() {
+        // 同步重建主动打断尚未结束的缩放过渡动画，避免旧动画回调覆盖最新视图或残留半透明状态
+        isAnimatingExpandedResize = false
+        deferredRefreshAfterResizeAnimation = false
+        transitionGeneration += 1
+        rootContainer?.alphaValue = 1.0
         FloatingTooltipPresenter.shared.hide()
         rebuildPetUI()
         rebuildExpandedWindowUI()
@@ -731,14 +736,21 @@ extension OverlayController {
         let brandTitleLabel = NSTextField(labelWithString: "NextPrompt")
         brandTitleLabel.font = OverlayScale.font(ofSize: isHorizontal ? 12.5 : 12.0, weight: .bold)
         brandTitleLabel.textColor = OverviewTheme.headerTitle()
+        brandTitleLabel.usesSingleLineMode = true
+        brandTitleLabel.maximumNumberOfLines = 1
         brandTitleLabel.lineBreakMode = .byTruncatingTail
+        brandTitleLabel.cell?.wraps = false
+        brandTitleLabel.cell?.isScrollable = false
+        brandTitleLabel.cell?.truncatesLastVisibleLine = true
         brandTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         brandTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
-        brandTitleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        // 压缩优先级低于 NSWindow 锁宽优先级（500），未授权多出锁盾图标时避免把主视图撑宽
+        brandTitleLabel.setContentCompressionResistancePriority(.init(400), for: .horizontal)
 
         let shortcuts = OverlayShortcutConfig.current
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
         let pauseBtn = HoverIconButton(
             symbolName: autoPredictEnabled ? "pause.fill" : "play.fill",

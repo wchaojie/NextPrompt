@@ -64,6 +64,7 @@ interface PluginSettings {
   enableIde?: boolean;
   overlayEnabled?: boolean;
   overlayGlassEnabled?: boolean;
+  overlayOptimizeAnchorEnabled?: boolean;
   enableCombinedTitle?: boolean;
   titleEnabled?: boolean;
   titleEnableCli?: boolean;
@@ -216,6 +217,7 @@ interface DomRefs {
   settingRowTitleEnableCli: HTMLElement;
   settingTitleEnableCli: HTMLInputElement;
   settingTitleModel: HTMLSelectElement;
+  settingOptimizeAnchor: HTMLInputElement;
   settingOverlayGlass: HTMLInputElement;
   settingQuotaRefresh: HTMLSelectElement;
   btnToggleShortcuts: HTMLButtonElement;
@@ -331,6 +333,7 @@ function queryDomRefs(): DomRefs {
     settingRowTitleEnableCli: mustGet<HTMLElement>("setting-row-title-enable-cli"),
     settingTitleEnableCli: mustGet<HTMLInputElement>("setting-title-enable-cli"),
     settingTitleModel: mustGet<HTMLSelectElement>("setting-title-model"),
+    settingOptimizeAnchor: mustGet<HTMLInputElement>("setting-optimize-anchor"),
     settingOverlayGlass: mustGet<HTMLInputElement>("setting-overlay-glass"),
     settingQuotaRefresh: mustGet<HTMLSelectElement>("setting-quota-refresh"),
     btnToggleShortcuts: mustGet<HTMLButtonElement>("btn-toggle-shortcuts"),
@@ -1017,6 +1020,9 @@ function renderSettingsDrawer(): void {
   if (legacyWarning) {
     dom.legacyPluginBannerText.textContent = legacyWarning;
   }
+
+  dom.settingOptimizeAnchor.checked = settings.overlayOptimizeAnchorEnabled !== false;
+  dom.settingOptimizeAnchor.disabled = uiState.settingsSaving || !uiState.connected;
 
   dom.settingOverlayGlass.checked = settings.overlayGlassEnabled !== false;
   dom.settingOverlayGlass.disabled = uiState.settingsSaving || !uiState.connected;
@@ -2461,6 +2467,7 @@ async function handleUpdateSettings(
       | "enableIde"
       | "overlayEnabled"
       | "overlayGlassEnabled"
+      | "overlayOptimizeAnchorEnabled"
       | "enableCombinedTitle"
       | "titleEnabled"
       | "titleEnableCli"
@@ -2750,6 +2757,18 @@ function bindDomEvents(): void {
      */
     () => {
       void handleUpdateSettings({ titleModel: dom.settingTitleModel.value });
+    },
+  );
+
+  dom.settingOptimizeAnchor.addEventListener(
+    "change",
+    /**
+     * 处理输入框跟随优化图标开关切换。
+     *
+     * @returns {void}
+     */
+    () => {
+      void handleUpdateSettings({ overlayOptimizeAnchorEnabled: dom.settingOptimizeAnchor.checked });
     },
   );
 

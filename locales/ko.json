@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "CLI 자동 제목",
     "settingTitleEnableCliDesc": "agy CLI 세션의 'emoji 대상｜목표' 제목을 자동 유지",
     "settingTitleModel": "제목 전용 경량 모델",
+    "settingOptimizeAnchor": "입력창 따라다니는 최적화 아이콘",
+    "settingOptimizeAnchorDesc": "텍스트 입력창 옆에 플로팅 아이콘을 표시해 클릭으로 프롬프트 최적화",
     "settingOverlayGlass": "오버레이 반투명 유리",
     "settingOverlayGlassDesc": "실시간 블러 배경 활성화(화면 전환 깜빡임 시 끌 수 있음)",
     "settingQuotaRefresh": "할당량 새로고침",

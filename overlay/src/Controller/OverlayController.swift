@@ -62,6 +62,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var verticalTitleScrollOffsets: [ClientFilterTab: CGFloat] = [:]
     /// 是否正在展示悬浮窗内嵌设置页
     var showingSettings: Bool = false
+    /// 从横向布局切入竖向设置页前暂存的窗口原点（未手动拖动或改缩放时，返回横向布局可复原原位置）
+    var preSettingsHorizontalOrigin: NSPoint? = nil
     /// 是否正在展示「提示词优化」临时视图
     var showingOptimize: Bool = false
     /// 最近一次提示词优化的内存态上下文与结果（含原文、候选档位与来源目标）
@@ -335,6 +337,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     weak var clearHistoryAnchor: NSView?
     /// 展开/最小化过渡动画序号，防止快速连点触发旧回调覆盖新状态
     var transitionGeneration: Int = 0
+    /// 是否正处于展开窗三阶段尺寸切换过渡动画中（防止后台 0.9s 轮询调用 rebuildUI 中断动画或覆写目标位置）
+    var isAnimatingExpandedResize: Bool = false
+    /// 展开窗尺寸切换动画期间是否收到了被延后的常规数据刷新（淡入完成后按需补刷）
+    var deferredRefreshAfterResizeAnimation: Bool = false
     /// 像素宠物吸附动画序号，防止拖拽打断吸附动画时旧回调把宠物拉回
     var petDockAnimationGeneration: Int = 0
     /// 标记展开建议小窗口是否已完成首次定位（后续内容高度变化仅微调高度）
@@ -351,16 +357,16 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var compactUsageFooterHeight: CGFloat { OverlayScale.s(22) }
     /// 底部 Gemini 与 Claude 重置倒计时列的统一宽度（随缩放比例同步调整）
     var usageTimeSlotWidth: CGFloat { OverlayScale.s(40) }
-    /// 当前展开态窗口视觉宽度（精简态沿用竖向宽度，完整态随横/竖向切换）
+    /// 当前展开态窗口视觉宽度（精简态与设置页统一采用竖向宽度，主界面与优化视图随横/竖向切换）
     var activeExpandedWidth: CGFloat {
-        if windowState.compactMode {
+        if windowState.compactMode || showingSettings {
             return expandedWidth
         }
         return windowState.horizontalLayout ? horizontalExpandedWidth : expandedWidth
     }
-    /// 当前竖向完整模式下标题列表区域（含下方分隔横线及上下间距）的实际目标高度（设置页与主页面复用同一高度）
+    /// 当前竖向完整模式下标题列表区域（含下方分隔横线及上下间距）的实际目标高度（设置页统一复用竖向高度）
     var verticalTitleAreaHeight: CGFloat {
-        guard !windowState.compactMode && !windowState.horizontalLayout else {
+        guard !windowState.compactMode && (!windowState.horizontalLayout || showingSettings) else {
             return 0
         }
         let total = recentConversationIds.count
@@ -383,12 +389,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let height = CGFloat(visibleRows) * rowH + CGFloat(max(0, visibleRows - 1)) * rowGap
         return height + dividerSpan
     }
-    /// 当前展开态窗口视觉高度（设置页与主页面完全同步；提示词优化视图按内容自适应；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
+    /// 当前展开态窗口视觉高度（设置页统一使用竖向高度；提示词优化视图按内容自适应；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
     var activeExpandedHeight: CGFloat {
         if showingOptimize && !showingSettings {
             return optimizeExpandedHeight
         }
-        if windowState.horizontalLayout {
+        if windowState.horizontalLayout && !showingSettings {
             return UsageQuotaLoader.isAvailable
                 ? (horizontalExpandedHeight + horizontalUsageFooterHeight)
                 : horizontalExpandedHeight

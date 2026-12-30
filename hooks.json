@@ -3,14 +3,14 @@
     "Stop": [
       {
         "type": "command",
-        "command": "if [ -x /opt/homebrew/bin/node ]; then /opt/homebrew/bin/node ./src/hook.mjs hook; elif [ -x /usr/local/bin/node ]; then /usr/local/bin/node ./src/hook.mjs hook; elif [ -x \"$HOME/.local/share/fnm/aliases/default/bin/node\" ]; then \"$HOME/.local/share/fnm/aliases/default/bin/node\" ./src/hook.mjs hook; else node ./src/hook.mjs hook; fi",
+        "command": "if [ \"$AGY_NEXT_PROMPT_WORKER\" = 1 ]; then printf '{}\\n'; elif [ -x /opt/homebrew/bin/node ]; then /opt/homebrew/bin/node ./src/hook.mjs hook; elif [ -x /usr/local/bin/node ]; then /usr/local/bin/node ./src/hook.mjs hook; elif [ -x \"$HOME/.local/share/fnm/aliases/default/bin/node\" ]; then \"$HOME/.local/share/fnm/aliases/default/bin/node\" ./src/hook.mjs hook; else node ./src/hook.mjs hook; fi",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "if [ -x /opt/homebrew/bin/node ]; then /opt/homebrew/bin/node ./src/hook.mjs prewarm; elif [ -x /usr/local/bin/node ]; then /usr/local/bin/node ./src/hook.mjs prewarm; elif [ -x \"$HOME/.local/share/fnm/aliases/default/bin/node\" ]; then \"$HOME/.local/share/fnm/aliases/default/bin/node\" ./src/hook.mjs prewarm; else node ./src/hook.mjs prewarm; fi",
+        "command": "if [ \"$AGY_NEXT_PROMPT_WORKER\" = 1 ]; then printf '{}\\n'; elif [ -x /opt/homebrew/bin/node ]; then /opt/homebrew/bin/node ./src/hook.mjs prewarm; elif [ -x /usr/local/bin/node ]; then /usr/local/bin/node ./src/hook.mjs prewarm; elif [ -x \"$HOME/.local/share/fnm/aliases/default/bin/node\" ]; then \"$HOME/.local/share/fnm/aliases/default/bin/node\" ./src/hook.mjs prewarm; else node ./src/hook.mjs prewarm; fi",
         "timeout": 3
       }
     ]

@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "CLI 自動命名",
     "settingTitleEnableCliDesc": "agy CLI セッションの「emoji 対象｜目的」タイトルを自動維持",
     "settingTitleModel": "命名用軽量モデル",
+    "settingOptimizeAnchor": "入力欄追従の最適化アイコン",
+    "settingOptimizeAnchorDesc": "テキスト入力欄の横に最適化アイコンを表示し、クリックでプロンプトを最適化",
     "settingOverlayGlass": "すりガラス効果",
     "settingOverlayGlassDesc": "リアルタイムぼかしを有効化（切替時のちらつき対策でオフ可能）",
     "settingQuotaRefresh": "クォータ更新間隔",

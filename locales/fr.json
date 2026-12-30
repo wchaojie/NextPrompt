@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "Titres CLI auto",
     "settingTitleEnableCliDesc": "Gère les titres « emoji Sujet｜But » pour agy CLI",
     "settingTitleModel": "Modèle de titres",
+    "settingOptimizeAnchor": "Icône flottante près du champ",
+    "settingOptimizeAnchorDesc": "Affiche une icône flottante près des champs de texte pour optimiser les prompts",
     "settingOverlayGlass": "Verre dépoli",
     "settingOverlayGlassDesc": "Flou temps réel ; désactivez en cas de clignotement",
     "settingQuotaRefresh": "Rafraîchir quota",

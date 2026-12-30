@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "CLI auto-naming",
     "settingTitleEnableCliDesc": "Maintain \"emoji Subject｜Goal\" titles for agy CLI sessions",
     "settingTitleModel": "Title-only model",
+    "settingOptimizeAnchor": "Input follow optimize icon",
+    "settingOptimizeAnchorDesc": "Show a floating sparkle icon next to text inputs to optimize prompts",
     "settingOverlayGlass": "Overlay frosted glass",
     "settingOverlayGlassDesc": "Enable live blur background; disable if switching desktops flickers gray",
     "settingQuotaRefresh": "Quota refresh",

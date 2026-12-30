@@ -2,13 +2,15 @@
 
 [English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.6.0`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
+Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.6.2`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
 
 ## 核心特性
 
 ### 1. 按需预热与三态调度
 
 支持 `PreInvocation` 的宿主在每轮首次模型调用前启动一个无工具的 agy 进程，不向它发送用户消息。只有 `Stop` 触发预测。首次模型调用事件缺失、会话尚未落盘或等待超过 45 秒时，停止事件会再次请求预热，已有进程可以直接使用。每次预测独占一个进程，完成即释放。不再为下一轮自动启动 agy 或附属 MCP，空槽守护进程通常在 8～10 秒后退出。未消费的槽位从就绪或最近一次续期起最多待命 45 秒。
+
+收到 `Stop` 后，若摘要库已确认是顶层会话，后台会检查转录末尾最多 32 KiB。最近 5 秒内写入、晚于上次建议更新的完整 `DONE` 回复，在文件稳定 80 毫秒后即可开始预测。摘要缺失、仍在写入、末行过长或带有工具调用时，仍按原来的 800 毫秒窗口等待。纯标题模式保持原有时序。
 
 macOS 上，预热和冷启动的独立推理进程通过系统沙盒跳过 `~/.gemini/config/plugins/<插件名>/mcp_config.json`，避免为纯文本预测启动插件附带的 MCP。该规则不改变宿主、全局 MCP、Hook、登录目录或 agy 自带的 `--sandbox`。系统不支持附加沙盒时自动沿用普通启动。仅对推理子进程将 Go 内存软目标设为 `112MiB`，保留更小的 `GOMEMLIMIT` 和显式 `off`。实际物理内存可高于该值。预热进程退出后才启动临时会话清理，返回建议无需等待清理。需要恢复原策略时，在宿主环境设置 `AGY_NEXT_PROMPT_DISABLE_LEAN_AGY=1` 并等已有预热进程退出。
 
@@ -83,7 +85,7 @@ macOS 上，预热和冷启动的独立推理进程通过系统沙盒跳过 `~/.
 前往 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) 下载对应平台发行包：
 
 - **macOS（Apple Silicon & Intel 通用版）**：
-  1. 下载 `NextPrompt-v0.6.0-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
+  1. 下载 `NextPrompt-v0.6.2-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
   2. 开源发行版暂未经过 Apple 公证，首次打开如提示“无法验证开发者”或“已损坏”，可先移除下载隔离属性再启动：
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -94,7 +96,7 @@ macOS 上，预热和冷启动的独立推理进程通过系统沙盒跳过 `~/.
 - **Linux / Debian（`tmux`）或手动离线部署**：
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.6.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.6.2.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

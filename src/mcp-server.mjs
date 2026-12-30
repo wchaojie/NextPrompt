@@ -406,6 +406,7 @@ export function createNextPromptServer(options) {
         enableIde: z.boolean().optional(),
         overlayEnabled: z.boolean().optional(),
         overlayGlassEnabled: z.boolean().optional(),
+        overlayOptimizeAnchorEnabled: z.boolean().optional(),
         enableCombinedTitle: z.boolean().optional(),
         titleEnabled: z.boolean().optional(),
         titleEnableCli: z.boolean().optional(),
@@ -425,7 +426,7 @@ export function createNextPromptServer(options) {
     },
     /**
      * 校验并保存配置补丁，随后同步桌面悬浮窗状态并返回更新后的 PanelPayload。
-     * @param {{ language?: string, enabled?: boolean, enableApp?: boolean, enableCli?: boolean, enableIde?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
+     * @param {{ language?: string, enabled?: boolean, enableApp?: boolean, enableCli?: boolean, enableIde?: boolean, overlayEnabled?: boolean, overlayGlassEnabled?: boolean, overlayOptimizeAnchorEnabled?: boolean, enableCombinedTitle?: boolean, titleEnabled?: boolean, titleEnableCli?: boolean, titleModel?: string, titleAllowPbtxtFallback?: boolean, model?: string, suggestionCount?: number, quotaRefreshMinutes?: number, overlayShortcuts?: Record<string, string>, conversationId?: string }} args 配置补丁
      * @returns {Promise<{ content: Array<{ type: 'text', text: string }>, structuredContent: Record<string, unknown> }>} 工具返回
      */
     async (args) => {
@@ -437,6 +438,7 @@ export function createNextPromptServer(options) {
         enableIde: args?.enableIde,
         overlayEnabled: args?.overlayEnabled,
         overlayGlassEnabled: args?.overlayGlassEnabled,
+        overlayOptimizeAnchorEnabled: args?.overlayOptimizeAnchorEnabled,
         enableCombinedTitle: args?.enableCombinedTitle,
         titleEnabled: args?.titleEnabled,
         titleEnableCli: args?.titleEnableCli,

@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "Títulos en CLI",
     "settingTitleEnableCliDesc": "Mantener títulos «emoji Tema｜Objetivo» en sesiones agy CLI",
     "settingTitleModel": "Modelo para títulos",
+    "settingOptimizeAnchor": "Icono flotante junto al campo",
+    "settingOptimizeAnchorDesc": "Muestra un icono flotante junto a los campos de texto para optimizar prompts",
     "settingOverlayGlass": "Efecto vidrio esmerilado",
     "settingOverlayGlassDesc": "Desenfoque en tiempo real; desactívalo si parpadea al cambiar espacio",
     "settingQuotaRefresh": "Refresco de cuota",

@@ -158,7 +158,12 @@ final class ShortcutRecorderButton: NSView {
         isHovered = true
         updateStyle()
         if !hoverTip.isEmpty {
-            FloatingTooltipPresenter.shared.scheduleShow(text: hoverTip, anchor: self)
+            FloatingTooltipPresenter.shared.scheduleShow(
+                text: hoverTip,
+                anchor: self,
+                maxWidth: OverlayScale.s(250),
+                fontSize: 11.0
+            )
         }
     }
 
@@ -285,16 +290,20 @@ private struct OverlaySettingsSnapshot {
 }
 
 extension OverlayController {
-    /// 切换设置页与建议列表页；若当前处于折叠或精简态，先展开到完整窗口再进入设置
+    /// 切换设置页与建议列表页；若当前处于折叠或精简态，先展开到完整窗口再进入设置。
+    /// 横向布局下点击设置会自动切为竖向设置页，返回时自动恢复横向布局及进入前的窗口位置。
     @objc func handleToggleSettings() {
         stopShortcutRecording()
         ConfirmBubblePresenter.shared.hide()
         FloatingTooltipPresenter.shared.hide()
         let entering = !showingSettings
+        let restoreOrigin: NSPoint?
         if entering {
             if showingOptimize {
                 setShowingOptimize(false)
             }
+            let wasHorizontalExpanded = windowState.horizontalLayout && !windowState.compactMode && !windowState.collapsed
+            preSettingsHorizontalOrigin = wasHorizontalExpanded ? panel.frame.origin : nil
             if windowState.compactMode {
                 windowState.compactMode = false
                 saveWindowState()
@@ -304,14 +313,20 @@ extension OverlayController {
                 saveWindowState()
             }
             showingSettings = true
+            restoreOrigin = nil
         } else {
             showingSettings = false
+            restoreOrigin = windowState.horizontalLayout ? preSettingsHorizontalOrigin : nil
+            preSettingsHorizontalOrigin = nil
         }
         lastDataSignature = ""
-        animateExpandedResize(to: NSSize(
-            width: activeExpandedWidth + shadowInset * 2,
-            height: activeExpandedHeight + shadowInset * 2
-        ))
+        animateExpandedResize(
+            to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ),
+            targetOrigin: restoreOrigin
+        )
     }
 
     /// 使用与 Node 后端（config.mjs）共享的 `<dataDir>/locks/config.lock` 串行化 config.json 的读改写临界区，
@@ -494,6 +509,8 @@ extension OverlayController {
     func applyOverlayScale(_ rawScale: Double, persist: Bool) {
         let normalized = OverlayScale.normalized(rawScale)
         let next = CGFloat(normalized)
+        // 缩放比例变化后目标窗口尺寸已变更，清空旧横向坐标缓存改按右下角自然锚定
+        preSettingsHorizontalOrigin = nil
         overlayScale = next
         OverlayScale.current = next
         if persist {
@@ -511,7 +528,7 @@ extension OverlayController {
         ))
     }
 
-    /// 在主悬浮窗内渲染原生毛玻璃设置页（竖向单列、横向双列，直接实时预览不透明度、磨砂与整体缩放）
+    /// 在主悬浮窗内渲染原生毛玻璃设置页（统一采用竖向单列规格，横向模式下切入自动转为竖向并在返回时恢复横向）
     func buildSettingsUI() {
         clearGeminiUsageRefs()
         clearClaudeUsageRefs()
@@ -521,14 +538,13 @@ extension OverlayController {
         settingsCollapseButton = nil
         settingsToastLabel = nil
 
-        let isHorizontal = windowState.horizontalLayout
         let snapshot = loadSettingsSnapshot()
         overlayShortcuts = snapshot.overlayShortcuts
         OverlayShortcutConfig.current = snapshot.overlayShortcuts
 
         let padH = OverlayScale.s(12)
-        let topPad = OverlayScale.s(isHorizontal ? 10 : 12)
-        let headerGap = OverlayScale.s(isHorizontal ? 6 : 6)
+        let topPad = OverlayScale.s(12)
+        let headerGap = OverlayScale.s(6)
 
         // 1. 固定可拖拽顶部栏（左侧「返回 + 设置」，右侧「打开目录 / 高亮设置按钮 | 隐藏 / 关闭」）
         let headerBar = DraggableHeaderView()
@@ -567,15 +583,17 @@ extension OverlayController {
             headerRow.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
         ])
 
-        let btnSize = OverlayScale.s(22)
-        let iconPt = OverlayScale.f(11)
+        let toolBtnHeight = OverlayScale.s(22)
+        // 右侧工具按钮宽度、图标字号与竖向主界面 headerActions 保持一致，切入/切出设置页时齿轮、分隔线与最小化/关闭按钮水平位置不跳动
+        let actionBtnWidth = OverlayScale.s(18)
+        let actionIconSize = OverlayScale.f(10.5)
 
         let backBtn = HoverIconButton(
             symbolName: "chevron.left",
             tooltip: L("overlay.tip.backToSuggestions"),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
+            width: toolBtnHeight,
+            height: toolBtnHeight,
             symbolPointSize: OverlayScale.f(11.5)
         )
         backBtn.target = self
@@ -587,20 +605,21 @@ extension OverlayController {
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         let headerSpacer = NSView()
-        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
         let openDirBtn = HoverIconButton(
             symbolName: "folder",
             tooltip: L("overlay.tip.openDataDir"),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         openDirBtn.target = self
         openDirBtn.action = #selector(handleOpenDataDirectory)
 
-        let activeGearBtn = makeSettingsButton(width: btnSize, symbolPointSize: iconPt)
+        let activeGearBtn = makeSettingsButton(width: actionBtnWidth, symbolPointSize: actionIconSize)
 
         let actionDivider = NSView()
         actionDivider.wantsLayer = true
@@ -615,9 +634,9 @@ extension OverlayController {
             symbolName: "minus",
             tooltip: ShortcutBinding.tooltip(L("overlay.tip.hide"), shortcut: overlayShortcuts.display(for: .toggleCollapsed)),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         collapseBtn.target = self
         collapseBtn.action = #selector(handleCollapseTap)
@@ -627,12 +646,29 @@ extension OverlayController {
             symbolName: "xmark",
             tooltip: L("overlay.tip.quit"),
             tint: OverviewTheme.secondaryText(),
-            width: btnSize,
-            height: btnSize,
-            symbolPointSize: iconPt
+            width: actionBtnWidth,
+            height: toolBtnHeight,
+            symbolPointSize: actionIconSize
         )
         closeBtn.target = self
         closeBtn.action = #selector(handleCloseTap(_:))
+
+        let headerActions = NSStackView()
+        headerActions.orientation = .horizontal
+        headerActions.alignment = .centerY
+        headerActions.spacing = OverlayScale.s(1)
+        headerActions.translatesAutoresizingMaskIntoConstraints = false
+        headerActions.setContentHuggingPriority(.required, for: .horizontal)
+        headerActions.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        headerActions.addArrangedSubview(openDirBtn)
+        headerActions.addArrangedSubview(activeGearBtn)
+        headerActions.addArrangedSubview(actionDivider)
+        let dividerGap: CGFloat = OverlayScale.s(2)
+        headerActions.setCustomSpacing(dividerGap, after: activeGearBtn)
+        headerActions.setCustomSpacing(dividerGap, after: actionDivider)
+        headerActions.addArrangedSubview(collapseBtn)
+        headerActions.addArrangedSubview(closeBtn)
 
         headerRow.addArrangedSubview(backBtn)
         headerRow.addArrangedSubview(titleLabel)
@@ -645,13 +681,7 @@ extension OverlayController {
         self.settingsToastLabel = inlineToastLabel
         headerRow.addArrangedSubview(inlineToastLabel)
         headerRow.addArrangedSubview(headerSpacer)
-        headerRow.addArrangedSubview(openDirBtn)
-        headerRow.addArrangedSubview(activeGearBtn)
-        headerRow.addArrangedSubview(actionDivider)
-        headerRow.setCustomSpacing(OverlayScale.s(4), after: activeGearBtn)
-        headerRow.setCustomSpacing(OverlayScale.s(4), after: actionDivider)
-        headerRow.addArrangedSubview(collapseBtn)
-        headerRow.addArrangedSubview(closeBtn)
+        headerRow.addArrangedSubview(headerActions)
 
         let headerDivider = NSView()
         headerDivider.wantsLayer = true
@@ -671,8 +701,8 @@ extension OverlayController {
         rootContainer.addSubview(scrollView)
 
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: OverlayScale.s(isHorizontal ? 4 : 6)),
-            scrollView.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: -OverlayScale.s(isHorizontal ? 6 : 8)),
+            scrollView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: OverlayScale.s(6)),
+            scrollView.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor, constant: -OverlayScale.s(8)),
             scrollView.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor),
         ])
@@ -690,7 +720,7 @@ extension OverlayController {
         let contentStack = NSStackView()
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
-        contentStack.spacing = OverlayScale.s(isHorizontal ? 8 : 6)
+        contentStack.spacing = OverlayScale.s(6)
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         docView.addSubview(contentStack)
 
@@ -720,15 +750,19 @@ extension OverlayController {
             isOn: snapshot.optimizeWithContext,
             action: #selector(handleSettingOptimizeWithContextChanged(_:))
         )
-        let optimizeWithContextRow = HoverTooltipContainerView(contentView: optimizeWithContextRawRow)
-        optimizeWithContextRow.tooltipText = L("overlay.settings.optimizeWithContextTip")
+        let optimizeWithContextRow = wrapSettingsRowWithTooltip(
+            optimizeWithContextRawRow,
+            tip: L("overlay.settings.optimizeWithContextTip")
+        )
         let optimizeAnchorRawRow = makeSettingsSwitchRow(
             title: L("overlay.settings.optimizeAnchor"),
             isOn: snapshot.overlayOptimizeAnchorEnabled,
             action: #selector(handleSettingOptimizeAnchorChanged(_:))
         )
-        let optimizeAnchorRow = HoverTooltipContainerView(contentView: optimizeAnchorRawRow)
-        optimizeAnchorRow.tooltipText = L("overlay.settings.optimizeAnchorTip")
+        let optimizeAnchorRow = wrapSettingsRowWithTooltip(
+            optimizeAnchorRawRow,
+            tip: L("overlay.settings.optimizeAnchorTip")
+        )
         let enableAppRow = makeSettingsSwitchRow(
             title: L("overlay.settings.enableApp"),
             isOn: snapshot.enableApp,
@@ -761,31 +795,39 @@ extension OverlayController {
             isOn: snapshot.overlaySwitchTabWhileGenerating,
             action: #selector(handleSettingSwitchTabWhileGeneratingChanged(_:))
         )
-        let switchTabOnGenRow = HoverTooltipContainerView(contentView: switchTabOnGenRawRow)
-        switchTabOnGenRow.tooltipText = L("overlay.settings.switchTabWhileGeneratingTip")
+        let switchTabOnGenRow = wrapSettingsRowWithTooltip(
+            switchTabOnGenRawRow,
+            tip: L("overlay.settings.switchTabWhileGeneratingTip")
+        )
         let sectionHeadersRawRow = makeSettingsSwitchRow(
             title: L("overlay.settings.showSectionHeaders"),
             isOn: snapshot.overlayShowSectionHeaders,
             action: #selector(handleSettingShowSectionHeadersChanged(_:))
         )
-        let sectionHeadersRow = HoverTooltipContainerView(contentView: sectionHeadersRawRow)
-        sectionHeadersRow.tooltipText = L("overlay.settings.showSectionHeadersTip")
+        let sectionHeadersRow = wrapSettingsRowWithTooltip(
+            sectionHeadersRawRow,
+            tip: L("overlay.settings.showSectionHeadersTip")
+        )
         let visibleSessionsRawRow = makeSettingsSessionLimitRow(
             title: L("overlay.settings.visibleSessions"),
             presets: kVisibleSessionsPresets,
             selectedCount: snapshot.overlayVisibleSessions,
             action: #selector(handleSettingVisibleSessionsChanged(_:))
         )
-        let visibleSessionsRow = HoverTooltipContainerView(contentView: visibleSessionsRawRow)
-        visibleSessionsRow.tooltipText = L("overlay.settings.visibleSessionsTip")
+        let visibleSessionsRow = wrapSettingsRowWithTooltip(
+            visibleSessionsRawRow,
+            tip: L("overlay.settings.visibleSessionsTip")
+        )
         let maxSessionsRawRow = makeSettingsSessionLimitRow(
             title: L("overlay.settings.maxSessions"),
             presets: kMaxSessionsPresets,
             selectedCount: snapshot.overlayMaxSessions,
             action: #selector(handleSettingMaxSessionsChanged(_:))
         )
-        let maxSessionsRow = HoverTooltipContainerView(contentView: maxSessionsRawRow)
-        maxSessionsRow.tooltipText = L("overlay.settings.maxSessionsTip")
+        let maxSessionsRow = wrapSettingsRowWithTooltip(
+            maxSessionsRawRow,
+            tip: L("overlay.settings.maxSessionsTip")
+        )
         let glassRow = makeSettingsSwitchRow(
             title: L("overlay.settings.glass"),
             isOn: snapshot.overlayGlassEnabled,
@@ -796,146 +838,72 @@ extension OverlayController {
         let pluginStatusRow = makeSettingsPluginStatusRow()
         let clearAllRow = makeSettingsClearAllDataRow()
 
-        if isHorizontal {
-            // 横向模式下采用左右双列均衡排布（左列语言/条数/预测模型/优化模型/刷新/APP/CLI，右列 IDE/优化上下文/同步会话/加载中切 Tab/磨砂/透明度/缩放），底部追加数据管理整行
-            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, optimizeModelRow, refreshRow, enableAppRow, enableCliRow, enableIdeRow, maxSessionsRow])
-            leftCol.orientation = .vertical
-            leftCol.alignment = .leading
-            leftCol.spacing = OverlayScale.s(8)
-            leftCol.translatesAutoresizingMaskIntoConstraints = false
-            for row in leftCol.arrangedSubviews {
-                row.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
-            }
+        // 统一按「预测 / 悬浮窗与额度 / 数据管理 / 快捷键」分四组竖向单列排布（语言置顶方便快速切换）
+        let groupPredictLabel = makeSettingsSectionLabel(L("overlay.settings.groupPredict"))
+        let groupOverlayLabel = makeSettingsSectionLabel(L("overlay.settings.groupOverlay"))
+        let groupDataLabel = makeSettingsSectionLabel(L("overlay.settings.groupData"))
+        let shortcutHeader = makeSettingsShortcutSectionHeader()
 
-            let colDivider = NSView()
-            colDivider.wantsLayer = true
-            colDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            colDivider.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                colDivider.widthAnchor.constraint(equalToConstant: 1),
-                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(258)),
-            ])
+        let midDivider = NSView()
+        midDivider.wantsLayer = true
+        midDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+        midDivider.translatesAutoresizingMaskIntoConstraints = false
+        midDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-            let rightCol = NSStackView(views: [optimizeWithContextRow, optimizeAnchorRow, syncConvRow, switchTabOnGenRow, sectionHeadersRow, visibleSessionsRow, glassRow, opacityRow, scaleRow])
-            rightCol.orientation = .vertical
-            rightCol.alignment = .leading
-            rightCol.spacing = OverlayScale.s(8)
-            rightCol.translatesAutoresizingMaskIntoConstraints = false
-            for row in rightCol.arrangedSubviews {
-                row.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
-            }
+        let dataDivider = NSView()
+        dataDivider.wantsLayer = true
+        dataDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+        dataDivider.translatesAutoresizingMaskIntoConstraints = false
+        dataDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-            let columns = NSStackView(views: [leftCol, colDivider, rightCol])
-            columns.orientation = .horizontal
-            columns.distribution = .fill
-            columns.alignment = .centerY
-            columns.spacing = OverlayScale.s(20)
-            columns.translatesAutoresizingMaskIntoConstraints = false
-            leftCol.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
+        let shortcutDivider = NSView()
+        shortcutDivider.wantsLayer = true
+        shortcutDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
+        shortcutDivider.translatesAutoresizingMaskIntoConstraints = false
+        shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
 
-            let bottomDivider = NSView()
-            bottomDivider.wantsLayer = true
-            bottomDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-            bottomDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-
-            contentStack.addArrangedSubview(columns)
-            columns.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            contentStack.addArrangedSubview(bottomDivider)
-            bottomDivider.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            contentStack.addArrangedSubview(pluginStatusRow)
-            pluginStatusRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            contentStack.addArrangedSubview(clearAllRow)
-            clearAllRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-
-            // 横向模式下在「清空全部数据」下方追加「快捷键」双列分组，随 HoverScrollView 向下滚动查看
-            let shortcutDivider = NSView()
-            shortcutDivider.wantsLayer = true
-            shortcutDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            shortcutDivider.translatesAutoresizingMaskIntoConstraints = false
-            shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-
-            let shortcutHeader = makeSettingsShortcutSectionHeader()
-            let shortcutGrid = makeHorizontalShortcutGrid()
-
-            contentStack.addArrangedSubview(shortcutDivider)
-            shortcutDivider.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            contentStack.addArrangedSubview(shortcutHeader)
-            shortcutHeader.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            contentStack.addArrangedSubview(shortcutGrid)
-            shortcutGrid.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-
-            let versionFooter = makeSettingsVersionFooter()
-            contentStack.addArrangedSubview(versionFooter)
-            versionFooter.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        } else {
-            // 竖向模式下按「预测 / 悬浮窗与额度 / 数据管理 / 快捷键」分四组单列排布（语言置顶方便快速切换）
-            let groupPredictLabel = makeSettingsSectionLabel(L("overlay.settings.groupPredict"))
-            let groupOverlayLabel = makeSettingsSectionLabel(L("overlay.settings.groupOverlay"))
-            let groupDataLabel = makeSettingsSectionLabel(L("overlay.settings.groupData"))
-            let shortcutHeader = makeSettingsShortcutSectionHeader()
-
-            let midDivider = NSView()
-            midDivider.wantsLayer = true
-            midDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            midDivider.translatesAutoresizingMaskIntoConstraints = false
-            midDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-
-            let dataDivider = NSView()
-            dataDivider.wantsLayer = true
-            dataDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            dataDivider.translatesAutoresizingMaskIntoConstraints = false
-            dataDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-
-            let shortcutDivider = NSView()
-            shortcutDivider.wantsLayer = true
-            shortcutDivider.layer?.backgroundColor = OverviewTheme.divider().cgColor
-            shortcutDivider.translatesAutoresizingMaskIntoConstraints = false
-            shortcutDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
-
-            var rows: [NSView] = [
-                languageRow,
-                groupPredictLabel,
-                countRow,
-                modelRow,
-                optimizeModelRow,
-                optimizeWithContextRow,
-                optimizeAnchorRow,
-                enableAppRow,
-                enableCliRow,
-                enableIdeRow,
-                midDivider,
-                groupOverlayLabel,
-                refreshRow,
-                syncConvRow,
-                switchTabOnGenRow,
-                sectionHeadersRow,
-                visibleSessionsRow,
-                maxSessionsRow,
-                glassRow,
-                opacityRow,
-                scaleRow,
-                dataDivider,
-                groupDataLabel,
-                pluginStatusRow,
-                clearAllRow,
-                shortcutDivider,
-                shortcutHeader,
-            ]
-            for key in visibleShortcutKeys {
-                rows.append(makeSettingsShortcutRow(for: key))
-            }
-            rows.append(makeSettingsVersionFooter())
-            for view in rows {
-                contentStack.addArrangedSubview(view)
-                view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-            }
-            let groupGap = OverlayScale.s(4)
-            contentStack.setCustomSpacing(groupGap, after: groupPredictLabel)
-            contentStack.setCustomSpacing(groupGap, after: groupOverlayLabel)
-            contentStack.setCustomSpacing(groupGap, after: groupDataLabel)
-            contentStack.setCustomSpacing(groupGap, after: shortcutHeader)
+        var rows: [NSView] = [
+            languageRow,
+            groupPredictLabel,
+            countRow,
+            modelRow,
+            optimizeModelRow,
+            optimizeWithContextRow,
+            optimizeAnchorRow,
+            enableAppRow,
+            enableCliRow,
+            enableIdeRow,
+            midDivider,
+            groupOverlayLabel,
+            refreshRow,
+            syncConvRow,
+            switchTabOnGenRow,
+            sectionHeadersRow,
+            visibleSessionsRow,
+            maxSessionsRow,
+            glassRow,
+            opacityRow,
+            scaleRow,
+            dataDivider,
+            groupDataLabel,
+            pluginStatusRow,
+            clearAllRow,
+            shortcutDivider,
+            shortcutHeader,
+        ]
+        for key in visibleShortcutKeys {
+            rows.append(makeSettingsShortcutRow(for: key))
         }
+        rows.append(makeSettingsVersionFooter())
+        for view in rows {
+            contentStack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        }
+        let groupGap = OverlayScale.s(4)
+        contentStack.setCustomSpacing(groupGap, after: groupPredictLabel)
+        contentStack.setCustomSpacing(groupGap, after: groupOverlayLabel)
+        contentStack.setCustomSpacing(groupGap, after: groupDataLabel)
+        contentStack.setCustomSpacing(groupGap, after: shortcutHeader)
     }
 
     /// 创建配置页面最底部的居中版本号页脚（正式版显示 `~ v0.2.0 ~`，本地开发版显示 `~ v0.2.0+dev.1228-1201 ~`，悬停展示完整编译时间与短 commit）
@@ -997,6 +965,19 @@ extension OverlayController {
             hoverTarget.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -OverlayScale.s(4)),
             hoverTarget.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
         ])
+        return wrap
+    }
+
+    /// 用支持紧凑折行提示的悬停容器包裹设置行，限制气泡宽度在卡片范围内自动换行（常规说明折为两行）
+    /// - Parameters:
+    ///   - row: 原始设置行视图
+    ///   - tip: 悬停说明文案
+    /// - Returns: 配置好折行宽度与字号的悬停容器
+    private func wrapSettingsRowWithTooltip(_ row: NSView, tip: String) -> HoverTooltipContainerView {
+        let wrap = HoverTooltipContainerView(contentView: row)
+        wrap.tooltipText = tip
+        wrap.tooltipMaxWidth = OverlayScale.s(250)
+        wrap.tooltipFontSize = 11.0
         return wrap
     }
 
@@ -1613,8 +1594,8 @@ extension OverlayController {
         lastDataSignature = ""
         refreshAntigravityVisibility(force: true)
 
-        // 竖向模式下若 Tab 栏显隐发生变化，同步平滑调整窗口高度（32pt 收紧或展开）
-        if !windowState.horizontalLayout && prevShowTabs != shouldShowClientTabBar {
+        // 竖向主界面或设置页（统一竖向规格）下若 Tab 栏显隐发生变化，同步平滑调整窗口高度（32pt 收紧或展开）
+        if (!windowState.horizontalLayout || showingSettings) && prevShowTabs != shouldShowClientTabBar {
             animateExpandedResize(to: NSSize(
                 width: activeExpandedWidth + shadowInset * 2,
                 height: activeExpandedHeight + shadowInset * 2
@@ -1741,7 +1722,7 @@ extension OverlayController {
         overlayShowSectionHeaders = enabled
         updateConfigValues(["overlayShowSectionHeaders": enabled])
         lastDataSignature = ""
-        if !windowState.horizontalLayout {
+        if !windowState.horizontalLayout || showingSettings {
             animateExpandedResize(to: NSSize(
                 width: activeExpandedWidth + shadowInset * 2,
                 height: activeExpandedHeight + shadowInset * 2
@@ -1765,13 +1746,11 @@ extension OverlayController {
         }
         updateConfigValues(patch)
         lastDataSignature = ""
-        if !windowState.horizontalLayout {
+        if !windowState.horizontalLayout || showingSettings {
             animateExpandedResize(to: NSSize(
                 width: activeExpandedWidth + shadowInset * 2,
                 height: activeExpandedHeight + shadowInset * 2
             ))
-        } else if linkedMax && showingSettings {
-            buildSettingsUI()
         }
     }
 
@@ -1791,13 +1770,11 @@ extension OverlayController {
         }
         updateConfigValues(patch)
         lastDataSignature = ""
-        if !windowState.horizontalLayout {
+        if !windowState.horizontalLayout || showingSettings {
             animateExpandedResize(to: NSSize(
                 width: activeExpandedWidth + shadowInset * 2,
                 height: activeExpandedHeight + shadowInset * 2
             ))
-        } else if linkedVisible && showingSettings {
-            buildSettingsUI()
         }
     }
 
@@ -1908,41 +1885,6 @@ extension OverlayController {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.heightAnchor.constraint(equalToConstant: OverlayScale.s(18)).isActive = true
         return row
-    }
-
-    /// 构建横向模式下的双列快捷键网格（按当前可见快捷键均匀分列）
-    /// - Returns: 双列水平容器
-    private func makeHorizontalShortcutGrid() -> NSStackView {
-        let allKeys = visibleShortcutKeys
-        let splitIdx = (allKeys.count + 1) / 2
-        let leftKeys = Array(allKeys[..<splitIdx])
-        let rightKeys = Array(allKeys[splitIdx...])
-
-        let leftCol = NSStackView(views: leftKeys.map { makeSettingsShortcutRow(for: $0) })
-        leftCol.orientation = .vertical
-        leftCol.alignment = .leading
-        leftCol.spacing = OverlayScale.s(6)
-        leftCol.translatesAutoresizingMaskIntoConstraints = false
-        for row in leftCol.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
-        }
-
-        let rightCol = NSStackView(views: rightKeys.map { makeSettingsShortcutRow(for: $0) })
-        rightCol.orientation = .vertical
-        rightCol.alignment = .leading
-        rightCol.spacing = OverlayScale.s(6)
-        rightCol.translatesAutoresizingMaskIntoConstraints = false
-        for row in rightCol.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: rightCol.widthAnchor).isActive = true
-        }
-
-        let grid = NSStackView(views: [leftCol, rightCol])
-        grid.orientation = .horizontal
-        grid.distribution = .fillEqually
-        grid.alignment = .top
-        grid.spacing = OverlayScale.s(20)
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        return grid
     }
 
     /// 构建单条快捷键设置行（左侧中文动作名 + 右侧快捷键录制按钮与清除按钮）

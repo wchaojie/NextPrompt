@@ -19,6 +19,8 @@ import {
 } from './storage.mjs';
 import {
   buildPredictionContext,
+  cleanAssistantText,
+  conversationLevelSync,
   detectClientKind,
   detectTerminalSource,
   detectTmuxContext,
@@ -26,7 +28,6 @@ import {
   isIdeWorkspaceConversation,
   isNestedAgentCliEnv,
   isRecursiveWorkdir,
-  isSubagentConversationSync,
   readConversationTitle,
   readTranscriptTurns,
   resolveConversationAppDataDir,
@@ -133,6 +134,55 @@ function sleepMs(ms) {
      */
     (resolve) => setTimeout(resolve, Math.max(0, ms)),
   );
+}
+
+/**
+ * 仅在最近写入的完整最终回复稳定后缩短等待。固定读取文件尾部，避免大会话被解析两遍。
+ * @param {string} file 转录文件路径
+ * @param {number} previousUpdatedAt 上轮建议更新时间，防止复用上一轮的最终回复
+ * @returns {Promise<boolean>} 文件被替换、仍在写入或末行过长时返回 false，读取异常交由调用方回退
+ */
+async function hasStableFinalReply(file, previousUpdatedAt) {
+  const before = fs.statSync(file);
+  const age = Date.now() - Math.floor(before.mtimeMs);
+  if (!before.isFile() || !before.size || age < 0 || age > 5000 || before.mtimeMs <= previousUpdatedAt) {
+    return false;
+  }
+  await sleepMs(80);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const after = fs.fstatSync(fd);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size
+      || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) return false;
+    const tail = Buffer.allocUnsafe(Math.min(32768, after.size));
+    if (fs.readSync(fd, tail, 0, tail.length, after.size - tail.length) !== tail.length
+      || tail.at(-1) !== 10 || tail.length < 2) return false;
+    const start = tail.lastIndexOf(10, tail.length - 2) + 1;
+    if (start === 0 && after.size > tail.length) return false;
+    const last = JSON.parse(tail.toString('utf8', start));
+    return last?.type === 'PLANNER_RESPONSE' && last.status === 'DONE'
+      && !(Array.isArray(last.tool_calls) ? last.tool_calls.length : last.tool_calls)
+      && Boolean(cleanAssistantText(last.content));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * 在会话锁内等待 Stop 转录落盘，探测失败只等待原有 800 毫秒预算的剩余部分。
+ * @param {Record<string, unknown>} payload 后台预测任务
+ * @returns {Promise<void>} 终态稳定或等待预算用尽时继续
+ */
+async function waitForPredictionTranscript(payload) {
+  const started = performance.now();
+  if (payload.confirmedTopLevel && payload.transcriptPath) {
+    try {
+      if (await hasStableFinalReply(payload.transcriptPath, payload.previousUpdatedAt)) return;
+    } catch {
+      // 文件正在轮换或 JSON 尚未写完，沿用原有等待窗口。
+    }
+  }
+  await sleepMs(800 - (performance.now() - started));
 }
 
 /**
@@ -335,16 +385,19 @@ export function handleHookEvent(event, options) {
   const isEventSubagent = Boolean(event.parentConversationId)
     || Boolean(event.spawnerConversationId)
     || event.nonTopLevel === true
-    || Number(event.nestingDepth || 0) > 0
-    || isSubagentConversationSync(cid, targetAppDataDir);
-  if (isEventSubagent) {
+    || Number(event.nestingDepth || 0) > 0;
+  const level = isEventSubagent ? 'nested' : conversationLevelSync(cid, targetAppDataDir);
+  if (level === 'nested') {
     return { dispatched: false, reason: 'subagent_skipped' };
   }
 
   const cwd = typeof event.cwd === 'string' ? event.cwd : '';
-  const existing = readThreadState(dataDir, cid);
   let client = detectClientKind(targetAppDataDir);
-  if (client === 'desktop') {
+  // 预热只需知道能否启动和使用哪个模型。桌面端与 IDE 路由相同时，无需读取历史或遍历工作区数据库。
+  const distinguishIde = client === 'desktop'
+    && (!prewarming || resolveExecutionMode('desktop', config) !== resolveExecutionMode('ide', config));
+  const existing = !prewarming || distinguishIde ? readThreadState(dataDir, cid) : null;
+  if (distinguishIde) {
     // 共享 hub 场景下 Antigravity IDE 也写 ~/.gemini/antigravity；保留已有 ide 标记并探测 IDE 工作区活跃会话
     if (existing?.client === 'ide' || isIdeWorkspaceConversation(cid, { cwd, env })) {
       client = 'ide';
@@ -449,6 +502,7 @@ export function handleHookEvent(event, options) {
     createdPlaceholder,
     previousStatus,
     previousUpdatedAt,
+    confirmedTopLevel: level === 'top',
     force: false,
     fromHook: true,
     terminationReason,
@@ -717,12 +771,10 @@ export async function runWorker(payload, options = {}) {
      * @returns {Promise<Record<string, unknown>>} 更新后的会话状态
      */
     async () => {
-      // 来自 Stop Hook 时短暂等待 transcript 落盘稳定
-      const delayMs = typeof options.settleDelayMs === 'number'
-        ? options.settleDelayMs
-        : (fromHook && !force && !payload?.skipDelay ? 800 : 0);
-      if (delayMs > 0) {
-        await sleepMs(delayMs);
+      if (typeof options.settleDelayMs === 'number') {
+        if (options.settleDelayMs > 0) await sleepMs(options.settleDelayMs);
+      } else if (fromHook && !force && !payload?.skipDelay) {
+        await waitForPredictionTranscript(payload);
       }
 
       const latestConfig = loadConfig(dataDir, { env });

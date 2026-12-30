@@ -1178,7 +1178,7 @@ extension OverlayController {
         activeClientTab = tab
         selectedConversationId = nil
         lastDataSignature = ""
-        refreshData(forceRender: true, preserveCurrentViewing: false)
+        refreshData(forceRender: true, preserveCurrentViewing: false, animatedResize: exitedOptimize)
     }
 
     /// 响应右键菜单切换或清除手动预览姿态
@@ -1213,18 +1213,26 @@ extension OverlayController {
         applyUsageFooterState()
     }
 
-    /// 在顶部常驻状态提示栏展示临时反馈文案，超时后恢复常驻状态提示（行本身始终常驻不消失）
+    /// 在顶部常驻状态提示栏展示临时反馈文案，超时后恢复常驻状态提示（可选延迟到外层过渡动画一起重建界面）
     /// - Parameters:
     ///   - message: 提示文案
     ///   - targetItemId: 保留兼容参数（统一展示在顶部常驻提示栏）
     ///   - showPermissionAction: 是否附带「去授权」按钮
-    func showToast(_ message: String, targetItemId: String? = nil, showPermissionAction: Bool) {
+    ///   - renderImmediately: 是否立即同步重建 UI（false 用于合并到紧随其后的尺寸过渡动画，避免打断动画）
+    func showToast(
+        _ message: String,
+        targetItemId: String? = nil,
+        showPermissionAction: Bool,
+        renderImmediately: Bool = true
+    ) {
         toastTimer?.invalidate()
         toastMessage = message
         toastTargetItemId = targetItemId
         toastShowPermissionAction = showPermissionAction
         lastDataSignature = ""
-        rebuildUI()
+        if renderImmediately {
+            rebuildUI()
+        }
 
         let duration: TimeInterval = showPermissionAction ? 5.0 : 2.2
         toastTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
@@ -1400,7 +1408,9 @@ extension OverlayController {
         ConfirmBubblePresenter.shared.hide()
         FloatingTooltipPresenter.shared.hide()
         if showingSettings {
+            stopShortcutRecording()
             showingSettings = false
+            preSettingsHorizontalOrigin = nil
         }
         if showingOptimize {
             setShowingOptimize(false)
@@ -1416,10 +1426,15 @@ extension OverlayController {
     }
 
     /// 切换横向布局（左侧竖向 Tab + 横排卡片 + 底部单行双池额度）与竖向布局并持久化
-    /// 若当前处于精简模式，自动退出精简模式以立即呈现目标布局
+    /// 若当前处于精简模式或设置页，自动退出对应视图以立即呈现目标主界面布局
     @objc func handleToggleHorizontalLayout() {
         ConfirmBubblePresenter.shared.hide()
         FloatingTooltipPresenter.shared.hide()
+        if showingSettings {
+            stopShortcutRecording()
+            showingSettings = false
+            preSettingsHorizontalOrigin = nil
+        }
         windowState.horizontalLayout.toggle()
         if windowState.compactMode {
             windowState.compactMode = false
@@ -1432,9 +1447,11 @@ extension OverlayController {
         ))
     }
 
-    /// 锚定右下角执行展开悬浮窗尺寸切换的两阶段淡出-重建-缩放淡入动画（已吸附宠物同步跟随）
-    /// - Parameter targetSize: 目标窗口总尺寸（含四周透明阴影边距）
-    func animateExpandedResize(to targetSize: NSSize) {
+    /// 锚定右下角（或显式目标原点）执行展开悬浮窗尺寸切换的三阶段淡出-无约束缩放-重建淡入动画（已吸附宠物同步跟随）
+    /// - Parameters:
+    ///   - targetSize: 目标窗口总尺寸（含四周透明阴影边距）
+    ///   - targetOrigin: 可选显式目标原点（用于从竖向设置页返回横向布局时复原进入前坐标；为 nil 时默认锚定右下角）
+    func animateExpandedResize(to targetSize: NSSize, targetOrigin: NSPoint? = nil) {
         transitionGeneration += 1
         let gen = transitionGeneration
 
@@ -1443,33 +1460,94 @@ extension OverlayController {
               shouldShowOverlay,
               panel.isVisible,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            isAnimatingExpandedResize = false
+            deferredRefreshAfterResizeAnimation = false
+            if let explicitOrigin = targetOrigin {
+                let clamped = clampFrameToVisibleScreen(
+                    NSRect(origin: explicitOrigin, size: targetSize),
+                    topClearance: dockedPetTopClearance
+                )
+                panel.setFrame(clamped, display: false, animate: false)
+            }
             rootContainer.alphaValue = 1.0
             rebuildUI()
             return
         }
 
-        var nextFrame = panel.frame
+        isAnimatingExpandedResize = true
+        deferredRefreshAfterResizeAnimation = false
+
+        let currentFrame = panel.frame
+        var nextFrame = currentFrame
         let oldRight = nextFrame.maxX
         let oldBottom = nextFrame.minY
         nextFrame.size = targetSize
-        nextFrame.origin.x = oldRight - targetSize.width
-        nextFrame.origin.y = oldBottom
-        let targetFrame = clampFrameToVisibleScreen(nextFrame)
+        if let explicitOrigin = targetOrigin {
+            nextFrame.origin = explicitOrigin
+        } else {
+            nextFrame.origin.x = oldRight - targetSize.width
+            nextFrame.origin.y = oldBottom
+        }
+        let targetFrame = clampFrameToVisibleScreen(nextFrame, topClearance: dockedPetTopClearance)
+        let frameDidChange = abs(currentFrame.origin.x - targetFrame.origin.x) >= 0.5
+            || abs(currentFrame.origin.y - targetFrame.origin.y) >= 0.5
+            || abs(currentFrame.width - targetFrame.width) >= 0.5
+            || abs(currentFrame.height - targetFrame.height) >= 0.5
+
+        /// 重建目标视图并以柔和淡入呈现，保证布局已在最终窗口尺寸下一次性落位
+        let rebuildAndFadeIn: (Bool) -> Void = { [weak self] shouldRaisePet in
+            guard let self = self, self.transitionGeneration == gen else { return }
+            self.rebuildPetUI()
+            self.rebuildExpandedWindowUI(resizeFrame: false)
+            // 已按最新内存状态渲染完新视图，同步当前数据签名并清空阶段一/二积压的常规刷新标记，避免动画后下一次轮询重复重建
+            self.lastDataSignature = self.currentRenderedDataSignature()
+            self.deferredRefreshAfterResizeAnimation = false
+            self.rootContainer.alphaValue = 0.0
+
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.11
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.allowsImplicitAnimation = true
+                self.rootContainer.animator().alphaValue = 1.0
+            }, completionHandler: { [weak self] in
+                guard let self = self, self.transitionGeneration == gen else { return }
+                self.isAnimatingExpandedResize = false
+                self.rootContainer.alphaValue = 1.0
+                self.rootContainer.layoutSubtreeIfNeeded()
+                self.shadowCardView.needsLayout = true
+                self.borderOverlayView.needsDisplay = true
+                if shouldRaisePet && self.shouldShowOverlay {
+                    self.petPanel.orderFrontRegardless()
+                }
+                if self.deferredRefreshAfterResizeAnimation {
+                    self.deferredRefreshAfterResizeAnimation = false
+                    self.refreshData(forceRender: true)
+                }
+            })
+        }
 
         rootContainer.wantsLayer = true
         // 阶段一：快速淡出旧布局，避免宽高变化瞬间文字被挤压闪烁
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.08
+            ctx.duration = 0.07
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             ctx.allowsImplicitAnimation = true
             rootContainer.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
             guard let self = self, self.transitionGeneration == gen else { return }
-            self.rebuildPetUI()
-            self.rebuildExpandedWindowUI(resizeFrame: false)
-            self.rootContainer.alphaValue = 0.0
+            guard frameDidChange else {
+                rebuildAndFadeIn(false)
+                return
+            }
 
-            // 阶段二：平滑缩放卡片尺寸（锚定右下角）、淡入新布局，若宠物已吸附则同步平滑贴合新上沿
+            // 阶段二：先清空旧内容子视图解除 Auto Layout 最小尺寸约束，防止短窗变高窗时提前硬跳，再平滑过渡窗口尺寸与吸附桌宠
+            self.clearGeminiUsageRefs()
+            self.clearClaudeUsageRefs()
+            for sub in self.rootContainer.subviews {
+                sub.removeFromSuperview()
+            }
+            self.tabContentContainer = nil
+
             let dockedTargetOrigin: NSPoint? = self.windowState.petDockedToTop
                 ? self.computeDockedPetOrigin(for: targetFrame)
                 : nil
@@ -1479,23 +1557,18 @@ extension OverlayController {
                 self.saveWindowState()
             }
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 ctx.allowsImplicitAnimation = true
                 self.panel.animator().setFrame(targetFrame, display: true)
-                self.rootContainer.animator().alphaValue = 1.0
                 if let docked = dockedTargetOrigin {
-                    self.petPanel.animator().setFrameOrigin(docked)
+                    let petFrame = NSRect(origin: docked, size: self.petPanel.frame.size)
+                    self.petPanel.animator().setFrame(petFrame, display: true)
                 }
             }, completionHandler: { [weak self] in
                 guard let self = self, self.transitionGeneration == gen else { return }
-                self.rootContainer.alphaValue = 1.0
-                self.rootContainer.layoutSubtreeIfNeeded()
-                self.shadowCardView.needsLayout = true
-                self.borderOverlayView.needsDisplay = true
-                if dockedTargetOrigin != nil && self.shouldShowOverlay {
-                    self.petPanel.orderFrontRegardless()
-                }
+                self.panel.setFrame(targetFrame, display: false, animate: false)
+                rebuildAndFadeIn(dockedTargetOrigin != nil)
             })
         })
     }
@@ -1836,6 +1909,8 @@ extension OverlayController {
         ConfirmBubblePresenter.shared.hide()
 
         if !animated {
+            isAnimatingExpandedResize = false
+            deferredRefreshAfterResizeAnimation = false
             transitionGeneration += 1
             windowState.collapsed = targetCollapsed
             saveWindowState()
@@ -1845,6 +1920,8 @@ extension OverlayController {
             return
         }
 
+        isAnimatingExpandedResize = false
+        deferredRefreshAfterResizeAnimation = false
         transitionGeneration += 1
         let gen = transitionGeneration
 

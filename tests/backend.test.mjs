@@ -1034,6 +1034,7 @@ async function verifyStdio(t, bundled = false) {
       enableIde: false,
       model: 'gemini-helium-high',
       suggestionCount: 2,
+      overlayOptimizeAnchorEnabled: false,
       overlayShortcuts: { regenerate: 'ctrl+opt+r', toggleCollapsed: '' },
     },
   });
@@ -1042,6 +1043,7 @@ async function verifyStdio(t, bundled = false) {
   assert.equal(updateRes.structuredContent.settings.enableIde, false);
   assert.equal(updateRes.structuredContent.settings.model, 'gemini-helium-high');
   assert.equal(updateRes.structuredContent.settings.suggestionCount, 2);
+  assert.equal(updateRes.structuredContent.settings.overlayOptimizeAnchorEnabled, false);
   assert.equal(updateRes.structuredContent.settings.overlayShortcuts.regenerate, 'ctrl+opt+r');
   assert.equal(updateRes.structuredContent.settings.overlayShortcuts.toggleCollapsed, '');
   assert.equal(updateRes.structuredContent.settings.overlayShortcuts.tabApp, 'rcmd+a');

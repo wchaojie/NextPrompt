@@ -306,6 +306,7 @@ final class FloatingTooltipPresenter {
     private weak var currentAnchor: NSView?
     private var currentTopInset: CGFloat = 0
     private var currentMaxWidth: CGFloat? = nil
+    private var currentFontSize: CGFloat? = nil
     private var currentTypewriter: Bool = false
     private var currentCursorColorProvider: ((NSAppearance?) -> NSColor)? = nil
 
@@ -347,6 +348,7 @@ final class FloatingTooltipPresenter {
     ///   - anchor: 悬停中的锚点视图
     ///   - topInset: 可选顶部透明留白内缩量（pt，用于带大留白画布的桌宠让气泡贴近可见本体）
     ///   - maxWidth: 可选最大文本宽度（pt）；传入后按该宽度自动折行左对齐展示完整长文本
+    ///   - fontSize: 可选多行折行模式下的基准字号（未缩放，默认 nil 使用 12pt 正文预览样式；传入如 11pt 保持紧凑提示风格）
     ///   - typewriter: 是否启用快速逐字打字机特效（默认关闭，桌宠头顶气泡开启）
     ///   - cursorColorProvider: 可选方块光标颜色解析回调（用于跟随桌宠主题色与亮暗外观）
     func scheduleShow(
@@ -354,6 +356,7 @@ final class FloatingTooltipPresenter {
         anchor: NSView,
         topInset: CGFloat = 0,
         maxWidth: CGFloat? = nil,
+        fontSize: CGFloat? = nil,
         typewriter: Bool = false,
         cursorColorProvider: ((NSAppearance?) -> NSColor)? = nil
     ) {
@@ -368,6 +371,7 @@ final class FloatingTooltipPresenter {
         currentAnchor = anchor
         currentTopInset = max(0, topInset)
         currentMaxWidth = maxWidth
+        currentFontSize = fontSize
         currentTypewriter = typewriter
         currentCursorColorProvider = cursorColorProvider
         showTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: false) { [weak self, weak anchor] _ in
@@ -384,6 +388,7 @@ final class FloatingTooltipPresenter {
                 hostWindow: hostWin,
                 topInset: self.currentTopInset,
                 maxWidth: self.currentMaxWidth,
+                fontSize: self.currentFontSize,
                 typewriter: self.currentTypewriter,
                 cursorColorProvider: self.currentCursorColorProvider
             )
@@ -404,6 +409,7 @@ final class FloatingTooltipPresenter {
         showTimer = nil
         currentAnchor = nil
         currentMaxWidth = nil
+        currentFontSize = nil
         currentTypewriter = false
         currentCursorColorProvider = nil
         panel.orderOut(nil)
@@ -416,6 +422,7 @@ final class FloatingTooltipPresenter {
     ///   - hostWindow: 锚点所属悬浮窗
     ///   - topInset: 顶部透明留白内缩量（pt）
     ///   - maxWidth: 可选最大文本换行宽度（pt）
+    ///   - fontSize: 可选多行折行模式下的基准字号（未缩放）
     ///   - typewriter: 是否以打字机特效逐字展示文本
     ///   - cursorColorProvider: 可选方块光标颜色解析回调
     private func present(
@@ -424,6 +431,7 @@ final class FloatingTooltipPresenter {
         hostWindow: NSWindow,
         topInset: CGFloat = 0,
         maxWidth: CGFloat? = nil,
+        fontSize: CGFloat? = nil,
         typewriter: Bool = false,
         cursorColorProvider: ((NSAppearance?) -> NSColor)? = nil
     ) {
@@ -454,10 +462,11 @@ final class FloatingTooltipPresenter {
         if let wrapLimit = maxWidth, wrapLimit > 40 {
             let safeWrapWidth = min(wrapLimit, max(160, visible.width - OverlayScale.s(40)))
             resolvedWrapWidth = safeWrapWidth
-            let textFont = OverlayScale.font(ofSize: 12.0, weight: .regular)
+            let isCompactTip = (fontSize != nil)
+            let textFont = OverlayScale.font(ofSize: fontSize ?? 12.0, weight: isCompactTip ? .medium : .regular)
             let textColor = OverviewTheme.primaryText(appearance)
             let pStyle = NSMutableParagraphStyle()
-            pStyle.lineSpacing = OverlayScale.s(2.5)
+            pStyle.lineSpacing = OverlayScale.s(isCompactTip ? 2.0 : 2.5)
             pStyle.lineBreakMode = .byWordWrapping
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: textFont,
@@ -466,23 +475,34 @@ final class FloatingTooltipPresenter {
             ]
             let attrStr = NSAttributedString(string: text, attributes: attrs)
             typewriterAttrs = attrs
-            bgView.layer?.cornerRadius = OverlayScale.s(8)
+            bgView.layer?.cornerRadius = OverlayScale.s(isCompactTip ? 6 : 8)
             label.font = textFont
             label.textColor = textColor
             label.alignment = .left
+            label.usesSingleLineMode = false
+            label.maximumNumberOfLines = 0
             label.lineBreakMode = .byWordWrapping
             label.cell?.wraps = true
+            label.cell?.isScrollable = false
             label.cell?.truncatesLastVisibleLine = false
             label.preferredMaxLayoutWidth = safeWrapWidth
             label.attributedStringValue = attrStr
 
-            let rect = attrStr.boundingRect(
-                with: NSSize(width: safeWrapWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            )
-            width = ceil(min(safeWrapWidth, rect.width)) + OverlayScale.s(20)
+            // 使用 TextKit 配合 NSTextFieldCell 相同的 2pt 左右内边距测量真实折行宽高，防止长多行提示词底部被裁切
+            let textStorage = NSTextStorage(attributedString: attrStr)
+            let layoutManager = NSLayoutManager()
+            let textContainer = NSTextContainer(size: NSSize(width: safeWrapWidth, height: .greatestFiniteMagnitude))
+            textContainer.lineFragmentPadding = 2.0
+            textContainer.maximumNumberOfLines = 0
+            layoutManager.addTextContainer(textContainer)
+            textStorage.addLayoutManager(layoutManager)
+            layoutManager.ensureLayout(for: textContainer)
+            let usedRect = layoutManager.usedRect(for: textContainer)
+
+            width = ceil(min(safeWrapWidth, usedRect.width)) + 16 + OverlayScale.s(4)
             let maxPanelHeight = max(OverlayScale.s(80), visible.height - OverlayScale.s(32))
-            height = min(maxPanelHeight, max(OverlayScale.s(28), ceil(rect.height) + OverlayScale.s(14)))
+            let verticalPad = 8 + OverlayScale.s(isCompactTip ? 4 : 6)
+            height = min(maxPanelHeight, max(OverlayScale.s(isCompactTip ? 24 : 28), ceil(usedRect.height) + verticalPad))
         } else {
             resolvedWrapWidth = nil
             let textFont = OverlayScale.font(ofSize: 11, weight: .medium)

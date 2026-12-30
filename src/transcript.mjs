@@ -477,22 +477,32 @@ export function isNestedAgentCliEnv(conversationId, env = process.env, context =
  * @returns {boolean} 确认为子代理或非顶层会话返回 true，否则返回 false
  */
 export function isSubagentConversationSync(conversationId, appDataDir) {
+  return conversationLevelSync(conversationId, appDataDir) === 'nested';
+}
+
+/**
+ * 复用 Hook 已有的摘要查询，区分已确认的顶层会话和仍需等待落盘的未知会话。
+ * @param {string} conversationId 会话标识
+ * @param {string} appDataDir 宿主数据目录
+ * @returns {'top' | 'nested' | 'unknown'} 未找到记录或查询失败时不推断为顶层
+ */
+export function conversationLevelSync(conversationId, appDataDir) {
   if (!appDataDir) {
-    return false;
+    return 'unknown';
   }
   let cid;
   try {
     cid = validateConversationId(conversationId);
   } catch {
-    return false;
+    return 'unknown';
   }
   const dbPath = path.join(appDataDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) {
-    return false;
+    return 'unknown';
   }
   const DatabaseSync = loadDatabaseSync();
   if (!DatabaseSync) {
-    return false;
+    return 'unknown';
   }
   let db = null;
   try {
@@ -511,9 +521,10 @@ export function isSubagentConversationSync(conversationId, appDataDir) {
         .prepare('SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
         .get(cid);
     }
-    return isNonTopLevelSummaryRow(row);
+    if (!row) return 'unknown';
+    return isNonTopLevelSummaryRow(row) ? 'nested' : 'top';
   } catch {
-    return false;
+    return 'unknown';
   } finally {
     try {
       db?.close();

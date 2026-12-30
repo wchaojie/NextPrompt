@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "CLI 自动命名",
     "settingTitleEnableCliDesc": "为 agy CLI 终端会话自动维护「emoji 对象｜目标」标题",
     "settingTitleModel": "纯命名轻量模型",
+    "settingOptimizeAnchor": "输入框跟随优化图标",
+    "settingOptimizeAnchorDesc": "在文本输入框旁显示悬浮星芒图标，点击即可优化提示词",
     "settingOverlayGlass": "悬浮窗磨砂玻璃",
     "settingOverlayGlassDesc": "开启实时模糊背景；切桌面闪灰时可关闭",
     "settingQuotaRefresh": "额度刷新间隔",

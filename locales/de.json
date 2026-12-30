@@ -85,6 +85,8 @@
     "settingTitleEnableCli": "CLI Auto-Titel",
     "settingTitleEnableCliDesc": "Pflegt „emoji Thema｜Ziel“-Titel für agy CLI",
     "settingTitleModel": "Titel-Modell",
+    "settingOptimizeAnchor": "Optimieren-Icon am Eingabefeld",
+    "settingOptimizeAnchorDesc": "Zeigt ein schwebendes Symbol neben Textfeldern zum Optimieren von Prompts",
     "settingOverlayGlass": "Milchglas-Effekt",
     "settingOverlayGlassDesc": "Live-Unschärfe; bei Flackern deaktivierbar",
     "settingQuotaRefresh": "Kontingent-Intervall",

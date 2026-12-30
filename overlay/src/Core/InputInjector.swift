@@ -1721,6 +1721,9 @@ final class InputInjector {
                 if richRoles.contains(role) {
                     return true
                 }
+                if axStringAttribute(node, kAXSubroleAttribute) == "AXCodeStyleGroup" {
+                    return true
+                }
                 let classes = axDomClassList(node)
                 if classes.contains(where: { cls in richClassTokens.contains(where: { cls.contains($0) }) }) {
                     return true
@@ -1953,7 +1956,7 @@ final class InputInjector {
                     return
                 }
                 let direct = readElementText(element)
-                let chosen = !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? direct : copiedPlain
+                let chosen = !copiedPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? copiedPlain : direct
                 let empty = chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 completion(PromptReadResult(
                     text: chosen,

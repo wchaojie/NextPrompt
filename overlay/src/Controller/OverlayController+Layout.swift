@@ -315,7 +315,7 @@ extension OverlayController {
     }
 
     /// 桌宠吸附在悬浮窗上沿时为顶部预留的本体可视高度（基准 44pt，随缩放调整），避免吸附到菜单栏下方时裁切桌宠或遮挡顶栏
-    private var dockedPetTopClearance: CGFloat {
+    var dockedPetTopClearance: CGFloat {
         (windowState.petDockedToTop && !windowState.collapsed && petPanel != nil)
             ? OverlayScale.s(44.0)
             : 0.0
@@ -612,6 +612,8 @@ extension OverlayController {
     func persistExpandedOrigin() {
         isPanelBeingDragged = false
         activeDragSnapEdges = []
+        // 用户手动拖动窗口后，不再在退出设置页时强行拉回旧的横向坐标
+        preSettingsHorizontalOrigin = nil
         let currentFrame = panel.frame
         let snapped = snapFrameToVisibleScreenEdges(currentFrame)
         let finalFrame = snapped.frame
