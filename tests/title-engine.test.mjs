@@ -19,7 +19,12 @@ import {
   saveThreadState,
   titleStateFilePath,
 } from '../src/storage.mjs';
-import { loadDatabaseSync } from '../src/transcript.mjs';
+import {
+  isHeadlessCliCommandArgs,
+  isHeadlessCliProcess,
+  isNestedAgentCliEnv,
+  loadDatabaseSync,
+} from '../src/transcript.mjs';
 import {
   detectLegacyTitleConflict,
   inspectLegacyPlugins,
@@ -28,6 +33,7 @@ import {
 } from '../src/migration.mjs';
 import {
   handleHookEvent,
+  isExplicitSkipEnv,
   resolveExecutionMode,
   runWorker,
 } from '../src/hook.mjs';
@@ -35,6 +41,7 @@ import {
   buildTitleSnapshot,
   countConfirmationOnlyTurns,
   isGreetingOnlyContext,
+  listExistingTitles,
   processTitleOnlyConversation,
   readRecentTitleAuditLogs,
   readTitleThreadState,
@@ -310,7 +317,7 @@ test('安全懒迁移覆盖 4 类老用户配置生效态、非生产目录隔�
   );
   fs.writeFileSync(
     path.join(legacyTitleDir, 'threads', `${cid}.json`),
-    JSON.stringify({ locked: true, lock_reason: '用户设置', last_seen_title: '🧩 核心｜手动锁定标题' }),
+    JSON.stringify({ locked: true, lock_reason: '用户设置', last_seen_title: '🛠️ 核心｜手动锁定标题' }),
   );
   fs.writeFileSync(
     path.join(legacyTitleDir, 'usage', '2026-12-27.jsonl'),
@@ -351,7 +358,7 @@ test('安全懒迁移覆盖 4 类老用户配置生效态、非生产目录隔�
   fs.writeFileSync(path.join(legacyNpDir, 'index.json'), JSON.stringify({ latestConversationId: cid, conversations: {} }));
   fs.writeFileSync(path.join(legacyNpDir, 'overlay-state.json'), JSON.stringify({ horizontalLayout: true }));
   fs.writeFileSync(path.join(legacyNpDir, 'threads', `${cid}.json`), JSON.stringify({ conversationId: cid, status: 'ready', suggestions: [] }));
-  fs.writeFileSync(path.join(legacyNpDir, 'title_states', `${cid}.json`), JSON.stringify({ locked: true, last_seen_title: '🧩 旧名｜保留锁' }));
+  fs.writeFileSync(path.join(legacyNpDir, 'title_states', `${cid}.json`), JSON.stringify({ locked: true, last_seen_title: '🛠️ 旧名｜保留锁' }));
 
   const renamedMig = await migrateLegacyDataIfNeeded(renamedTargetDir, {
     forceAllowMigration: true,
@@ -433,7 +440,7 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
   fs.mkdirSync(path.join(dataDir, 'title_states'), { recursive: true });
   fs.writeFileSync(
     titleStateFilePath(dataDir, otherCid),
-    JSON.stringify({ last_seen_title: '🧩 支付回调｜幂等重构', scope_key: snapTmp.scopeKey }),
+    JSON.stringify({ last_seen_title: '🛠️ 支付回调｜幂等重构', scope_key: snapTmp.scopeKey }),
   );
 
   let modelCalls = 0;
@@ -454,20 +461,20 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
       if (modelCalls === 1) {
         assert.ok(Array.isArray(p.context.conflicting_titles));
         return {
-          titleCandidate: { action: 'rename', title: '🧩 支付回调｜幂等重构', reason: '首轮候选' },
+          titleCandidate: { action: 'rename', title: '🛠️ 支付回调｜幂等重构', reason: '首轮候选' },
           modelUsed: DEFAULT_TITLE_MODEL,
           usage: { total_tokens: 50 },
         };
       }
       return {
-        titleCandidate: { action: 'rename', title: '🧩 支付回调｜幂等校验改造', reason: '避让重名' },
+        titleCandidate: { action: 'rename', title: '🛠️ 支付回调｜幂等校验改造', reason: '避让重名' },
         modelUsed: DEFAULT_TITLE_MODEL,
         usage: { total_tokens: 45 },
       };
     },
   });
   assert.equal(renameRes.status, 'renamed');
-  assert.equal(renameRes.title, '🧩 支付回调｜幂等校验改造');
+  assert.equal(renameRes.title, '🛠️ 支付回调｜幂等校验改造');
   assert.equal(modelCalls, 2);
   assert.equal(readThreadState(dataDir, cid), null);
   assert.equal(readIndex(dataDir).latestConversationId, null);
@@ -480,7 +487,7 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
       { user: '帮我重构支付回调的幂等校验逻辑', assistant: '好的，我先查看支付回调模块。' },
       { user: '好的', assistant: '已完成修改。' },
     ],
-    '🧩 支付回调｜幂等校验改造',
+    '🛠️ 支付回调｜幂等校验改造',
   );
   const confirmCallsBefore = modelCalls;
   const confirmRes = await processTitleOnlyConversation({
@@ -533,13 +540,13 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
      * @returns {Promise<Record<string, unknown>>} 模拟标题结果
      */
     generateTitle: async () => ({
-      titleCandidate: { action: 'rename', title: '🧩 配置目录｜修复分仓复核', reason: '分仓测试' },
+      titleCandidate: { action: 'rename', title: '🛠️ 配置目录｜修复分仓复核', reason: '分仓测试' },
       modelUsed: DEFAULT_TITLE_MODEL,
       usage: { total_tokens: 30 },
     }),
   });
   assert.equal(splitRes.status, 'renamed');
-  assert.equal(splitRes.title, '🧩 配置目录｜修复分仓复核');
+  assert.equal(splitRes.title, '🛠️ 配置目录｜修复分仓复核');
 
   // 4.6. 关闭 CLI 总开关后，即使 titleEnabled/titleEnableCli 为 true，Hook 触发的纯标题流程也返回 client_disabled
   const cliDisabledRes = await processTitleOnlyConversation({
@@ -569,7 +576,7 @@ test('title_only 全链路隔离不写 threads/index.json，且支持纯确认�
   assert.equal(
     countConfirmationOnlyTurns(
       {
-        title: '🧩 支付回调｜幂等校验改造',
+        title: '🛠️ 支付回调｜幂等校验改造',
         cwd: '/work/pay-service',
         clientKind: 'cli',
         turns: [
@@ -601,7 +608,7 @@ test('combined 模式重名重试前优先落盘 suggestions 为 ready，且清�
   fs.mkdirSync(path.join(dataDir, 'title_states'), { recursive: true });
   fs.writeFileSync(
     titleStateFilePath(dataDir, otherCid),
-    JSON.stringify({ last_seen_title: '🧩 订单导出｜分页超时优化', scope_key: snapScope.scopeKey }),
+    JSON.stringify({ last_seen_title: '🛠️ 订单导出｜分页超时优化', scope_key: snapScope.scopeKey }),
   );
 
   let statusWhenRetryStarts = '';
@@ -628,7 +635,7 @@ test('combined 模式重名重试前优先落盘 suggestions 为 ready，且清�
        */
       predictor: async () => ({
         suggestions: [{ id: 's1', tag: '实施', prompt: '直接按方案实现流式分页并跑单测。', reason: '推进实现' }],
-        titleCandidate: { action: 'rename', title: '🧩 订单导出｜分页超时优化', reason: '重名测试' },
+        titleCandidate: { action: 'rename', title: '🛠️ 订单导出｜分页超时优化', reason: '重名测试' },
         modelUsed: 'gemini-helium-low',
         durationMs: 120,
       }),
@@ -639,7 +646,7 @@ test('combined 模式重名重试前优先落盘 suggestions 为 ready，且清�
       titlePredictor: async () => {
         statusWhenRetryStarts = readThreadState(dataDir, cid)?.status || '';
         return {
-          titleCandidate: { action: 'rename', title: '🧩 订单导出｜流式分页与超时控制', reason: '区分重名' },
+          titleCandidate: { action: 'rename', title: '🛠️ 订单导出｜流式分页与超时控制', reason: '区分重名' },
           modelUsed: DEFAULT_TITLE_MODEL,
         };
       },
@@ -647,7 +654,7 @@ test('combined 模式重名重试前优先落盘 suggestions 为 ready，且清�
   );
 
   assert.equal(statusWhenRetryStarts, 'ready');
-  assert.equal(result.title, '🧩 订单导出｜流式分页与超时控制');
+  assert.equal(result.title, '🛠️ 订单导出｜流式分页与超时控制');
 
   // 锁定标题后模拟悬浮窗“清空全部数据”（删除 threads/*.json 与 index.json），验证 title_states/ 完好保留
   await setTitleLockState(dataDir, cid, true, { appDataDir, env: {} });
@@ -663,7 +670,7 @@ test('统一 CLI (cli.mjs / hook.mjs 透传 / Skill run.mjs) 全部 title 与基
   const dataDir = path.join(root, 'data');
   const appDataDir = path.join(root, 'app-data', '.gemini', 'antigravity');
   const cid = '44444444-5555-4666-8777-888888888888';
-  writeConversationFixtures(appDataDir, cid, [{ user: '排查构建脚本缓存失效', assistant: '已定位。' }], '🧩 构建脚本｜缓存排查');
+  writeConversationFixtures(appDataDir, cid, [{ user: '排查构建脚本缓存失效', assistant: '已定位。' }], '🛠️ 构建脚本｜缓存排查');
 
   const env = {
     ...process.env,
@@ -742,7 +749,7 @@ test('Stop Hook 与 Worker 双层拦截子代理会话：不写 threads/index.js
 
   // 预置一条正常主会话到 index.json
   saveThreadState(dataDir, mainCid, {
-    title: '🧩 主会话｜正常记录',
+    title: '🛠️ 主会话｜正常记录',
     client: 'desktop',
     status: 'ready',
     suggestions: [{ id: 's1', tag: '继续', prompt: '继续下一步', reason: '正常主会话' }],
@@ -825,4 +832,313 @@ test('Stop Hook 与 Worker 双层拦截子代理会话：不写 threads/index.js
   assert.equal(readThreadState(dataDir, subCid), null);
   assert.equal(readIndex(dataDir).conversations[subCid], undefined);
   assert.equal(readIndex(dataDir).latestConversationId, mainCid);
+});
+
+test('无头 CLI 会话（non_top_level=1、print 参数、嵌套父会话与 AGY_NEXT_PROMPT_SKIP）全链路跳过建议与自动命名', async (t) => {
+  const DatabaseSync = loadDatabaseSync();
+  assert.ok(DatabaseSync, '当前 Node 运行时应支持 node:sqlite');
+
+  // 1. 命令行参数判定：精确识别无头 print 模式，不误伤交互模式与值参数
+  assert.equal(isHeadlessCliCommandArgs('agy -p "执行盲审" --output-format json'), true);
+  assert.equal(isHeadlessCliCommandArgs('agy --prompt "执行盲审"'), true);
+  assert.equal(isHeadlessCliCommandArgs('agy acp'), true);
+  assert.equal(isHeadlessCliCommandArgs('agy -p 请审查 -i 参数改动 --output-format json'), true);
+  assert.equal(isHeadlessCliCommandArgs('/usr/local/bin/agy --conversation abc --print "续接"'), true);
+  assert.equal(isHeadlessCliCommandArgs('env FOO=1 agy --input-format=stream-json'), true);
+  assert.equal(isHeadlessCliCommandArgs('node /opt/bin/agy.mjs --disable-slash-commands'), true);
+  assert.equal(isHeadlessCliCommandArgs("agy --add-dir /tmp/user's -p 请执行审查"), true);
+  assert.equal(isHeadlessCliCommandArgs('agy'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy --dangerously-skip-permissions'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy --add-dir /tmp/-p --project -p -r abc --model gemini-4-neon-high'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy -i "交互首轮提示"'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy -i 请帮我修复 agy -p 的问题'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy --prompt-interactive "交互首轮提示"'), false);
+  assert.equal(isHeadlessCliCommandArgs('agy --hub --hub-port 4400'), false);
+  assert.equal(isHeadlessCliCommandArgs('node --test -p foo.test.mjs'), false);
+
+  // 2. 祖先进程遍历：仅穿透 shell/language_server，遇到 node --test 立即停止避免测试误判
+  const headlessTree = {
+    200: { ppid: 100, args: '/bin/sh -c "node ./src/hook.mjs hook"' },
+    100: { ppid: 50, args: 'agy -p "审查" --mode plan --output-format json' },
+  };
+  assert.equal(
+    isHeadlessCliProcess({
+      startPid: 200,
+      /** 读取模拟进程表。 */
+      getProcessInfo: (pid) => headlessTree[pid] || null,
+    }),
+    true,
+  );
+
+  const interactiveTree = {
+    201: { ppid: 101, args: '/bin/sh -c "node ./src/hook.mjs hook"' },
+    101: { ppid: 50, args: 'agy --dangerously-skip-permissions' },
+  };
+  assert.equal(
+    isHeadlessCliProcess({
+      startPid: 201,
+      /** 读取模拟交互进程表。 */
+      getProcessInfo: (pid) => interactiveTree[pid] || null,
+    }),
+    false,
+  );
+
+  const testRunnerInsideWorkerTree = {
+    300: { ppid: 250, args: 'node --test tests/tui-tmux.test.mjs' },
+    250: { ppid: 100, args: '/bin/sh -c "npm test"' },
+    100: { ppid: 50, args: 'agy -p "worker-agy 执行开发任务" --mode auto' },
+  };
+  assert.equal(
+    isHeadlessCliProcess({
+      startPid: 300,
+      /** 读取模拟单测运行器进程表。 */
+      getProcessInfo: (pid) => testRunnerInsideWorkerTree[pid] || null,
+    }),
+    false,
+  );
+
+  // 3. 显式跳过环境变量校验
+  assert.equal(isExplicitSkipEnv({ AGY_NEXT_PROMPT_SKIP: '1' }), true);
+  assert.equal(isExplicitSkipEnv({ NEXT_PROMPT_SKIP: 'true' }), true);
+  assert.equal(isExplicitSkipEnv({ AGY_NEXT_PROMPT_SKIP: '0' }), false);
+  assert.equal(isExplicitSkipEnv({}), false);
+
+  // 4. 嵌套父会话环境变量校验（桌面端 run_command 拉起 CLI 命中，人工终端/tmux 或同会话不误伤）
+  const parentCid = '10000000-1111-4222-8333-444444444444';
+  const childCid = '20000000-1111-4222-8333-444444444444';
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_CONVERSATION_ID: parentCid }, { sourceAppBundleId: 'com.google.antigravity' }),
+    true,
+  );
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_CONVERSATION_ID: parentCid }, { sourceAppBundleId: '' }),
+    true,
+  );
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_CONVERSATION_ID: parentCid }, { tmuxPane: '%7', sourceAppBundleId: 'com.google.antigravity' }),
+    false,
+  );
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_CONVERSATION_ID: parentCid }, { sourceAppBundleId: 'com.mitchellh.ghostty' }),
+    false,
+  );
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: parentCid }, { sourceAppBundleId: 'com.stablyai.orca' }),
+    true,
+  );
+  assert.equal(
+    isNestedAgentCliEnv(childCid, { ANTIGRAVITY_CONVERSATION_ID: childCid }, { sourceAppBundleId: 'com.google.antigravity' }),
+    false,
+  );
+
+  // 5. 端到端 Hook + Worker（含 non_top_level=1、title_only、DB 未落盘首轮与显式环境变量）
+  const root = makeTempDir(t);
+  const dataDir = path.join(root, 'data');
+  const cliAppDir = path.join(root, 'app-data', '.gemini', 'antigravity-cli');
+  const normalCliCid = '30000000-1111-4222-8333-444444444444';
+  const reviewCliCid = '40000000-1111-4222-8333-444444444444';
+  const freshHeadlessCid = '50000000-1111-4222-8333-444444444444';
+
+  saveConfigPatch(dataDir, { enableApp: true, enableCli: true, titleEnabled: true, titleEnableCli: true });
+
+  const normalTranscript = writeConversationFixtures(cliAppDir, normalCliCid, [
+    { user: '检查构建产物体积', assistant: '已分析完成。' },
+  ]);
+  const reviewTranscript = writeConversationFixtures(cliAppDir, reviewCliCid, [
+    { user: '执行阶段 1 独立盲审', assistant: '未发现阻断缺陷。' },
+  ]);
+  const freshTranscript = writeConversationFixtures(cliAppDir, freshHeadlessCid, [
+    { user: '执行代码审查', assistant: '审查完成。' },
+  ]);
+
+  saveThreadState(dataDir, normalCliCid, {
+    title: '🔎 构建产物｜体积盘点',
+    client: 'cli',
+    status: 'ready',
+    suggestions: [{ id: 's1', tag: '继续', prompt: '继续优化', reason: '正常交互 CLI' }],
+  });
+
+  // 写入带 non_top_level 列的 conversation_summaries.db（模拟新版 agy -p）
+  const dbPath = path.join(cliAppDir, 'conversation_summaries.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT,
+      workspace_uris TEXT,
+      project_id TEXT,
+      parent_conversation_id TEXT,
+      nesting_depth INTEGER,
+      non_top_level NUMERIC,
+      spawner_conversation_id TEXT,
+      last_modified_time INTEGER
+    );
+  `);
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    normalCliCid, '🔎 构建产物｜体积盘点', '["file:///work/app"]', 'proj-cli', '', 0, 0, '', Date.now(),
+  );
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    reviewCliCid, '🔎 富文本与优化视图｜独立盲审', '["file:///work/app"]', 'proj-cli', '', 0, 1, '', Date.now(),
+  );
+  db.close();
+
+  // listExistingTitles 应排除 non_top_level=1 的无头会话标题
+  const existingTitles = await listExistingTitles(cliAppDir, 'proj-cli', freshHeadlessCid, {
+    dataDir,
+    env: {},
+    sqliteAvailable: true,
+  });
+  assert.equal(existingTitles.has('🔎 构建产物｜体积盘点'), true);
+  assert.equal(existingTitles.has('🔎 富文本与优化视图｜独立盲审'), false);
+
+  let spawnedCount = 0;
+  /** 记录 worker 派发次数。 */
+  const countSpawner = () => {
+    spawnedCount += 1;
+  };
+
+  // 5a. DB 已带 non_top_level=1 -> Hook 第一道防线拦截，不派发、不写 threads/
+  const nonTopHookRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: reviewCliCid, transcriptPath: reviewTranscript, cwd: '/work/app' },
+    {
+      dataDir,
+      env: { AGY_NEXT_PROMPT_CLI_APP_DATA_DIR: cliAppDir },
+      parentPid: 201,
+      /** 模拟非无头进程以独立验证 DB non_top_level 拦截。 */
+      getProcessInfo: (pid) => interactiveTree[pid] || null,
+      spawnWorker: countSpawner,
+      ensureOverlay: false,
+    },
+  );
+  assert.equal(nonTopHookRes.dispatched, false);
+  assert.equal(nonTopHookRes.reason, 'subagent_skipped');
+  assert.equal(spawnedCount, 0);
+  assert.equal(readThreadState(dataDir, reviewCliCid), null);
+
+  // 5b. DB 尚未落盘的首轮无头 agy -p -> 进程祖先防线直接同步拦截（combined 与 title_only 均拦截）
+  const freshHeadlessRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: freshHeadlessCid, transcriptPath: freshTranscript, cwd: '/work/app' },
+    {
+      dataDir,
+      env: { AGY_NEXT_PROMPT_CLI_APP_DATA_DIR: cliAppDir },
+      parentPid: 200,
+      /** 模拟 agy -p 祖先进程。 */
+      getProcessInfo: (pid) => headlessTree[pid] || null,
+      spawnWorker: countSpawner,
+      ensureOverlay: false,
+    },
+  );
+  assert.equal(freshHeadlessRes.dispatched, false);
+  assert.equal(freshHeadlessRes.reason, 'headless_cli_skipped');
+  assert.equal(spawnedCount, 0);
+  assert.equal(readThreadState(dataDir, freshHeadlessCid), null);
+
+  // 切换为 title_only 模式后同样被同步拦截
+  saveConfigPatch(dataDir, { enabled: false, titleEnabled: true, enableCli: true, titleEnableCli: true });
+  const titleOnlyHeadlessRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: freshHeadlessCid, transcriptPath: freshTranscript, cwd: '/work/app' },
+    {
+      dataDir,
+      env: { AGY_NEXT_PROMPT_CLI_APP_DATA_DIR: cliAppDir },
+      parentPid: 200,
+      /** 模拟 agy -p 祖先进程。 */
+      getProcessInfo: (pid) => headlessTree[pid] || null,
+      spawnWorker: countSpawner,
+      ensureOverlay: false,
+    },
+  );
+  assert.equal(titleOnlyHeadlessRes.dispatched, false);
+  assert.equal(titleOnlyHeadlessRes.reason, 'headless_cli_skipped');
+  assert.equal(spawnedCount, 0);
+
+  // 恢复自动预测，验证 AGY_NEXT_PROMPT_SKIP=1 显式跳过
+  saveConfigPatch(dataDir, { enabled: true });
+  const skipEnvRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: normalCliCid, transcriptPath: normalTranscript, cwd: '/work/app' },
+    {
+      dataDir,
+      env: { AGY_NEXT_PROMPT_CLI_APP_DATA_DIR: cliAppDir, AGY_NEXT_PROMPT_SKIP: '1' },
+      parentPid: 201,
+      /** 模拟正常交互进程以验证环境变量优先拦截。 */
+      getProcessInfo: (pid) => interactiveTree[pid] || null,
+      spawnWorker: countSpawner,
+      ensureOverlay: false,
+    },
+  );
+  assert.equal(skipEnvRes.dispatched, false);
+  assert.equal(skipEnvRes.reason, 'skip_env');
+  assert.equal(spawnedCount, 0);
+
+  // 5c. 正常交互 CLI 会话（non_top_level=0 + 交互进程）放行派发
+  const normalDispatchRes = handleHookEvent(
+    { hookEventName: 'Stop', conversationId: normalCliCid, transcriptPath: normalTranscript, cwd: '/work/app' },
+    {
+      dataDir,
+      env: { AGY_NEXT_PROMPT_CLI_APP_DATA_DIR: cliAppDir, TERM_PROGRAM: 'ghostty' },
+      parentPid: 201,
+      /** 模拟正常交互 agy 进程。 */
+      getProcessInfo: (pid) => interactiveTree[pid] || null,
+      spawnWorker: countSpawner,
+      ensureOverlay: false,
+    },
+  );
+  assert.equal(normalDispatchRes.dispatched, true);
+  assert.equal(spawnedCount, 1);
+
+  // 5d. Worker 第二道防线（combined 与 title_only）：复核 non_top_level=1 后撤回占位且不调用模型
+  saveThreadState(dataDir, reviewCliCid, { title: '', client: 'cli', status: 'generating' });
+  const workerCombinedRes = await runWorker(
+    {
+      conversationId: reviewCliCid,
+      dataDir,
+      appDataDir: cliAppDir,
+      transcriptPath: reviewTranscript,
+      cwd: '/work/app',
+      client: 'cli',
+      mode: 'combined',
+      fromHook: true,
+    },
+    {
+      dataDir,
+      env: {},
+      settleDelayMs: 0,
+      sqliteAvailable: true,
+      legacyTitlePluginDir: '',
+      /** 无头 CLI 复核命中时绝不应调用预测模型。 */
+      predictor: async () => {
+        throw new Error('non_top_level=1 会话不应触发模型预测');
+      },
+    },
+  );
+  assert.equal(workerCombinedRes.status, 'skipped');
+  assert.equal(workerCombinedRes.skipReason, 'subagent_skipped');
+  assert.equal(readThreadState(dataDir, reviewCliCid), null);
+  assert.equal(readIndex(dataDir).latestConversationId, normalCliCid);
+
+  const workerTitleOnlyRes = await runWorker(
+    {
+      conversationId: reviewCliCid,
+      dataDir,
+      appDataDir: cliAppDir,
+      transcriptPath: reviewTranscript,
+      cwd: '/work/app',
+      client: 'cli',
+      mode: 'title_only',
+      fromHook: true,
+    },
+    {
+      dataDir,
+      env: {},
+      settleDelayMs: 0,
+      initialTitleWaitMs: 0,
+      sqliteAvailable: true,
+      legacyTitlePluginDir: '',
+      /** 无头 CLI 在 title_only 模式下绝不应调用标题模型。 */
+      titlePredictor: async () => {
+        throw new Error('non_top_level=1 会话不应触发纯命名模型');
+      },
+    },
+  );
+  assert.equal(workerTitleOnlyRes.status, 'subagent_skipped');
+  assert.equal(fs.existsSync(titleThreadStatePath(dataDir, reviewCliCid)), false);
 });

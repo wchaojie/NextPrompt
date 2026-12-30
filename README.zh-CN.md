@@ -2,11 +2,14 @@
 
 [English](./README.md) | **简体中文** | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.4.0`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过单一 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
+Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 ID：`next-prompt`，`v0.5.0`），已完整整合原 `agy-title` 的后台自动命名引擎、用量账本与 `agy-title` Skill。每轮对话结束后，通过 `Stop` Hook 按主从开关自动路由**合并模式（提示词 + 标题）/ 纯提示词模式 / 纯标题模式**，并提供右侧辅助栏 MCP App 面板、macOS 原生双独立悬浮窗（`NextPrompt.app`）与纯终端 `tmux` 伴生 TUI。
 
 ## 核心特性
 
-### 1. 单一 `Stop` Hook 三态统一调度与物理分仓
+### 1. 按需预热与三态调度
+
+支持 `PreInvocation` 的宿主在每轮首次模型调用前启动一个无工具的 agy 进程，不向它发送用户消息。只有 `Stop` 触发预测。首次模型调用事件缺失、会话尚未落盘或等待超过 45 秒时，停止事件会再次请求预热，已有进程可以直接使用。每次预测独占一个进程，完成即释放。不再为下一轮自动启动 agy 或附属 MCP，空槽守护进程通常在 8～10 秒后退出。未消费的槽位从就绪或最近一次续期起最多待命 45 秒。
+
 - **主从开关正交解耦**：提示词预测（`enabled`，始终覆盖桌面端、IDE 与 CLI）与会话自动命名（`titleEnabled` + `titleEnableCli`）独立控制。默认配置下，桌面端、IDE 与 CLI 均走**单次合并调用**（`prompts/combined.md` + `gemini-helium-low`）；随时暂停提示词后，自动命名无缝降级为**纯标题模式**（`prompts/naming.md` + `gemini-helium-low`，不写建议缓存也不拉起悬浮窗）持续工作。
 - **完整标题保护引擎**：完整内置 8 类 emoji 格式校验、外部改名自动加锁、纯确认/纯问候零模型跳过、旧格式标题迁移、三源重名避让与二次重试（`combined` 模式下优先将建议落盘为 `ready` 解除等待后再重试）、跨端 RPC 门控、SQLite 可用性 `fail-closed`、双通道写回，以及 Hook / Worker 双层子代理会话自动过滤。
 - **易失态与持久态物理分仓**：建议数据保存在 `threads/` 与 `index.json`（支持悬浮窗一键清空），手动标题锁定与指纹基线独立保存在 `title_states/`，一键清空建议缓存绝不会误解除标题锁定。
@@ -18,6 +21,14 @@ Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 I
 - **微调发送**：展开文本框微调后 `Cmd/Ctrl + Enter` 发送（面板内按 `Tab` 可快速微调首选建议）。
 - **一键复制**：复制到剪贴板，便于粘贴回主输入框修改。
 - **会话切换与配置抽屉**：默认展开配置项，可随时开关自动预测、合并维护会话标题、悬浮窗磨砂玻璃、CLI 会话支持，以及配置界面语言、模型、额度刷新间隔、全局快捷键与建议条数（1～3 条）。
+
+#### macOS 离线包的 MCP 进程
+
+使用支持 `process.execve` 的 Node 时，同一用户、插件构建、Node 路径及数据目录下的连接共享一个 Node 后台。活动监视器中每条连接仍有一个轻量的 `mcp-relay`，负责标准输入输出。它们通过用户私有目录内的 Unix 套接字通信，不监听网络端口。每条连接独立处理握手、请求编号和会话环境。
+
+最后一条连接关闭约 5 秒后，后台自动退出。后台意外退出时，宿主需要重新连接，已经发出的工具调用不会自动重放。共享模式每条连接最多允许 32 个未完成请求，超过上限或重复使用尚未完成的请求编号会关闭该连接。
+
+升级后在宿主空闲时重新加载插件，已建立的旧连接才会切换到新版。需要排查兼容性时，可在宿主环境设置 `AGY_NEXT_PROMPT_DISABLE_SHARED=1` 并重新加载。其他平台、缺少转发器或不支持进程替换时，继续使用独立 Node 进程。
 
 ### 3. macOS 原生双独立悬浮窗（`NextPrompt.app`）
 采用与 Antigravity 侧栏 Overview 一致的扁平靛灰玻璃风格、无焦点抢占面板（`NonActivatingPanel`），由两个独立记忆坐标的面板组成：
@@ -70,7 +81,7 @@ Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 I
 前往 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) 下载对应平台发行包：
 
 - **macOS（Apple Silicon & Intel 通用版）**：
-  1. 下载 `NextPrompt-v0.4.0-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
+  1. 下载 `NextPrompt-v0.5.0-macos-universal.dmg`（或 `.zip`），打开后将 `NextPrompt.app` 拖入 `/Applications`。
   2. 开源发行版暂未经过 Apple 公证，首次打开如提示“无法验证开发者”或“已损坏”，可先移除下载隔离属性再启动：
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +92,7 @@ Antigravity 桌面端、IDE 与 `agy` CLI 的统一对话辅助插件（插件 I
 - **Linux / Debian（`tmux`）或手动离线部署**：
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.4.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.5.0.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

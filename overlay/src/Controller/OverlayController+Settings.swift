@@ -19,6 +19,10 @@ private final class ScaleTickSlider: NSSlider {
 
 /// 配额刷新间隔预设（分钟）
 private let kQuotaRefreshPresets: [Int] = [1, 3, 5, 10, 15, 30]
+/// 竖向会话列表默认可见行数预设
+private let kVisibleSessionsPresets: [Int] = [3, 5, 8, 10]
+/// 竖向会话列表显示总数上限预设
+private let kMaxSessionsPresets: [Int] = [5, 10, 15, 20]
 
 /// 设置页快捷键录制胶囊按钮：常态展示当前组合键，点击进入蓝框录制态，右键提供「任意 ⌘ / 恢复默认 / 禁用」菜单
 final class ShortcutRecorderButton: NSView {
@@ -266,6 +270,9 @@ private struct OverlaySettingsSnapshot {
     var overlayGlassEnabled: Bool
     var overlaySyncFocusedConversation: Bool
     var overlaySwitchTabWhileGenerating: Bool
+    var overlayShowSectionHeaders: Bool
+    var overlayVisibleSessions: Int
+    var overlayMaxSessions: Int
     var overlayOptimizeAnchorEnabled: Bool
     var overlayOpacity: Double
     var overlayScale: Double
@@ -433,6 +440,15 @@ extension OverlayController {
         let glass = (raw["overlayGlassEnabled"] as? Bool) ?? overlayGlassEnabled
         let syncFocused = (raw["overlaySyncFocusedConversation"] as? Bool) ?? overlaySyncFocusedConversation
         let switchTabWhileGen = (raw["overlaySwitchTabWhileGenerating"] as? Bool) ?? overlaySwitchTabWhileGenerating
+        let showSectionHeaders = (raw["overlayShowSectionHeaders"] as? Bool) ?? overlayShowSectionHeaders
+        let rawVisibleSessions = (raw["overlayVisibleSessions"] as? Int)
+            ?? (raw["overlayVisibleSessions"] as? Double).map { Int($0.rounded()) }
+            ?? maxVisibleVerticalTitles
+        let visibleSessions = max(1, min(20, rawVisibleSessions))
+        let rawMaxSessions = (raw["overlayMaxSessions"] as? Int)
+            ?? (raw["overlayMaxSessions"] as? Double).map { Int($0.rounded()) }
+            ?? maxTotalVerticalTitles
+        let maxSessions = max(1, min(20, rawMaxSessions))
         let optAnchor = (raw["overlayOptimizeAnchorEnabled"] as? Bool) ?? overlayOptimizeAnchorEnabled
         let rawOpacity = (raw["overlayOpacity"] as? Double)
             ?? (raw["overlayOpacity"] as? Int).map { Double($0) }
@@ -456,6 +472,9 @@ extension OverlayController {
             overlayGlassEnabled: glass,
             overlaySyncFocusedConversation: syncFocused,
             overlaySwitchTabWhileGenerating: switchTabWhileGen,
+            overlayShowSectionHeaders: showSectionHeaders,
+            overlayVisibleSessions: visibleSessions,
+            overlayMaxSessions: maxSessions,
             overlayOptimizeAnchorEnabled: optAnchor,
             overlayOpacity: opacity,
             overlayScale: scale,
@@ -739,6 +758,29 @@ extension OverlayController {
         )
         let switchTabOnGenRow = HoverTooltipContainerView(contentView: switchTabOnGenRawRow)
         switchTabOnGenRow.tooltipText = L("overlay.settings.switchTabWhileGeneratingTip")
+        let sectionHeadersRawRow = makeSettingsSwitchRow(
+            title: L("overlay.settings.showSectionHeaders"),
+            isOn: snapshot.overlayShowSectionHeaders,
+            action: #selector(handleSettingShowSectionHeadersChanged(_:))
+        )
+        let sectionHeadersRow = HoverTooltipContainerView(contentView: sectionHeadersRawRow)
+        sectionHeadersRow.tooltipText = L("overlay.settings.showSectionHeadersTip")
+        let visibleSessionsRawRow = makeSettingsSessionLimitRow(
+            title: L("overlay.settings.visibleSessions"),
+            presets: kVisibleSessionsPresets,
+            selectedCount: snapshot.overlayVisibleSessions,
+            action: #selector(handleSettingVisibleSessionsChanged(_:))
+        )
+        let visibleSessionsRow = HoverTooltipContainerView(contentView: visibleSessionsRawRow)
+        visibleSessionsRow.tooltipText = L("overlay.settings.visibleSessionsTip")
+        let maxSessionsRawRow = makeSettingsSessionLimitRow(
+            title: L("overlay.settings.maxSessions"),
+            presets: kMaxSessionsPresets,
+            selectedCount: snapshot.overlayMaxSessions,
+            action: #selector(handleSettingMaxSessionsChanged(_:))
+        )
+        let maxSessionsRow = HoverTooltipContainerView(contentView: maxSessionsRawRow)
+        maxSessionsRow.tooltipText = L("overlay.settings.maxSessionsTip")
         let glassRow = makeSettingsSwitchRow(
             title: L("overlay.settings.glass"),
             isOn: snapshot.overlayGlassEnabled,
@@ -751,7 +793,7 @@ extension OverlayController {
 
         if isHorizontal {
             // 横向模式下采用左右双列均衡排布（左列语言/条数/预测模型/优化模型/刷新/APP/CLI，右列 IDE/优化上下文/同步会话/加载中切 Tab/磨砂/透明度/缩放），底部追加数据管理整行
-            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, optimizeModelRow, refreshRow, enableAppRow, enableCliRow])
+            let leftCol = NSStackView(views: [languageRow, countRow, modelRow, optimizeModelRow, refreshRow, enableAppRow, enableCliRow, enableIdeRow, maxSessionsRow])
             leftCol.orientation = .vertical
             leftCol.alignment = .leading
             leftCol.spacing = OverlayScale.s(8)
@@ -766,10 +808,10 @@ extension OverlayController {
             colDivider.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 colDivider.widthAnchor.constraint(equalToConstant: 1),
-                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(208)),
+                colDivider.heightAnchor.constraint(equalToConstant: OverlayScale.s(258)),
             ])
 
-            let rightCol = NSStackView(views: [enableIdeRow, optimizeWithContextRow, optimizeAnchorRow, syncConvRow, switchTabOnGenRow, glassRow, opacityRow, scaleRow])
+            let rightCol = NSStackView(views: [optimizeWithContextRow, optimizeAnchorRow, syncConvRow, switchTabOnGenRow, sectionHeadersRow, visibleSessionsRow, glassRow, opacityRow, scaleRow])
             rightCol.orientation = .vertical
             rightCol.alignment = .leading
             rightCol.spacing = OverlayScale.s(8)
@@ -862,6 +904,9 @@ extension OverlayController {
                 refreshRow,
                 syncConvRow,
                 switchTabOnGenRow,
+                sectionHeadersRow,
+                visibleSessionsRow,
+                maxSessionsRow,
                 glassRow,
                 opacityRow,
                 scaleRow,
@@ -1157,6 +1202,42 @@ extension OverlayController {
         return makeSettingsRow(title: L("overlay.settings.quotaRefresh"), control: popup)
     }
 
+    /// 创建会话列表数量上限下拉选择行（预设外若 config.json 存在 1..20 自定义值则一并保留）
+    /// - Parameters:
+    ///   - title: 设置项标题
+    ///   - presets: 常用选项预设数组
+    ///   - selectedCount: 当前生效的整数值
+    ///   - action: 选项变化回调
+    /// - Returns: 完整设置行
+    private func makeSettingsSessionLimitRow(
+        title: String,
+        presets: [Int],
+        selectedCount: Int,
+        action: Selector
+    ) -> NSStackView {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = OverlayScale.controlSize()
+        popup.font = OverlayScale.font(ofSize: 11, weight: .regular)
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: OverlayScale.s(76)).isActive = true
+
+        var values = presets
+        if !values.contains(selectedCount) {
+            values.append(selectedCount)
+            values.sort()
+        }
+        for count in values {
+            popup.addItem(withTitle: "\(count)")
+            popup.lastItem?.tag = count
+            if count == selectedCount {
+                popup.select(popup.lastItem)
+            }
+        }
+        popup.target = self
+        popup.action = action
+        return makeSettingsRow(title: title, control: popup)
+    }
+
     /// 创建背景不透明度滑块设置行（实时预览百分比并防抖写盘）
     /// - Parameter currentOpacity: 当前不透明度（0.3..1.0）
     /// - Returns: 完整设置行
@@ -1439,6 +1520,9 @@ extension OverlayController {
         allHistorySummaries = []
         recentConversationIds = []
         unreadTabs.removeAll()
+        unactedConversationIds.removeAll()
+        lastObservedConversationStates.removeAll()
+        lastReadySuggestionsDigest.removeAll()
         selectedConversationId = nil
         currentThread = nil
         latestThread = nil
@@ -1648,6 +1732,74 @@ extension OverlayController {
         let enabled = (sender.state == .on)
         overlaySwitchTabWhileGenerating = enabled
         updateConfigValues(["overlaySwitchTabWhileGenerating": enabled])
+    }
+
+    /// 响应「显示区域标题」开关切换：控制竖向展开态下会话列表 / 预测建议 / 模型配额分区标题显隐，并同步调整窗口高度
+    /// - Parameter sender: 开关控件
+    @objc private func handleSettingShowSectionHeadersChanged(_ sender: NSSwitch) {
+        let enabled = (sender.state == .on)
+        guard enabled != overlayShowSectionHeaders else { return }
+        overlayShowSectionHeaders = enabled
+        updateConfigValues(["overlayShowSectionHeaders": enabled])
+        lastDataSignature = ""
+        if !windowState.horizontalLayout {
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ))
+        }
+    }
+
+    /// 响应「默认可见会话」变更：若超出当前显示总数上限则自动同步抬高上限并落盘，避免出现空白留行
+    /// - Parameter sender: 下拉框控件
+    @objc private func handleSettingVisibleSessionsChanged(_ sender: NSPopUpButton) {
+        guard let count = sender.selectedItem?.tag, (1...20).contains(count) else {
+            return
+        }
+        guard count != maxVisibleVerticalTitles else { return }
+        maxVisibleVerticalTitles = count
+        var patch: [String: Any] = ["overlayVisibleSessions": count]
+        let linkedMax = count > maxTotalVerticalTitles
+        if linkedMax {
+            maxTotalVerticalTitles = count
+            patch["overlayMaxSessions"] = count
+        }
+        updateConfigValues(patch)
+        lastDataSignature = ""
+        if !windowState.horizontalLayout {
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ))
+        } else if linkedMax && showingSettings {
+            buildSettingsUI()
+        }
+    }
+
+    /// 响应「会话显示上限」变更：若低于当前默认可见条数则自动收紧可见条数并落盘
+    /// - Parameter sender: 下拉框控件
+    @objc private func handleSettingMaxSessionsChanged(_ sender: NSPopUpButton) {
+        guard let count = sender.selectedItem?.tag, (1...20).contains(count) else {
+            return
+        }
+        guard count != maxTotalVerticalTitles else { return }
+        maxTotalVerticalTitles = count
+        var patch: [String: Any] = ["overlayMaxSessions": count]
+        let linkedVisible = count < maxVisibleVerticalTitles
+        if linkedVisible {
+            maxVisibleVerticalTitles = count
+            patch["overlayVisibleSessions"] = count
+        }
+        updateConfigValues(patch)
+        lastDataSignature = ""
+        if !windowState.horizontalLayout {
+            animateExpandedResize(to: NSSize(
+                width: activeExpandedWidth + shadowInset * 2,
+                height: activeExpandedHeight + shadowInset * 2
+            ))
+        } else if linkedVisible && showingSettings {
+            buildSettingsUI()
+        }
     }
 
     /// 响应「优化结合会话上下文」开关切换

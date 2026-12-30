@@ -99,12 +99,15 @@ private final class ClientTabItemView: NSView {
     private let countBadge: NSView
     private let countLabel: NSTextField
     private let updateDot: NSView
+    private let clearBtn: HoverIconButton
     private let isSelected: Bool
     private let hasItems: Bool
     private let hasUpdate: Bool
     private let onSelect: (ClientFilterTab) -> Void
+    private let onClear: ((ClientFilterTab, NSView) -> Void)?
     private var tracking: NSTrackingArea?
     private var isHovered: Bool = false
+    private var isClearHovered: Bool = false
 
     /// 初始化单个客户端 Tab 胶囊按钮
     /// - Parameters:
@@ -112,23 +115,45 @@ private final class ClientTabItemView: NSView {
     ///   - count: 该客户端当前会话数
     ///   - isSelected: 是否处于选中态
     ///   - hasUpdate: 是否有尚未查看的新更新（显示珊瑚红圆点提示）
-    ///   - onSelect: 点击回调
+    ///   - onSelect: 点击切换回调
+    ///   - onClear: 点击右侧悬停删除按钮清空该 Tab 历史的回调
     init(
         tab: ClientFilterTab,
         count: Int,
         isSelected: Bool,
         hasUpdate: Bool = false,
-        onSelect: @escaping (ClientFilterTab) -> Void
+        onSelect: @escaping (ClientFilterTab) -> Void,
+        onClear: ((ClientFilterTab, NSView) -> Void)? = nil
     ) {
         self.tab = tab
         self.isSelected = isSelected
         self.hasItems = count > 0
         self.hasUpdate = hasUpdate
         self.onSelect = onSelect
+        self.onClear = onClear
         self.titleLabel = NSTextField(labelWithString: tab.label)
         self.countBadge = NSView()
         self.countLabel = NSTextField(labelWithString: "\(count)")
         self.updateDot = NSView()
+
+        let clearTip: String
+        if isSelected {
+            clearTip = ShortcutBinding.tooltip(
+                L("overlay.tip.clear"),
+                shortcut: OverlayShortcutConfig.current.display(for: .clearHistory)
+            )
+        } else {
+            clearTip = L("overlay.tip.clear")
+        }
+        let clearBtnSize = OverlayScale.s(15.5)
+        self.clearBtn = HoverIconButton(
+            symbolName: "trash",
+            tooltip: clearTip,
+            tint: .white,
+            width: clearBtnSize,
+            height: clearBtnSize,
+            symbolPointSize: OverlayScale.f(8.5)
+        )
         super.init(frame: .zero)
         self.translatesAutoresizingMaskIntoConstraints = false
         self.wantsLayer = true
@@ -182,11 +207,29 @@ private final class ClientTabItemView: NSView {
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
 
+        // 胶囊右侧内嵌删除按钮（仅鼠标 hover 且该 Tab 有历史记录时显示；红色正圆背景 + 纯白图标）
+        // 使用 alphaValue 显隐并由父级胶囊统一驱动悬停态，避免初始 isHidden = true 导致 NSTrackingArea 失效
+        clearBtn.layer?.cornerRadius = clearBtnSize / 2.0
+        clearBtn.layer?.cornerCurve = .circular
+        clearBtn.useExternalHover = true
+        clearBtn.alphaValue = 0
+        clearBtn.target = self
+        clearBtn.action = #selector(handleClearTap)
+        addSubview(clearBtn)
+
         NSLayoutConstraint.activate([
             row.centerXAnchor.constraint(equalTo: centerXAnchor),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            clearBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            clearBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -OverlayScale.s(4)),
         ])
         updateColors()
+    }
+
+    /// 触发该 Tab 的清空历史确认回调（不触发 Tab 切换）
+    @objc private func handleClearTap() {
+        guard hasItems else { return }
+        onClear?(tab, clearBtn)
     }
 
     /// 禁止从 storyboard 解码
@@ -197,9 +240,12 @@ private final class ClientTabItemView: NSView {
     /// 允许非激活悬浮窗首次点击直接切换 Tab
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    /// 接管内部文本点击命中，保证点在任意位置都能切换
+    /// 放行右侧可见删除按钮的点击命中，其余区域统一接管以保证点击任意位置都能切换 Tab
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard super.hitTest(point) != nil else { return nil }
+        guard let hit = super.hitTest(point) else { return nil }
+        if isHovered && hasItems && onClear != nil && (hit === clearBtn || hit.isDescendant(of: clearBtn)) {
+            return clearBtn
+        }
         return self
     }
 
@@ -209,7 +255,7 @@ private final class ClientTabItemView: NSView {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 
-    /// 更新悬停追踪区域
+    /// 更新悬停追踪区域（包含 mouseMoved 以实时感知指针在胶囊与右侧删除按钮之间的移动）
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let old = tracking {
@@ -217,7 +263,7 @@ private final class ClientTabItemView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -225,20 +271,55 @@ private final class ClientTabItemView: NSView {
         tracking = area
     }
 
-    /// 鼠标移入时轻亮未选中项底色并弹出当前客户端 Tab 对应的动态快捷键提示
+    /// 鼠标移入时轻亮未选中项底色、按需显示右侧删除按钮，并根据当前指针落点同步图标变红与提示文案
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        let canShowClear = hasItems && onClear != nil
+        clearBtn.alphaValue = canShowClear ? 1.0 : 0.0
         updateColors()
-        let key = ShortcutActionKey.forClientTab(tab)
-        let tip = ShortcutBinding.tooltip(tab.label, shortcut: OverlayShortcutConfig.current.display(for: key))
-        FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self)
+        syncPointerHoverState(with: event, forceRefreshTooltip: true)
     }
 
-    /// 鼠标移出时恢复底色并收起气泡提示
+    /// 鼠标在胶囊内移动时精确切换右侧垃圾桶图标标红态与对应悬浮提示
+    override func mouseMoved(with event: NSEvent) {
+        guard isHovered else { return }
+        syncPointerHoverState(with: event, forceRefreshTooltip: false)
+    }
+
+    /// 鼠标移出时恢复底色、隐藏右侧删除按钮并收起气泡提示
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        isClearHovered = false
+        clearBtn.setExternalHover(false)
+        clearBtn.alphaValue = 0.0
         updateColors()
         FloatingTooltipPresenter.shared.hide(for: self)
+        FloatingTooltipPresenter.shared.hide(for: clearBtn)
+    }
+
+    /// 根据指针相对本视图的实时坐标，同步右侧垃圾桶按钮的变红悬停态与气泡提示
+    /// - Parameters:
+    ///   - event: 鼠标进入或移动事件
+    ///   - forceRefreshTooltip: 是否无条件刷新气泡提示（首次移入胶囊时传 true）
+    private func syncPointerHoverState(with event: NSEvent, forceRefreshTooltip: Bool) {
+        let canShowClear = hasItems && onClear != nil
+        let localPt = convert(event.locationInWindow, from: nil)
+        let hitClear = canShowClear && clearBtn.frame.insetBy(dx: -2, dy: -2).contains(localPt)
+        guard forceRefreshTooltip || hitClear != isClearHovered else { return }
+
+        isClearHovered = hitClear
+        clearBtn.setExternalHover(hitClear)
+        if hitClear {
+            FloatingTooltipPresenter.shared.hide(for: self)
+            if !clearBtn.hoverTooltipText.isEmpty {
+                FloatingTooltipPresenter.shared.scheduleShow(text: clearBtn.hoverTooltipText, anchor: clearBtn)
+            }
+        } else {
+            FloatingTooltipPresenter.shared.hide(for: clearBtn)
+            let key = ShortcutActionKey.forClientTab(tab)
+            let tip = ShortcutBinding.tooltip(tab.label, shortcut: OverlayShortcutConfig.current.display(for: key))
+            FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self)
+        }
     }
 
     /// 左键点击立即切换至当前 Tab
@@ -265,6 +346,11 @@ private final class ClientTabItemView: NSView {
                 countLabel.textColor = tab.activeColor
                 updateDot.layer?.borderWidth = 1.0
                 updateDot.layer?.borderColor = NSColor.white.withAlphaComponent(0.92).cgColor
+                clearBtn.normalBackgroundColor = nil
+                clearBtn.hoverBackgroundColor = NSColor(srgbRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+                clearBtn.layer?.borderWidth = 0
+                clearBtn.normalTintColor = NSColor.white.withAlphaComponent(0.92)
+                clearBtn.hoverTintColor = .white
                 alphaValue = 1.0
             } else {
                 layer?.backgroundColor = isHovered
@@ -286,6 +372,11 @@ private final class ClientTabItemView: NSView {
                     countLabel.textColor = NSColor(srgbRed: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0, alpha: 1.0)
                 }
                 updateDot.layer?.borderWidth = 0
+                clearBtn.normalBackgroundColor = nil
+                clearBtn.hoverBackgroundColor = NSColor(srgbRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+                clearBtn.layer?.borderWidth = 0
+                clearBtn.normalTintColor = secondary
+                clearBtn.hoverTintColor = .white
                 alphaValue = (hasItems || isHovered || hasUpdate) ? 1.0 : 0.65
             }
         }
@@ -294,8 +385,8 @@ private final class ClientTabItemView: NSView {
 
 /// 标题上方的三端（APP / CLI / IDE）分段式胶囊 Tab 切换条（支持横向/竖向排列与滑动变色胶囊过渡动画）
 final class ClientTabBarView: NSView {
-    /// 竖向模式下的固定宽度（基准 76pt，随 overlayScale 等比缩放）
-    static var verticalWidth: CGFloat { OverlayScale.s(76) }
+    /// 竖向模式下的固定宽度（基准 84pt，预留右侧悬停删除图标空间并随 overlayScale 等比缩放）
+    static var verticalWidth: CGFloat { OverlayScale.s(84) }
 
     private let activeTab: ClientFilterTab
     private let orientation: NSUserInterfaceLayoutOrientation
@@ -315,6 +406,7 @@ final class ClientTabBarView: NSView {
     ///   - unreadTabs: 有新更新待查看的 Tab 集合
     ///   - orientation: 排列方向（默认 .horizontal；横向悬浮窗传 .vertical）
     ///   - onSelect: 切换回调
+    ///   - onClear: 点击胶囊右侧悬停删除按钮清空指定 Tab 历史的回调
     init(
         tabs: [ClientFilterTab] = ClientFilterTab.allCases,
         activeTab: ClientFilterTab,
@@ -322,7 +414,8 @@ final class ClientTabBarView: NSView {
         counts: [ClientFilterTab: Int],
         unreadTabs: Set<ClientFilterTab> = [],
         orientation: NSUserInterfaceLayoutOrientation = .horizontal,
-        onSelect: @escaping (ClientFilterTab) -> Void
+        onSelect: @escaping (ClientFilterTab) -> Void,
+        onClear: ((ClientFilterTab, NSView) -> Void)? = nil
     ) {
         let effectiveTabs = tabs.isEmpty ? ClientFilterTab.allCases : tabs
         let resolvedActive = effectiveTabs.contains(activeTab) ? activeTab : effectiveTabs[0]
@@ -362,7 +455,8 @@ final class ClientTabBarView: NSView {
                 count: counts[tab] ?? 0,
                 isSelected: tab == resolvedActive,
                 hasUpdate: unreadTabs.contains(tab),
-                onSelect: onSelect
+                onSelect: onSelect,
+                onClear: onClear
             )
             itemViews[tab] = item
             stack.addArrangedSubview(item)
@@ -391,6 +485,13 @@ final class ClientTabBarView: NSView {
             ])
         }
         updateContainerColors()
+    }
+
+    /// 返回指定 Tab 对应的胶囊锚点视图（供全局快捷键清空当前 Tab 时定位二次确认气泡）
+    /// - Parameter tab: 目标客户端 Tab
+    /// - Returns: 对应胶囊视图，未找到时返回 nil
+    func anchorView(for tab: ClientFilterTab) -> NSView? {
+        itemViews[tab]
     }
 
     /// 禁止从 storyboard 解码
@@ -1022,6 +1123,37 @@ final class HoverIconButton: NSButton {
     var activeTintColor: NSColor? = nil {
         didSet { updateAppearance() }
     }
+    /// 可选常态背景底色（未设置时保持透明，设置后常态即绘制该底色）
+    var normalBackgroundColor: NSColor? = nil {
+        didSet { updateAppearance() }
+    }
+    /// 可选自定义悬停底色（未设置时沿用 OverviewTheme.itemHoverBg）
+    var hoverBackgroundColor: NSColor? = nil {
+        didSet { updateAppearance() }
+    }
+    /// 是否关闭悬停背景底色（true 时悬停保持纯透明背景，仅依赖图标前景色变化反馈）
+    var suppressHoverBackground: Bool = false {
+        didSet { updateAppearance() }
+    }
+    /// 可选常态图标前景色（配合 hoverTintColor 实现无背景纯图标变色悬停反馈）
+    var normalTintColor: NSColor? = nil {
+        didSet { updateAppearance() }
+    }
+    /// 可选悬停态图标前景色（设置后悬停时将 contentTintColor 切为该色，移出恢复 normalTintColor）
+    var hoverTintColor: NSColor? = nil {
+        didSet { updateAppearance() }
+    }
+    /// 是否由父视图统一接管悬停状态与提示气泡（避免父子 NSTrackingArea 竞态导致图标不触发变色）
+    var useExternalHover: Bool = false
+
+    /// 由父视图同步更新当前悬停状态并立即刷新图标配色
+    /// - Parameter hovered: 指针是否位于按钮热区内
+    func setExternalHover(_ hovered: Bool) {
+        let nextHovered = isInteractive && hovered
+        guard isHovered != nextHovered else { return }
+        isHovered = nextHovered
+        updateAppearance()
+    }
     /// 是否允许点击交互（禁用时自动置灰并忽略点击，但悬停仍可展示说明性提示气泡）
     var isInteractive: Bool = true {
         didSet {
@@ -1074,7 +1206,9 @@ final class HoverIconButton: NSButton {
         self.contentTintColor = tint
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
             let cfg = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .medium)
-            self.image = img.withSymbolConfiguration(cfg)
+            let configured = img.withSymbolConfiguration(cfg) ?? img
+            configured.isTemplate = true
+            self.image = configured
         }
         self.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -1271,6 +1405,7 @@ final class HoverIconButton: NSButton {
 
     /// 鼠标移入时高亮按钮背景；仅在配置了非空提示文案时弹出悬浮提示
     override func mouseEntered(with event: NSEvent) {
+        guard !useExternalHover else { return }
         if isInteractive {
             isHovered = true
             updateAppearance()
@@ -1282,6 +1417,7 @@ final class HoverIconButton: NSButton {
 
     /// 鼠标移出时恢复按钮背景并收起悬浮提示
     override func mouseExited(with event: NSEvent) {
+        guard !useExternalHover else { return }
         isHovered = false
         updateAppearance()
         FloatingTooltipPresenter.shared.hide(for: self)
@@ -1294,20 +1430,33 @@ final class HoverIconButton: NSButton {
         super.mouseDown(with: event)
     }
 
-    /// 刷新按钮背景色与强调态视觉（采用 Overview 极克制的微透底色）
+    /// 刷新按钮背景色与强调态视觉（采用 Overview 极克制的微透底色；支持无背景纯图标变色模式）
     private func updateAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            if let hoverTint = hoverTintColor {
+                let restingTint = normalTintColor ?? contentTintColor
+                contentTintColor = (isInteractive && isHovered) ? hoverTint : restingTint
+            } else if let restingTint = normalTintColor {
+                contentTintColor = restingTint
+            }
             guard isInteractive else {
                 layer?.backgroundColor = NSColor.clear.cgColor
+                needsDisplay = true
+                return
+            }
+            if suppressHoverBackground {
+                layer?.backgroundColor = NSColor.clear.cgColor
+                needsDisplay = true
                 return
             }
             if let active = activeTintColor {
                 layer?.backgroundColor = active.withAlphaComponent(isHovered ? 0.22 : 0.12).cgColor
             } else {
                 layer?.backgroundColor = isHovered
-                    ? OverviewTheme.itemHoverBg(effectiveAppearance).cgColor
-                    : NSColor.clear.cgColor
+                    ? (hoverBackgroundColor ?? OverviewTheme.itemHoverBg(effectiveAppearance)).cgColor
+                    : (normalBackgroundColor ?? NSColor.clear).cgColor
             }
+            needsDisplay = true
         }
     }
 }

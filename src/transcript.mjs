@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { expandHome } from './config.mjs';
@@ -126,12 +127,354 @@ export function loadDatabaseSync() {
   return cachedDatabaseSync;
 }
 
+/** agy CLI 无头 / print 模式参数集合（用于识别非交互子代理或脚本调用） */
+const AGY_PRINT_MODE_FLAGS = new Set([
+  '-p',
+  '--print',
+  '--prompt',
+  '--output-format',
+  '--input-format',
+  '--print-timeout',
+  '--disable-slash-commands',
+]);
+
+/** agy CLI 显式交互模式参数集合 */
+const AGY_INTERACTIVE_FLAGS = new Set([
+  '-i',
+  '--prompt-interactive',
+]);
+
+/** agy CLI 携带独立后续值参数的常规选项（解析时跳过其值，避免把路径或提示词误判为开关） */
+const AGY_VALUE_FLAGS = new Set([
+  '-m',
+  '-r',
+  '--model',
+  '--add-dir',
+  '--agent',
+  '--conversation',
+  '--resume',
+  '--effort',
+  '--hub-port',
+  '--json-schema',
+  '--log-file',
+  '--mode',
+  '--project',
+  '--settings',
+  '--cwd',
+]);
+
+/** Stop Hook 祖先进程链中允许穿透检查的薄包装进程名集合（避开 node --test / npm 等测试或外部宿主进程） */
+const ALLOWED_ANCESTOR_WRAPPERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'fish',
+  'ash',
+  'ksh',
+  'env',
+  'timeout',
+  'language_server',
+]);
+
 /**
- * 同步只读查询本地 conversation_summaries.db，判断目标会话是否为子代理会话（parent_conversation_id 非空或 nesting_depth > 0）。
- * 专为 Stop Hook 毫秒级拦截设计，数据库不存在、被锁或 Node 不支持 sqlite 时安全回退为 false（交由后台 Worker 兜底复核）。
+ * 判断 conversation_summaries 单行记录是否属于子代理或非顶层无头会话。
+ * @param {Record<string, unknown> | null | undefined} row SQLite 查询结果行
+ * @returns {boolean} 属于子代理或非顶层会话返回 true
+ */
+export function isNonTopLevelSummaryRow(row) {
+  if (!row || typeof row !== 'object') {
+    return false;
+  }
+  return Boolean(row.parent_conversation_id)
+    || Number(row.nesting_depth || 0) > 0
+    || Boolean(row.spawner_conversation_id)
+    || Number(row.non_top_level || 0) !== 0;
+}
+
+/**
+ * 将 POSIX 命令行字符串拆分为参数 token 数组，支持单双引号与反斜杠转义。
+ * @param {string} commandLine 原始命令行文本
+ * @returns {string[]} 拆分后的参数数组
+ */
+function tokenizeCommandLine(commandLine) {
+  if (typeof commandLine !== 'string' || !commandLine.trim()) {
+    return [];
+  }
+  const tokens = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '\'' && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (/\s/.test(ch) && !inSingle && !inDouble) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (inSingle || inDouble) {
+    // ps -o args= 输出不会转义参数内的撇号/引号；遇到未闭合引号时回退空白拆分，避免吞掉后续开关
+    return commandLine.trim().split(/\s+/).filter(Boolean);
+  }
+  if (current) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/**
+ * 规范化可执行文件或脚本路径为小写基名（去掉 login shell 前导横杠与 Windows 扩展名）。
+ * @param {string} rawToken 命令行首 token
+ * @returns {string} 规范化后的基名
+ */
+function normalizeExecutableBasename(rawToken) {
+  const cleaned = String(rawToken || '').trim().replace(/^-+/, '');
+  if (!cleaned) {
+    return '';
+  }
+  const slashIdx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  const base = slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned;
+  return base.toLowerCase().replace(/\.(exe|cmd|bat|mjs|cjs|js)$/i, '');
+}
+
+/**
+ * 定位命令行中真正执行的程序基名与起始索引（跳过 env 赋值、timeout 时长与 node 包装器）。
+ * @param {string[]} tokens 已拆分的命令行参数
+ * @returns {{ name: string, argStart: number }} 规范化程序名与后续参数起始下标
+ */
+function resolveCommandTarget(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const token = tokens[idx];
+    const base = normalizeExecutableBasename(token);
+    if (base === 'env') {
+      idx += 1;
+      while (idx < tokens.length && (tokens[idx].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === 'timeout') {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        idx += 1;
+      }
+      // 跳过时长位置参数
+      if (idx < tokens.length) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === 'node' || base === 'bun' || base === 'deno') {
+      let nextIdx = idx + 1;
+      while (nextIdx < tokens.length && tokens[nextIdx].startsWith('-')) {
+        nextIdx += 1;
+      }
+      if (nextIdx < tokens.length && normalizeExecutableBasename(tokens[nextIdx]) === 'agy') {
+        return { name: 'agy', argStart: nextIdx + 1 };
+      }
+    }
+    return { name: base, argStart: idx + 1 };
+  }
+  return { name: '', argStart: tokens.length };
+}
+
+/**
+ * 判断命令行是否属于无头 / print 模式的 agy CLI 调用（如 -p、--print、--prompt、--output-format、acp 子命令等，且非 -i 交互模式）。
+ * 按首个命中的模式参数立即定性，避免 ps -o args= 剥离引号后提示词正文里的 "-i" 或 "-p" 反向干扰判定。
+ * @param {string} commandLine 进程命令行字符串
+ * @returns {boolean} 属于无头 agy CLI 调用返回 true
+ */
+export function isHeadlessCliCommandArgs(commandLine) {
+  const tokens = tokenizeCommandLine(commandLine);
+  if (tokens.length === 0) {
+    return false;
+  }
+  const { name, argStart } = resolveCommandTarget(tokens);
+  if (name !== 'agy') {
+    return false;
+  }
+  if (argStart < tokens.length && tokens[argStart] === 'acp') {
+    return true;
+  }
+
+  for (let i = argStart; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === '--') {
+      break;
+    }
+    const eqIdx = token.indexOf('=');
+    const flagName = eqIdx > 0 ? token.slice(0, eqIdx) : token;
+
+    if (AGY_INTERACTIVE_FLAGS.has(flagName)) {
+      return false;
+    }
+    if (AGY_PRINT_MODE_FLAGS.has(flagName)) {
+      return true;
+    }
+    if (eqIdx < 0 && AGY_VALUE_FLAGS.has(flagName)) {
+      i += 1;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 在 POSIX 平台读取指定 PID 的父进程号与完整命令行，失败或 Windows 平台安全返回 null。
+ * @param {number} pid 目标进程号
+ * @returns {{ ppid: number, args: string } | null} 进程信息或 null
+ */
+function readPosixProcessInfo(pid) {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) {
+    return null;
+  }
+  try {
+    const raw = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 800,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const line = String(raw || '').split(/\r?\n/).find(
+      /**
+       * 查找首个非空 ps 输出行。
+       * @param {string} item 行文本
+       * @returns {boolean} 是否非空
+       */
+      (item) => item.trim().length > 0,
+    );
+    if (!line) {
+      return null;
+    }
+    const match = line.trim().match(/^(\d+)\s+([\s\S]+)$/);
+    if (!match) {
+      return null;
+    }
+    return {
+      ppid: Number(match[1]),
+      args: match[2].trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 沿当前 Stop Hook 的直接祖先进程链（仅穿透 shell 包装器与 language_server）检测是否由无头 agy -p 进程拉起。
+ * 遇到 node --test / npm 等非 Hook 包装进程时立即终止遍历，避免测试环境误判。
+ * @param {{ startPid?: number, maxDepth?: number, getProcessInfo?: (pid: number) => { ppid: number, args: string } | null }} [options={}] 检测选项
+ * @returns {boolean} 命中无头 agy CLI 祖先进程返回 true
+ */
+export function isHeadlessCliProcess(options = {}) {
+  const getProcessInfo = typeof options.getProcessInfo === 'function'
+    ? options.getProcessInfo
+    : readPosixProcessInfo;
+  const maxDepth = typeof options.maxDepth === 'number' && options.maxDepth > 0 ? options.maxDepth : 6;
+  let currentPid = Number.isInteger(options.startPid) ? options.startPid : process.ppid;
+  const visited = new Set();
+
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    if (!Number.isInteger(currentPid) || currentPid <= 1 || visited.has(currentPid)) {
+      return false;
+    }
+    visited.add(currentPid);
+    let info = null;
+    try {
+      info = getProcessInfo(currentPid);
+    } catch {
+      return false;
+    }
+    if (!info || typeof info.args !== 'string' || !info.args.trim()) {
+      return false;
+    }
+    const tokens = tokenizeCommandLine(info.args);
+    const { name } = resolveCommandTarget(tokens);
+    if (name === 'agy') {
+      return isHeadlessCliCommandArgs(info.args);
+    }
+    const isWrapper = ALLOWED_ANCESTOR_WRAPPERS.has(name) || name.startsWith('language_server');
+    if (!isWrapper) {
+      return false;
+    }
+    currentPid = Number(info.ppid || 0);
+  }
+  return false;
+}
+
+/**
+ * 检测 CLI Stop Hook 是否运行在另一条父 Agent 会话的嵌套工具壳中（如桌面端或终端内父 Agent 通过 run_command 拉起 agy CLI）。
+ * 在非用户终端下直接比对父子会话 UUID；若继承自用户终端应用（如 Orca/Ghostty/iTerm），则仅在同时携带 ANTIGRAVITY_AGENT=1 且父子 UUID 不同时判定，避免误伤人工终端或 tmux 会话。
+ * @param {string} conversationId 当前 CLI 会话 UUID
+ * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
+ * @param {{ tmuxPane?: string, sourceAppBundleId?: string }} [context={}] 终端与 tmux 来源上下文
+ * @returns {boolean} 判定为嵌套非交互子代理 CLI 时返回 true
+ */
+export function isNestedAgentCliEnv(conversationId, env = process.env, context = {}) {
+  if (!conversationId || !env || typeof env !== 'object') {
+    return false;
+  }
+  let currentCid;
+  try {
+    currentCid = validateConversationId(conversationId);
+  } catch {
+    return false;
+  }
+  const tmuxPane = String(context?.tmuxPane || '').trim();
+  if (tmuxPane) {
+    return false;
+  }
+  const sourceBundle = String(context?.sourceAppBundleId || '').trim().toLowerCase();
+  const isUserTerminalBundle = Boolean(sourceBundle) && sourceBundle !== 'com.google.antigravity';
+  if (isUserTerminalBundle && env?.ANTIGRAVITY_AGENT !== '1') {
+    return false;
+  }
+  for (const key of ['ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_ROOT_CONVERSATION_ID']) {
+    const raw = typeof env[key] === 'string' ? env[key].trim() : '';
+    if (!raw) {
+      continue;
+    }
+    try {
+      const parentCid = validateConversationId(raw);
+      if (parentCid !== currentCid) {
+        return true;
+      }
+    } catch {
+      // 忽略非 UUID 环境变量
+    }
+  }
+  return false;
+}
+
+/**
+ * 同步只读查询本地 conversation_summaries.db，判断目标会话是否为子代理或非顶层无头会话
+ * （parent_conversation_id / spawner_conversation_id 非空、nesting_depth > 0 或 non_top_level != 0）。
+ * 专为 Stop Hook 毫秒级拦截设计，兼容旧版无新列的 schema；数据库不存在、被锁或 Node 不支持 sqlite 时安全回退为 false（交由后台 Worker 兜底复核）。
  * @param {string} conversationId 会话 UUID
  * @param {string} appDataDir Antigravity 数据目录路径
- * @returns {boolean} 确认为子代理会话返回 true，否则返回 false
+ * @returns {boolean} 确认为子代理或非顶层会话返回 true，否则返回 false
  */
 export function isSubagentConversationSync(conversationId, appDataDir) {
   if (!appDataDir) {
@@ -154,13 +497,21 @@ export function isSubagentConversationSync(conversationId, appDataDir) {
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const row = db
-      .prepare('SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
-      .get(cid);
-    if (!row) {
-      return false;
+    let row = null;
+    try {
+      row = db
+        .prepare(
+          'SELECT parent_conversation_id, nesting_depth, non_top_level, spawner_conversation_id '
+          + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+        )
+        .get(cid);
+    } catch {
+      // 兼容旧版缺少 non_top_level / spawner_conversation_id 列的摘要库
+      row = db
+        .prepare('SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1')
+        .get(cid);
     }
-    return Boolean(row.parent_conversation_id) || Number(row.nesting_depth || 0) > 0;
+    return isNonTopLevelSummaryRow(row);
   } catch {
     return false;
   } finally {

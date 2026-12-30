@@ -166,6 +166,11 @@ final class FlippedDocumentView: NSView {
 
 /// 轻量透明滚动容器：滚动条平时隐藏，仅在内容可滚动且鼠标移入或滚动时淡入，离开/静止后自动隐藏
 final class HoverScrollView: NSScrollView {
+    /// 纵向滚动偏移变化回调（供调用方在界面重建后恢复滚动位置）
+    var onScrollOffsetChanged: ((CGFloat) -> Void)?
+    /// 是否锁定横向滚动（用于竖向会话列表，强制文档宽度贴合可视区并忽略横向滚轮偏移）
+    var locksHorizontalScroll: Bool = false
+
     private var hoverTrackingArea: NSTrackingArea?
     private var isPointerInside: Bool = false
     private var isRecentlyScrolling: Bool = false
@@ -222,18 +227,38 @@ final class HoverScrollView: NSScrollView {
         hoverTrackingArea = area
     }
 
-    /// 布局或滚动内容变化后同步滚动条可见态，避免 AppKit 内部策略在未悬停时常驻显示
+    /// 布局或滚动内容变化后同步滚动条可见态，并在锁定横向滚动时强制文档宽度对齐可视区
     override func layout() {
         super.layout()
+        enforceHorizontalLockIfNeeded()
         syncScrollerVisibility(animated: false)
     }
 
-    /// 滚动裁剪视图刷新时维持当前显隐策略
+    /// 滚动裁剪视图刷新时维持当前显隐策略、锁住横向原点为 0，并上报当前纵向偏移量
     /// - Parameter clipView: 内部裁剪视图
     override func reflectScrolledClipView(_ clipView: NSClipView) {
+        if locksHorizontalScroll && abs(clipView.bounds.origin.x) > 0.01 {
+            clipView.scroll(to: NSPoint(x: 0, y: max(0, clipView.bounds.origin.y)))
+        }
         super.reflectScrolledClipView(clipView)
         if !canScrollVertically || (!isPointerInside && !isRecentlyScrolling) {
             verticalScroller?.alphaValue = 0.0
+        }
+        onScrollOffsetChanged?(max(0, clipView.bounds.origin.y))
+    }
+
+    /// 锁定横向滚动时强制让 documentView 宽度贴合 clipView 并归零横向偏移
+    private func enforceHorizontalLockIfNeeded() {
+        guard locksHorizontalScroll else { return }
+        let targetWidth = contentView.bounds.width
+        if targetWidth > 1, let doc = documentView, abs(doc.frame.size.width - targetWidth) > 0.5 {
+            var nextFrame = doc.frame
+            nextFrame.origin.x = 0
+            nextFrame.size.width = targetWidth
+            doc.frame = nextFrame
+        }
+        if abs(contentView.bounds.origin.x) > 0.01 {
+            contentView.scroll(to: NSPoint(x: 0, y: max(0, contentView.bounds.origin.y)))
         }
     }
 
@@ -249,9 +274,22 @@ final class HoverScrollView: NSScrollView {
         syncScrollerVisibility(animated: true)
     }
 
-    /// 滚轮滚动期间保持滚动条可见，静止 0.8s 且未悬停时自动淡出
+    /// 滚轮滚动期间保持滚动条可见，静止 0.8s 且未悬停时自动淡出；锁横向时忽略纯横向手势
     override func scrollWheel(with event: NSEvent) {
+        if locksHorizontalScroll {
+            let absX = abs(event.scrollingDeltaX)
+            let absY = abs(event.scrollingDeltaY)
+            if absX > 0.1 && absY < 0.1 {
+                return
+            }
+            if absX > absY && absY < 0.5 {
+                return
+            }
+        }
         super.scrollWheel(with: event)
+        if locksHorizontalScroll && abs(contentView.bounds.origin.x) > 0.01 {
+            contentView.scroll(to: NSPoint(x: 0, y: max(0, contentView.bounds.origin.y)))
+        }
         guard canScrollVertically else { return }
         isRecentlyScrolling = true
         syncScrollerVisibility(animated: true)
@@ -394,6 +432,10 @@ final class DraggableHeaderView: NSView {
     var hoverTooltipText: String? = nil
     /// 可选悬停提示顶部内缩计算回调（扣除画布顶部透明留白，随缩放实时计算）
     var tooltipTopInsetProvider: (() -> CGFloat)? = nil
+    /// 是否为悬停提示文字启用快速逐字打字机特效（用于桌宠头顶气泡）
+    var enableTooltipTypewriter: Bool = false
+    /// 可选悬停打字机方块光标颜色提供回调（按气泡有效外观返回对应桌宠主题色）
+    var tooltipCursorColorProvider: ((NSAppearance?) -> NSColor)? = nil
     /// 是否在悬停时轻亮背景（用于最小化图标）
     var enableHoverHighlight: Bool = false
     /// 是否拦截内部非按钮子视图的命中测试，使文本/圆点/进度条区域均可直接拖拽整窗
@@ -419,7 +461,7 @@ final class DraggableHeaderView: NSView {
             guard interceptNonButtonHits else { return hit }
             var cursor: NSView? = hit
             while let current = cursor, current !== self {
-                if current is NSButton {
+                if current is NSButton || current is ClickableBannerView {
                     return current
                 }
                 cursor = current.superview
@@ -476,7 +518,13 @@ final class DraggableHeaderView: NSView {
         updateHoverHighlight()
         if let tip = hoverTooltipText, !tip.isEmpty {
             let inset = tooltipTopInsetProvider?() ?? 0
-            FloatingTooltipPresenter.shared.scheduleShow(text: tip, anchor: self, topInset: inset)
+            FloatingTooltipPresenter.shared.scheduleShow(
+                text: tip,
+                anchor: self,
+                topInset: inset,
+                typewriter: enableTooltipTypewriter,
+                cursorColorProvider: tooltipCursorColorProvider
+            )
         }
     }
 
@@ -547,6 +595,8 @@ final class ClickableBannerView: NSView {
     var onClick: (() -> Void)?
     /// 悬停提示文案
     var hoverTooltipText: String = ""
+    /// 悬停提示气泡最大宽度（pt）；传入后自动折行展示完整长文本
+    var hoverTooltipMaxWidth: CGFloat? = nil
     /// 鼠标悬停状态变化回调（不受 isInteractive 限制，用于控制行内操作按钮显隐）
     var onHoverChanged: ((Bool) -> Void)?
     /// 未悬停时的默认底色（如选中标题行的柔和强调背景）；为 nil 时保持透明
@@ -634,14 +684,19 @@ final class ClickableBannerView: NSView {
         tracking = area
     }
 
-    /// 鼠标移入时触发悬停回调，并在允许交互时轻亮底色、调度提示文案
+    /// 鼠标移入时触发悬停回调：允许交互时轻亮底色；只要提示文案非空即调度展示（覆盖无来源终端的不可点击会话行）
     override func mouseEntered(with event: NSEvent) {
         onHoverChanged?(true)
-        guard isInteractive else { return }
-        isHovered = true
-        updateHoverBackground()
+        if isInteractive {
+            isHovered = true
+            updateHoverBackground()
+        }
         if !hoverTooltipText.isEmpty {
-            FloatingTooltipPresenter.shared.scheduleShow(text: hoverTooltipText, anchor: self)
+            FloatingTooltipPresenter.shared.scheduleShow(
+                text: hoverTooltipText,
+                anchor: self,
+                maxWidth: hoverTooltipMaxWidth
+            )
         }
     }
 

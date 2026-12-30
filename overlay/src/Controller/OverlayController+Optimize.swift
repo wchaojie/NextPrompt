@@ -27,6 +27,7 @@ extension OverlayController {
             cancelActiveOptimizeProcess()
             stopOptimizeAutoExitMonitor()
             optimizeDidFillInput = false
+            activeOptimizeInputElement = nil
         }
         showingOptimize = active
         hotkeyManager?.setOptimizeViewActive(active)
@@ -46,10 +47,15 @@ extension OverlayController {
                 self?.stopOptimizeAutoExitMonitor()
                 return
             }
-            // 仅在优化结果就绪后且来自桌面端/IDE 真实输入框时检测是否因发送而被清空（CLI 终端不轮询）
+            // 仅在优化结果就绪后且来自 Antigravity 桌面端/IDE 真实全量输入框时检测是否因发送而被清空（选区、第三方通用框与 CLI 不轮询）
             guard self.optimizeState.phase == .ready,
+                  self.optimizeState.isAntigravityTarget,
+                  !self.optimizeState.isSelectionOptimize,
                   self.optimizeState.targetClient != .cli,
                   self.optimizeState.readSource != .selectedText,
+                  self.optimizeState.readSource != .richSelection,
+                  self.optimizeState.readSource != .genericInputBox,
+                  self.optimizeState.readSource != .opaqueInputBox,
                   self.optimizeState.readSource != .terminalSelection,
                   self.optimizeState.readSource != .tmuxInput,
                   let pid = self.optimizeState.targetAppPid else {
@@ -145,46 +151,105 @@ extension OverlayController {
         }
 
         guard let targetPid = target.pid else {
-            showToast(L("overlay.toast.optimizeEmpty"), showPermissionAction: false)
+            showToast(L("overlay.toast.optimizeNoInput"), showPermissionAction: false)
             return
         }
 
         let delay: TimeInterval = target.switchedFromOtherApp ? 0.16 : 0.02
         let targetClient = target.client
-        let allowClipboardFallback = target.isAntigravityTarget
-        let strictChatOnly = target.isAntigravityTarget && targetClient == .ide
+        let isAntigravityTarget = target.isAntigravityTarget
+        let strictChatOnly = isAntigravityTarget && targetClient == .ide
+
+        /// 统一处理 Antigravity 与第三方通用文本输入框的读取结果并进入优化视图
+        let handleReadResult: (InputInjector.PromptReadResult) -> Void = { [weak self] result in
+            guard let self = self else { return }
+            guard result.accessibilityGranted else {
+                self.lastAccessibilityTrusted = false
+                self.showToast(L("overlay.toast.optimizeNeedAuth"), showPermissionAction: true)
+                return
+            }
+            switch result.failureReason {
+            case .excludedControl:
+                self.showToast(L("overlay.toast.optimizeUnsupportedInput"), showPermissionAction: false)
+                return
+            case .noFocusedInput:
+                self.showToast(L("overlay.toast.optimizeNoInput"), showPermissionAction: false)
+                return
+            case .noPermission:
+                self.lastAccessibilityTrusted = false
+                self.showToast(L("overlay.toast.optimizeNeedAuth"), showPermissionAction: true)
+                return
+            case .emptyText, .none:
+                break
+            }
+            let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                self.showToast(L("overlay.toast.optimizeEmpty"), showPermissionAction: false)
+                return
+            }
+            if let snap = result.richSnapshot, !snap.hasEditableText {
+                self.showToast(L("overlay.toast.optimizeRichNoText"), showPermissionAction: false)
+                return
+            }
+            // 仅 Antigravity APP / IDE 注入会话上下文，第三方通用输入框自动隔离上下文仅做纯文本润色
+            let contextMeta: (conversationId: String?, cwd: String?) = isAntigravityTarget
+                ? self.resolveOptimizeConversationMeta(for: targetClient)
+                : (nil, nil)
+            let isSelectionMode = result.source.isSelection
+            let preferUndo = (result.source == .richSelection || result.isRichTextContainer || result.selectionRange == nil)
+            // 保留局部纯文本选区原始前导与尾随空白，替换写回时避免吞掉相邻分隔空格
+            var leadingWs = ""
+            var trailingWs = ""
+            if isSelectionMode && result.source != .richSelection {
+                if let firstNonWs = result.text.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    leadingWs = String(result.text[..<firstNonWs])
+                }
+                if let lastNonWs = result.text.lastIndex(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    let afterLast = result.text.index(after: lastNonWs)
+                    trailingWs = String(result.text[afterLast...])
+                }
+            }
+            self.activeOptimizeInputElement = result.targetElement
+            self.enterOptimizeViewAndStartWorker(
+                draft: trimmed,
+                readSource: result.source,
+                targetClient: targetClient,
+                isAntigravityTarget: isAntigravityTarget,
+                isSelectionOptimize: isSelectionMode,
+                selectionContextBefore: result.selectionContextBefore,
+                selectionContextAfter: result.selectionContextAfter,
+                selectionLeadingWhitespace: leadingWs,
+                selectionTrailingWhitespace: trailingWs,
+                selectionReplaceLocation: result.selectionRange?.location,
+                selectionLastAppliedLength: (result.text as NSString).length,
+                preferUndoForSelectionReplace: preferUndo,
+                targetAppPid: targetPid,
+                targetAppBundleId: target.bundleId,
+                targetAppName: target.appName,
+                tmuxPane: nil,
+                tmuxSocket: nil,
+                tmuxLineCount: 1,
+                richSnapshot: result.richSnapshot,
+                conversationId: contextMeta.conversationId,
+                cwd: contextMeta.cwd
+            )
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self else { return }
-            InputInjector.readCurrentPrompt(
-                pid: targetPid,
-                allowClipboardFallback: allowClipboardFallback,
-                strictChatOnly: strictChatOnly
-            ) { [weak self] result in
-                guard let self = self else { return }
-                guard result.accessibilityGranted else {
-                    self.lastAccessibilityTrusted = false
-                    self.showToast(L("overlay.toast.optimizeNeedAuth"), showPermissionAction: true)
-                    return
-                }
-                let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    self.showToast(L("overlay.toast.optimizeEmpty"), showPermissionAction: false)
-                    return
-                }
-                let contextMeta = self.resolveOptimizeConversationMeta(for: targetClient)
-                self.enterOptimizeViewAndStartWorker(
-                    draft: trimmed,
-                    readSource: result.source,
-                    targetClient: targetClient,
-                    targetAppPid: targetPid,
-                    targetAppBundleId: target.bundleId,
-                    targetAppName: target.appName,
-                    tmuxPane: nil,
-                    tmuxSocket: nil,
-                    tmuxLineCount: 1,
-                    conversationId: contextMeta.conversationId,
-                    cwd: contextMeta.cwd
+            guard self != nil else { return }
+            if isAntigravityTarget {
+                InputInjector.readCurrentPrompt(
+                    pid: targetPid,
+                    allowClipboardFallback: true,
+                    strictChatOnly: strictChatOnly,
+                    completion: handleReadResult
+                )
+            } else {
+                InputInjector.readFromFocusedGenericInput(
+                    pid: targetPid,
+                    bundleId: target.bundleId,
+                    allowClipboardFallback: true,
+                    completion: handleReadResult
                 )
             }
         }
@@ -195,24 +260,42 @@ extension OverlayController {
     ///   - draft: 已去首尾空白的原始提示词草稿
     ///   - readSource: 读取来源渠道
     ///   - targetClient: 目标客户端类型（APP / IDE / CLI）
+    ///   - isAntigravityTarget: 是否来自 Antigravity APP / IDE
+    ///   - isSelectionOptimize: 是否为局部选区优化模式
+    ///   - selectionContextBefore: 同框选区前文只读参考
+    ///   - selectionContextAfter: 同框选区后文只读参考
+    ///   - selectionReplaceLocation: 原生 AX 选区起始 UTF-16 偏移
+    ///   - selectionLastAppliedLength: 当前选区内容 UTF-16 长度
+    ///   - preferUndoForSelectionReplace: 富文本/含芯片选区是否优先走 ⌘Z 撤销策略
     ///   - targetAppPid: 来源应用进程 ID
-    ///   - targetAppBundleId: 来源应用 Bundle ID（CLI 终端兜底定位用）
+    ///   - targetAppBundleId: 来源应用 Bundle ID
     ///   - targetAppName: 来源应用展示名
     ///   - tmuxPane: 关联的 tmux pane ID（仅 tmux 通道有效）
     ///   - tmuxSocket: 关联的 tmux socket 路径
     ///   - tmuxLineCount: tmux 原输入草稿逻辑行数（用于回填清空）
+    ///   - richSnapshot: 可选 Lexical 富文本快照
     ///   - conversationId: 上下文会话 ID
     ///   - cwd: 上下文工作区目录
     private func enterOptimizeViewAndStartWorker(
         draft: String,
         readSource: InputInjector.PromptReadSource,
         targetClient: ClientFilterTab,
+        isAntigravityTarget: Bool = true,
+        isSelectionOptimize: Bool = false,
+        selectionContextBefore: String? = nil,
+        selectionContextAfter: String? = nil,
+        selectionLeadingWhitespace: String = "",
+        selectionTrailingWhitespace: String = "",
+        selectionReplaceLocation: Int? = nil,
+        selectionLastAppliedLength: Int = 0,
+        preferUndoForSelectionReplace: Bool = false,
         targetAppPid: pid_t?,
         targetAppBundleId: String?,
         targetAppName: String?,
         tmuxPane: String?,
         tmuxSocket: String?,
         tmuxLineCount: Int,
+        richSnapshot: LexicalRichSnapshot? = nil,
         conversationId: String?,
         cwd: String?
     ) {
@@ -239,23 +322,35 @@ extension OverlayController {
             saveWindowState()
         }
 
+        let effectiveAllowContext = (isAntigravityTarget || targetClient == .cli) && optimizeWithContext
         optimizeState = PromptOptimizeState(
             phase: .loading,
             originalText: draft,
             readSource: readSource,
             targetClient: targetClient,
+            isAntigravityTarget: isAntigravityTarget,
+            isSelectionOptimize: isSelectionOptimize,
+            selectionContextBefore: selectionContextBefore,
+            selectionContextAfter: selectionContextAfter,
+            selectionLeadingWhitespace: selectionLeadingWhitespace,
+            selectionTrailingWhitespace: selectionTrailingWhitespace,
+            selectionReplaceLocation: selectionReplaceLocation,
+            selectionLastAppliedLength: max(0, selectionLastAppliedLength),
+            selectionHasAppliedOnce: false,
+            preferUndoForSelectionReplace: preferUndoForSelectionReplace,
             targetAppPid: targetAppPid,
             targetAppBundleId: targetAppBundleId,
             targetAppName: targetAppName,
             tmuxPane: tmuxPane,
             tmuxSocket: tmuxSocket,
             tmuxLineCount: max(1, tmuxLineCount),
-            conversationId: conversationId,
-            cwd: cwd,
+            richSnapshot: richSnapshot,
+            conversationId: effectiveAllowContext ? conversationId : nil,
+            cwd: effectiveAllowContext ? cwd : nil,
             options: [],
             usedOptionIds: [],
             errorMessage: nil,
-            usedContext: optimizeWithContext && (conversationId != nil || cwd != nil),
+            usedContext: effectiveAllowContext && (conversationId != nil || cwd != nil),
             modelUsed: effectiveOptimizeModel
         )
         setShowingOptimize(true)
@@ -299,6 +394,8 @@ extension OverlayController {
                         draft: text,
                         readSource: .tmuxInput,
                         targetClient: .cli,
+                        isAntigravityTarget: false,
+                        isSelectionOptimize: false,
                         targetAppPid: target.pid,
                         targetAppBundleId: target.bundleId,
                         targetAppName: target.appName,
@@ -344,6 +441,9 @@ extension OverlayController {
                         draft: trimmed,
                         readSource: .terminalSelection,
                         targetClient: .cli,
+                        isAntigravityTarget: false,
+                        isSelectionOptimize: true,
+                        preferUndoForSelectionReplace: true,
                         targetAppPid: targetPid,
                         targetAppBundleId: target.bundleId,
                         targetAppName: target.appName,
@@ -371,15 +471,18 @@ extension OverlayController {
         let appName: String?
     }
 
-    /// 结合当前前台应用与活跃 Tab 确定读取/回填的目标应用（前台在终端时原地处理 CLI，不再强切桌面端）
-    /// - Returns: 目标应用的进程 ID、客户端类型与终端标记
+    /// 结合当前前台应用确定读取/回填的目标应用：
+    /// 前台为 Antigravity APP / IDE、终端或任意第三方应用时一律原地处理，不再强行抢切回 Antigravity；
+    /// 仅当前台焦点就在悬浮窗自身时，才按当前激活 Tab 回退至对应的 CLI / IDE / APP。
+    /// - Returns: 目标应用的进程 ID、客户端类型与终端/宿主标记
     private func resolveOptimizeTargetApplication() -> OptimizeTargetApplication {
         let front = NSWorkspace.shared.frontmostApplication
         let desktopApp = findRunningAntigravityApp()
         let ideApp = findRunningAntigravityIdeApp()
+        let selfPid = ProcessInfo.processInfo.processIdentifier
 
-        // 1. 当前前台已经是 Antigravity APP、IDE 或已知/已追踪终端时，直接原地处理不抢焦点
-        if let frontApp = front {
+        // 1. 前台不是悬浮窗自身时，一律原地处理当前前台应用（Antigravity APP/IDE、CLI 终端或任意第三方应用）
+        if let frontApp = front, frontApp.processIdentifier != selfPid {
             if let desk = desktopApp, desk.processIdentifier == frontApp.processIdentifier {
                 return OptimizeTargetApplication(
                     pid: desk.processIdentifier,
@@ -413,9 +516,19 @@ extension OverlayController {
                     appName: frontApp.localizedName
                 )
             }
+            // 任意第三方应用：原地读取其当前聚焦的合法文本输入框（不抢切回 Antigravity，且不继承 .cli 页签避免误走终端分支）
+            return OptimizeTargetApplication(
+                pid: frontApp.processIdentifier,
+                client: .app,
+                isAntigravityTarget: false,
+                isTerminalTarget: false,
+                switchedFromOtherApp: false,
+                bundleId: frontApp.bundleIdentifier,
+                appName: frontApp.localizedName
+            )
         }
 
-        // 2. 当前处于 CLI Tab 且存在已记录来源终端或 CLI 会话时，优先按 CLI 终端处理（支持 tmux 无焦点直读）
+        // 2. 前台焦点在悬浮窗自身时，按当前激活 Tab 聚焦对应 CLI / IDE / APP
         if enableCli && activeClientTab == .cli {
             let cliMeta = resolveCliOptimizeMeta(forTerminalBundleId: nil)
             if let termApp = findRunningTerminalApp(bundleId: cliMeta.sourceAppBundleId, appName: cliMeta.sourceAppName) {
@@ -442,7 +555,6 @@ extension OverlayController {
             }
         }
 
-        // 3. 非 Antigravity 在前台时，优先按当前激活 Tab 聚焦对应的 Antigravity IDE 或桌面端
         if activeClientTab == .ide, ideApp != nil {
             let focusRes = focusAntigravityIde(preferredCwd: currentThread?.cwd)
             if focusRes.activated, let ide = ideApp {
@@ -486,18 +598,6 @@ extension OverlayController {
             }
         }
 
-        // 4. 均未运行时仅尝试读取当前前台应用的选中文本（不做剪贴板全选兜底）
-        if let frontApp = front, frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            return OptimizeTargetApplication(
-                pid: frontApp.processIdentifier,
-                client: activeClientTab,
-                isAntigravityTarget: false,
-                isTerminalTarget: false,
-                switchedFromOtherApp: false,
-                bundleId: frontApp.bundleIdentifier,
-                appName: frontApp.localizedName
-            )
-        }
         return OptimizeTargetApplication(
             pid: nil,
             client: activeClientTab,
@@ -737,7 +837,8 @@ extension OverlayController {
         }
 
         var args = [cliScript.path, "optimize", "--data-dir", dataDir.path]
-        if optimizeWithContext {
+        let allowContext = (stateSnapshot.isAntigravityTarget || stateSnapshot.targetClient == .cli) && optimizeWithContext
+        if allowContext {
             if let cid = stateSnapshot.conversationId, !cid.isEmpty {
                 args.append(contentsOf: ["--conversation", cid])
             }
@@ -750,6 +851,12 @@ extension OverlayController {
         let trimmedOptModel = optimizeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedOptModel.isEmpty {
             args.append(contentsOf: ["--model", trimmedOptModel])
+        }
+        if let chipsJson = stateSnapshot.richSnapshot?.chipsJsonString() {
+            args.append(contentsOf: ["--chips-json", chipsJson])
+        }
+        if let selCtxJson = stateSnapshot.selectionContextJsonString() {
+            args.append(contentsOf: ["--selection-context-json", selCtxJson])
         }
 
         let proc = Process()
@@ -849,7 +956,8 @@ extension OverlayController {
         optimizeState.usedOptionIds = []
         optimizeState.errorMessage = nil
         optimizeState.modelUsed = effectiveOptimizeModel
-        optimizeState.usedContext = optimizeWithContext && (optimizeState.conversationId != nil || optimizeState.cwd != nil)
+        let allowContext = (optimizeState.isAntigravityTarget || optimizeState.targetClient == .cli) && optimizeWithContext
+        optimizeState.usedContext = allowContext && (optimizeState.conversationId != nil || optimizeState.cwd != nil)
         lastDataSignature = ""
         rebuildUI()
         startOptimizeWorker(stateSnapshot: optimizeState)
@@ -869,60 +977,74 @@ extension OverlayController {
             text: original,
             autoSend: false,
             successToast: restoreToast,
-            exitAfterSuccess: false
+            exitAfterSuccess: false,
+            isRestoreOriginal: true
         )
     }
 
     /// 将选中的某档优化结果回填到原输入框或选区：
-    /// 仅「填入」停留在优化视图便于换档或还原原文；「填入并发送」成功后自动切回建议视图
+    /// 无论「填入」还是「填入并发送」，成功后均返回之前的页面；「填入并发送」仅在允许自动发送的场景生效
     /// - Parameters:
     ///   - item: 被选中的优化条目
     ///   - autoSend: 是否在粘贴后自动发送回车
     func performApplyOptimizedPrompt(_ item: SuggestionItem, autoSend: Bool) {
         let trimmed = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let effectiveAutoSend = autoSend && optimizeState.allowAutoSend
         optimizeState.usedOptionIds.insert(item.id)
         let toastText: String
         if optimizeState.readSource == .tmuxInput, let pane = optimizeState.tmuxPane, !pane.isEmpty {
-            toastText = autoSend
+            toastText = effectiveAutoSend
                 ? L("overlay.toast.optimizeTmuxSent", ["pane": pane])
                 : L("overlay.toast.optimizeTmuxFilled", ["pane": pane])
-        } else if optimizeState.readSource == .selectedText || optimizeState.readSource == .terminalSelection {
-            toastText = autoSend
+        } else if optimizeState.isSelectionOptimize {
+            toastText = effectiveAutoSend
                 ? L("overlay.toast.optimizeSelectionSent")
                 : L("overlay.toast.optimizeSelectionFilled")
         } else {
-            toastText = autoSend
+            toastText = effectiveAutoSend
                 ? L("overlay.toast.filledAndSent")
                 : L("overlay.toast.filled")
         }
         writeTextToOptimizeTarget(
             text: trimmed,
-            autoSend: autoSend,
+            autoSend: effectiveAutoSend,
             successToast: toastText,
-            exitAfterSuccess: autoSend
+            exitAfterSuccess: true,
+            isRestoreOriginal: false
         )
     }
 
-    /// 仅复制某档优化结果到剪贴板并标记为已使用
+    /// 仅复制某档优化结果到剪贴板，标记为已使用并返回之前的页面（富文本模式同时写入原生 Lexical 载荷与可读纯文本）
     /// - Parameter item: 目标优化条目
     func performCopyOptimizedPrompt(_ item: SuggestionItem) {
         optimizeState.usedOptionIds.insert(item.id)
-        InputInjector.copyToPasteboard(item.prompt)
-        showToast(L("overlay.toast.copied"), targetItemId: item.id, showPermissionAction: false)
+        if let snap = optimizeState.richSnapshot {
+            if let payload = snap.buildPasteboardPayload(fromOptimizedText: item.prompt) {
+                InputInjector.copyRichToPasteboard(payload)
+            } else {
+                InputInjector.copyToPasteboard(snap.expandDisplayText(item.prompt))
+            }
+        } else {
+            InputInjector.copyToPasteboard(item.prompt)
+        }
+        handleExitOptimizeView()
+        showToast(L("overlay.toast.copied"), showPermissionAction: false)
     }
 
-    /// 将指定文本安全写回发起优化时的目标应用输入框（支持 tmux 安全清空替换、终端安全粘贴与桌面端/IDE 聚焦覆盖）
+    /// 将指定文本安全写回发起优化时的目标应用输入框（支持 tmux、局部选区连续换档/还原、第三方通用文本框与 Antigravity 全量框）
     /// - Parameters:
     ///   - text: 待写入的文本
     ///   - autoSend: 是否在写入后自动按回车发送
     ///   - successToast: 成功后的轻提示文案
     ///   - exitAfterSuccess: 成功后是否退出优化视图切回「下一步建议」
+    ///   - isRestoreOriginal: 本次操作是否为「还原原文」
     private func writeTextToOptimizeTarget(
         text: String,
         autoSend: Bool,
         successToast: String,
-        exitAfterSuccess: Bool
+        exitAfterSuccess: Bool,
+        isRestoreOriginal: Bool = false
     ) {
         // 1. tmux 输入行通道：经由 Node `tmux-replace` 先校验前台白名单与清空原输入行，再以 Bracketed Paste 安全填入
         if optimizeState.readSource == .tmuxInput,
@@ -971,19 +1093,46 @@ extension OverlayController {
             return
         }
 
-        let isSelectionMode = (optimizeState.readSource == .selectedText || optimizeState.readSource == .terminalSelection)
+        let isSelectionMode = optimizeState.isSelectionOptimize
         let targetClient = optimizeState.targetClient
+        let isRichSource = (optimizeState.readSource == .richInputBox || optimizeState.readSource == .richSelection)
+        let richSnap = isRichSource ? optimizeState.richSnapshot : nil
+        var richPayload: RichPasteboardPayload? = nil
+        if let snap = richSnap {
+            guard let rebuilt = snap.buildPasteboardPayload(fromOptimizedText: text) else {
+                // 占位符不守恒或重建失败时严禁覆盖，降级仅复制可读纯文本以保护输入框中的 Skill / @引用
+                InputInjector.copyToPasteboard(snap.expandDisplayText(text))
+                showToast(L("overlay.toast.optimizeRichFallbackCopied"), showPermissionAction: false)
+                return
+            }
+            richPayload = rebuilt
+        }
 
-        /// 实际执行粘贴与收尾状态切换
-        let executePaste: () -> Void = { [weak self] in
+        /// 实际执行粘贴与收尾状态切换（clearBeforePaste 由调用场景决定）
+        let executePaste: (Bool) -> Void = { [weak self] clearBeforePaste in
             guard let self = self else { return }
-            let res = InputInjector.fillPrompt(
-                text,
-                autoSend: autoSend,
-                clearBeforePaste: !isSelectionMode && targetClient != .cli
-            )
+            let actualText = isSelectionMode ? self.optimizeState.wrappingSelectionWhitespace(text) : text
+            let res: InputInjector.FillResult
+            if let payload = richPayload {
+                res = InputInjector.fillRichPrompt(
+                    payload,
+                    autoSend: autoSend,
+                    clearBeforePaste: clearBeforePaste
+                )
+            } else {
+                res = InputInjector.fillPrompt(
+                    actualText,
+                    autoSend: autoSend,
+                    clearBeforePaste: clearBeforePaste,
+                    preserveEdgeWhitespace: isSelectionMode
+                )
+            }
             switch res {
             case .filled, .filledAndSent:
+                if isSelectionMode {
+                    self.optimizeState.selectionHasAppliedOnce = true
+                    self.optimizeState.selectionLastAppliedLength = (actualText as NSString).length
+                }
                 if exitAfterSuccess {
                     self.setShowingOptimize(false)
                     self.lastDataSignature = ""
@@ -1000,7 +1149,18 @@ extension OverlayController {
             }
         }
 
-        // 2. 非 tmux 终端 / 选区模式：仅激活来源应用后直接粘贴（严禁发送 Cmd+A 避免全选终端缓冲）
+        /// 将目标文本（富文本优先写原生载荷）复制到剪贴板作为安全降级
+        let copyAsFallback: () -> Void = {
+            if let payload = richPayload {
+                InputInjector.copyRichToPasteboard(payload)
+            } else if let snap = richSnap {
+                InputInjector.copyToPasteboard(snap.expandDisplayText(text))
+            } else {
+                InputInjector.copyToPasteboard(text)
+            }
+        }
+
+        // 2. 局部选区模式与非 tmux 终端：仅覆盖选区并支持连续换档及一键还原原文（绝不发 Cmd+A）
         if isSelectionMode || targetClient == .cli {
             let targetApp: NSRunningApplication?
             if let pid = optimizeState.targetAppPid,
@@ -1016,10 +1176,73 @@ extension OverlayController {
                 targetApp = nil
             }
             guard let app = targetApp else {
-                InputInjector.copyToPasteboard(text)
-                showToast(L("overlay.toast.optimizeTerminalCopied"), showPermissionAction: false)
+                copyAsFallback()
+                let fallbackMsg = (targetClient == .cli)
+                    ? L("overlay.toast.optimizeTerminalCopied")
+                    : L("overlay.toast.optimizeTargetLost")
+                showToast(fallbackMsg, showPermissionAction: false)
                 return
             }
+
+            /// 在目标应用处于前台后，根据首次替换 / AX 重选 / ⌘Z 撤销策略安全写回选区
+            let performSelectionWrite: () -> Void = { [weak self] in
+                guard let self = self else { return }
+                // 非选区终端（仅 targetClient == .cli 但非选区）保持直接粘贴
+                if !isSelectionMode {
+                    executePaste(false)
+                    return
+                }
+                // 首次替换：直接粘贴覆盖当前高亮选区
+                if !self.optimizeState.selectionHasAppliedOnce {
+                    if isRestoreOriginal {
+                        // 从未填入过时点还原原文，保持当前选区不变并轻提示
+                        self.showToast(successToast, showPermissionAction: false)
+                        return
+                    }
+                    executePaste(false)
+                    return
+                }
+                // 富文本/含芯片选区或终端选区点击「还原原文」：直接 ⌘Z 一步无损撤销回原文（芯片亦原样恢复）
+                if isRestoreOriginal && (self.optimizeState.preferUndoForSelectionReplace || self.optimizeState.readSource == .terminalSelection) {
+                    if InputInjector.performUndoKeystroke() {
+                        self.optimizeState.selectionHasAppliedOnce = false
+                        self.optimizeState.selectionLastAppliedLength = (self.optimizeState.originalText as NSString).length
+                        self.showToast(successToast, showPermissionAction: false)
+                    } else {
+                        copyAsFallback()
+                        self.showToast(L("overlay.toast.copiedNeedAuth"), showPermissionAction: true)
+                    }
+                    return
+                }
+                // 原生纯文本选区且支持 AX 范围重选：精准重选上次写入的片段后覆盖
+                if !self.optimizeState.preferUndoForSelectionReplace,
+                   let el = self.activeOptimizeInputElement,
+                   let loc = self.optimizeState.selectionReplaceLocation,
+                   self.optimizeState.selectionLastAppliedLength > 0,
+                   InputInjector.reselectRange(in: el, location: loc, length: self.optimizeState.selectionLastAppliedLength) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                        executePaste(false)
+                    }
+                    return
+                }
+                // 富文本或 AX 无法重选时的连续换档：先 ⌘Z 撤销上次粘贴，确认选区已恢复后再安全贴入新档
+                let readableOrig = self.optimizeState.richSnapshot?.readableOriginal
+                    ?? self.optimizeState.wrappingSelectionWhitespace(self.optimizeState.originalText)
+                InputInjector.performUndoThenReplaceSelection(
+                    element: self.activeOptimizeInputElement,
+                    originalPlainText: readableOrig,
+                    pasteAction: {
+                        executePaste(false)
+                    },
+                    fallbackCopyAction: { [weak self] in
+                        guard let self = self else { return }
+                        self.optimizeState.selectionHasAppliedOnce = false
+                        copyAsFallback()
+                        self.showToast(L("overlay.toast.copied"), showPermissionAction: false)
+                    }
+                )
+            }
+
             let switched = (NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier)
             if switched {
                 if #available(macOS 14.0, *) {
@@ -1027,22 +1250,84 @@ extension OverlayController {
                 } else {
                     app.activate(options: [.activateIgnoringOtherApps])
                 }
-            }
-            if switched {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: executePaste)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: performSelectionWrite)
             } else {
-                executePaste()
+                performSelectionWrite()
             }
             return
         }
 
-        // 输入框模式：聚焦对应的 Antigravity IDE 或桌面端并确认焦点落入真实输入框
+        // 3. 第三方通用文本输入框全量模式：
+        //    - 标准 AX 应用：激活原应用并验证原文本框仍可聚焦后再全量覆盖（失效则仅复制，严禁盲发 Cmd+A）；
+        //    - 无 AX 节点的白名单自绘应用（如微信 4.x，readSource == .opaqueInputBox）：确认目标应用处于前台后以无损剪贴板 ⌘A + ⌘V 覆盖。
+        if !optimizeState.isAntigravityTarget {
+            guard let pid = optimizeState.targetAppPid,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated else {
+                copyAsFallback()
+                showToast(L("overlay.toast.optimizeTargetLost"), showPermissionAction: false)
+                return
+            }
+
+            let isOpaqueClipboardMode = (optimizeState.readSource == .opaqueInputBox)
+
+            /// 确认原通用文本框仍存活并重新聚焦（或确认白名单自绘应用位于前台）后再执行全量覆盖粘贴
+            let focusGenericAndPaste: () -> Void = { [weak self] in
+                guard let self = self else { return }
+                if isOpaqueClipboardMode {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+                        copyAsFallback()
+                        self.showToast(L("overlay.toast.optimizeTargetLost"), showPermissionAction: false)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                        executePaste(true)
+                    }
+                    return
+                }
+                let targetEl: AXUIElement?
+                if let savedEl = self.activeOptimizeInputElement,
+                   InputInjector.axRectAttribute(savedEl) != nil {
+                    targetEl = savedEl
+                } else {
+                    let lookup = InputInjector.findFocusedGenericTextInput(
+                        pid: pid,
+                        bundleId: self.optimizeState.targetAppBundleId
+                    )
+                    targetEl = (lookup.status == .allowed) ? lookup.element : nil
+                }
+                guard let el = targetEl, InputInjector.focusElement(el) else {
+                    copyAsFallback()
+                    self.showToast(L("overlay.toast.optimizeTargetLost"), showPermissionAction: false)
+                    return
+                }
+                self.activeOptimizeInputElement = el
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    executePaste(true)
+                }
+            }
+
+            let switched = (NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier)
+            if switched {
+                if #available(macOS 14.0, *) {
+                    app.activate()
+                } else {
+                    app.activate(options: [.activateIgnoringOtherApps])
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: focusGenericAndPaste)
+            } else {
+                focusGenericAndPaste()
+            }
+            return
+        }
+
+        // 4. Antigravity 全量输入框模式：聚焦对应的 Antigravity IDE 或桌面端并确认焦点落入真实输入框
         let targetPid: pid_t
         let switchedFromOtherApp: Bool
         if targetClient == .ide {
             let focusRes = focusAntigravityIde(preferredCwd: optimizeState.cwd)
             guard focusRes.activated, let idePid = findRunningAntigravityIdeApp()?.processIdentifier else {
-                InputInjector.copyToPasteboard(text)
+                copyAsFallback()
                 showToast(L("overlay.toast.copiedIdeNotFound"), showPermissionAction: false)
                 return
             }
@@ -1051,7 +1336,7 @@ extension OverlayController {
         } else {
             let focusRes = focusAntigravityDesktop()
             guard focusRes.activated, let desktopPid = findRunningAntigravityApp()?.processIdentifier else {
-                InputInjector.copyToPasteboard(text)
+                copyAsFallback()
                 showToast(L("overlay.toast.copiedDesktopNotFound"), showPermissionAction: false)
                 return
             }
@@ -1063,11 +1348,13 @@ extension OverlayController {
         let focusAndPaste: () -> Void = { [weak self] in
             guard let self = self else { return }
             guard InputInjector.focusPromptInput(pid: targetPid, strictChatOnly: targetClient == .ide) else {
-                InputInjector.copyToPasteboard(text)
+                copyAsFallback()
                 self.showToast(L("overlay.toast.copiedInputNotFound"), showPermissionAction: false)
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: executePaste)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                executePaste(true)
+            }
         }
 
         if switchedFromOtherApp {
@@ -1152,7 +1439,18 @@ extension OverlayController {
             let cardGap = OverlayScale.s(6)
             var cardsHeight: CGFloat = 0
             for (idx, item) in options.enumerated() {
-                let metrics = optimizeCardMetrics(for: item, cardWidth: contentWidth, isHorizontal: false)
+                let sizedItem: SuggestionItem
+                if let snap = optimizeState.richSnapshot {
+                    sizedItem = SuggestionItem(
+                        id: item.id,
+                        tag: item.tag,
+                        prompt: snap.expandDisplayText(item.prompt),
+                        reason: item.reason
+                    )
+                } else {
+                    sizedItem = item
+                }
+                let metrics = optimizeCardMetrics(for: sizedItem, cardWidth: contentWidth, isHorizontal: false)
                 cardsHeight += metrics.height
                 if idx > 0 {
                     cardsHeight += cardGap
@@ -1241,6 +1539,12 @@ extension OverlayController {
         titleLabel.textColor = OverviewTheme.headerTitle()
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
+        let scopeBadge = PillBadgeView(
+            text: optimizeState.isSelectionOptimize ? L("overlay.optimize.scopeSelection") : L("overlay.optimize.scopeAll"),
+            tint: optimizeState.isSelectionOptimize ? NSColor.systemOrange : OverviewTheme.accent()
+        )
+        scopeBadge.setContentHuggingPriority(.required, for: .horizontal)
+
         let ctxBadge = PillBadgeView(
             text: optimizeState.usedContext ? L("overlay.optimize.contextOn") : L("overlay.optimize.contextOff"),
             tint: optimizeState.usedContext ? OverviewTheme.accent() : OverviewTheme.secondaryText()
@@ -1309,6 +1613,7 @@ extension OverlayController {
         headerRow.addArrangedSubview(backBtn)
         headerRow.addArrangedSubview(sparkleIcon)
         headerRow.addArrangedSubview(titleLabel)
+        headerRow.addArrangedSubview(scopeBadge)
         headerRow.addArrangedSubview(ctxBadge)
         if isHorizontal {
             // 横向模式下在顶栏中间直接展示单行原文摘要或即时 Toast，节省下方卡片空间
@@ -1404,7 +1709,8 @@ extension OverlayController {
             return row
         }
 
-        let singleLineDraft = optimizeState.originalText
+        let displayOriginal = optimizeState.richSnapshot?.readableOriginal ?? optimizeState.originalText
+        let singleLineDraft = displayOriginal
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1417,7 +1723,7 @@ extension OverlayController {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let hoverWrap = HoverTooltipContainerView(contentView: label)
-        hoverWrap.tooltipText = optimizeState.originalText
+        hoverWrap.tooltipText = displayOriginal
         return hoverWrap
     }
 
@@ -1504,7 +1810,10 @@ extension OverlayController {
     ///   - contentWidth: 内容区可用宽度
     private func buildOptimizeCardsBody(in container: NSView, isHorizontal: Bool, contentWidth: CGFloat) {
         let options = optimizeState.options
-        let accentColor = optimizeState.targetClient.activeColor
+        let accentColor = (optimizeState.isAntigravityTarget || optimizeState.targetClient == .cli)
+            ? optimizeState.targetClient.activeColor
+            : OverviewTheme.accent()
+        let allowSend = optimizeState.allowAutoSend
         let stack = NSStackView()
         stack.orientation = isHorizontal ? .horizontal : .vertical
         stack.alignment = isHorizontal ? .centerY : .leading
@@ -1518,24 +1827,37 @@ extension OverlayController {
             : contentWidth
 
         for (idx, item) in options.enumerated() {
-            let metrics = optimizeCardMetrics(for: item, cardWidth: cardWidth, isHorizontal: isHorizontal)
+            // 富文本模式下将卡片展示文本中的 [[CHIP_N]] 展开为可读标签（如 /grill-me、@index.html），动作回调仍传原始 item 以精确重建节点
+            let displayItem: SuggestionItem
+            if let snap = optimizeState.richSnapshot {
+                displayItem = SuggestionItem(
+                    id: item.id,
+                    tag: item.tag,
+                    prompt: snap.expandDisplayText(item.prompt),
+                    reason: item.reason
+                )
+            } else {
+                displayItem = item
+            }
+            let metrics = optimizeCardMetrics(for: displayItem, cardWidth: cardWidth, isHorizontal: isHorizontal)
             let card = SuggestionCardView(
                 index: idx,
-                item: item,
+                item: displayItem,
                 cardWidth: cardWidth,
                 cardHeight: metrics.height,
                 maxPromptLines: metrics.maxLines,
                 accentColor: accentColor,
                 showRecommendedBadge: false,
                 isUsed: optimizeState.usedOptionIds.contains(item.id),
-                onFill: { [weak self] selected in
-                    self?.performApplyOptimizedPrompt(selected, autoSend: false)
+                showSendButton: allowSend,
+                onFill: { [weak self] _ in
+                    self?.performApplyOptimizedPrompt(item, autoSend: false)
                 },
-                onSend: { [weak self] selected in
-                    self?.performApplyOptimizedPrompt(selected, autoSend: true)
+                onSend: { [weak self] _ in
+                    self?.performApplyOptimizedPrompt(item, autoSend: true)
                 },
-                onCopy: { [weak self] selected in
-                    self?.performCopyOptimizedPrompt(selected)
+                onCopy: { [weak self] _ in
+                    self?.performCopyOptimizedPrompt(item)
                 }
             )
             stack.addArrangedSubview(card)

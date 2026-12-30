@@ -1,6 +1,6 @@
 {
   "name": "next-prompt",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
   "scripts": {
     "build:ui": "node ui/build.mjs",
     "build:overlay": "node overlay/build.mjs",
-    "test": "AGY_NEXT_PROMPT_DISABLE_OVERLAY=1 node --test tests/*.test.mjs"
+    "test": "AGY_NEXT_PROMPT_DISABLE_OVERLAY=1 AGY_NEXT_PROMPT_DISABLE_WARMUP=1 node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",

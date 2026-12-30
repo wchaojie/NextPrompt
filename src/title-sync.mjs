@@ -25,6 +25,7 @@ import {
   decodeFileUriToPath,
   detectClientKind,
   extractProjectHint,
+  isNonTopLevelSummaryRow,
   isRpcSameClient,
   loadDatabaseSync,
   parsePbtxtTitle,
@@ -32,8 +33,8 @@ import {
   resolveTranscriptPath,
 } from './transcript.mjs';
 
-/** 与原 agy-title 完全一致的 8 个允许类别 emoji */
-export const ALLOWED_TITLE_EMOJI = Object.freeze(['🎬', '🧩', '🔎', '📝', '📅', '🎨', '⚙️', '💬']);
+/** 会话标题允许的 8 个类别 emoji（工具开发使用 🛠️，并兼容无 \uFE0F 变体符输出） */
+export const ALLOWED_TITLE_EMOJI = Object.freeze(['🎬', '🛠️', '🔎', '📝', '📅', '🎨', '⚙️', '💬']);
 
 /** 标题策略版本（与原 agy-title 保持兼容） */
 export const TITLE_POLICY_VERSION = 1;
@@ -324,6 +325,26 @@ export function normalizeTitleProjectPrefix(candidate, projectHint) {
 }
 
 /**
+ * 匹配允许的类别 emoji 前缀，兼容模型遗漏变体选择符（\uFE0F）的输出并归回规范形式。
+ * @param {string} trimmed 已去首尾空白的候选标题
+ * @returns {{ canonical: string, rawLength: number } | null} 命中返回规范 emoji 与原始前缀长度，否则返回 null
+ */
+function matchAllowedTitleEmojiPrefix(trimmed) {
+  for (const emoji of ALLOWED_TITLE_EMOJI) {
+    if (trimmed.startsWith(`${emoji} `)) {
+      return { canonical: emoji, rawLength: emoji.length };
+    }
+    if (emoji.includes('\uFE0F')) {
+      const bare = emoji.replaceAll('\uFE0F', '');
+      if (trimmed.startsWith(`${bare} `)) {
+        return { canonical: emoji, rawLength: bare.length };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * 严格校验模型输出的标题候选是否符合「emoji 对象｜目标」规范与安全边界。
  * @param {unknown} rawCandidate 模型返回的 title 对象
  * @param {string} currentTitle 当前已有标题
@@ -347,21 +368,18 @@ export function validateTitleCandidate(rawCandidate, currentTitle) {
   }
 
   const trimmed = title.trim();
-  if (trimmed !== title || trimmed.length < 4 || trimmed.length > 48) {
+  if (trimmed !== title || trimmed.length < 4) {
     return null;
   }
-  const matchedEmoji = ALLOWED_TITLE_EMOJI.find(
-    /**
-     * 检查标题是否以允许的类别 emoji 加空格开头。
-     * @param {string} e 允许的 emoji
-     * @returns {boolean} 是否匹配
-     */
-    (e) => trimmed.startsWith(`${e} `),
-  );
-  if (!matchedEmoji) {
+  const matchedPrefix = matchAllowedTitleEmojiPrefix(trimmed);
+  if (!matchedPrefix) {
     return null;
   }
-  const body = trimmed.slice(matchedEmoji.length + 1);
+  const body = trimmed.slice(matchedPrefix.rawLength + 1);
+  const normalizedTitle = `${matchedPrefix.canonical} ${body}`;
+  if (normalizedTitle.length > 48) {
+    return null;
+  }
   const parts = body.split('｜');
   if (parts.length !== 2 || body.includes('|')) {
     return null;
@@ -376,10 +394,10 @@ export function validateTitleCandidate(rawCandidate, currentTitle) {
   )) {
     return null;
   }
-  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+  if (/[\u0000-\u001F\u007F]/.test(normalizedTitle)) {
     return null;
   }
-  if (/[A-Za-z]:[\\/]|\\\\/.test(trimmed)) {
+  if (/[A-Za-z]:[\\/]|\\\\/.test(normalizedTitle)) {
     return null;
   }
   if (['\n', '\r', '`', 'https://', 'http://', '@', '/Users/', 'sk-'].some(
@@ -388,7 +406,7 @@ export function validateTitleCandidate(rawCandidate, currentTitle) {
      * @param {string} token 禁用片段
      * @returns {boolean} 是否命中
      */
-    (token) => trimmed.includes(token),
+    (token) => normalizedTitle.includes(token),
   )) {
     return null;
   }
@@ -399,7 +417,7 @@ export function validateTitleCandidate(rawCandidate, currentTitle) {
       return null;
     }
   }
-  return { action: 'rename', title: trimmed, reason };
+  return { action: 'rename', title: normalizedTitle, reason };
 }
 
 /**
@@ -696,7 +714,9 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
         }
         archived = Boolean(annotations.archived);
         projectId = typeof metadata.projectId === 'string' ? metadata.projectId : '';
-        isSubagent = Boolean(metadata.parentConversationId);
+        isSubagent = Boolean(metadata.parentConversationId)
+          || Boolean(metadata.spawnerConversationId)
+          || Boolean(metadata.nonTopLevel);
       }
     } catch {
       // RPC 不可用时继续读取本地文件兜底
@@ -732,12 +752,23 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
         let db = null;
         try {
           db = new DatabaseSync(dbPath, { readOnly: true });
-          const row = db
-            .prepare(
-              'SELECT title, workspace_uris, project_id, parent_conversation_id, nesting_depth '
-              + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
-            )
-            .get(cid);
+          let row = null;
+          try {
+            row = db
+              .prepare(
+                'SELECT title, workspace_uris, project_id, parent_conversation_id, nesting_depth, non_top_level, spawner_conversation_id '
+                + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+              )
+              .get(cid);
+          } catch {
+            // 兼容旧版缺少 non_top_level / spawner_conversation_id 列的摘要库
+            row = db
+              .prepare(
+                'SELECT title, workspace_uris, project_id, parent_conversation_id, nesting_depth '
+                + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
+              )
+              .get(cid);
+          }
           if (row) {
             if (!title && typeof row.title === 'string') {
               title = row.title.trim();
@@ -745,7 +776,7 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
             if (!projectId && typeof row.project_id === 'string') {
               projectId = row.project_id;
             }
-            if (row.parent_conversation_id || Number(row.nesting_depth || 0) > 0) {
+            if (isNonTopLevelSummaryRow(row)) {
               isSubagent = true;
             }
             if (typeof row.workspace_uris === 'string' && row.workspace_uris.trim()) {
@@ -792,7 +823,8 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
 }
 
 /**
- * 查询同项目下其他非子代理会话的已有标题集合（三源融合：同端 ListConversations RPC + SQLite + 本地 title_states/）。
+ * 查询同项目下其他非子代理会话的已有标题集合（纯本地读取：SQLite conversation_summaries.db + 本地 title_states/），
+ * 避免每次预测发起约 1 秒的 ListConversations RPC。
  * @param {string} appDataDir Antigravity 数据目录
  * @param {string} projectId 项目 ID
  * @param {string} excludeId 当前会话 UUID
@@ -801,48 +833,8 @@ export async function readConversationMetaForTitle(conversationId, appDataDir, e
  */
 export async function listExistingTitles(appDataDir, projectId, excludeId, options = {}) {
   const titles = new Set();
-  const env = options.env || process.env;
 
-  // 1. 同端 ListConversations RPC
-  const lsAddress = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
-  const csrfToken = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  const sameClientRpc = !appDataDir || isRpcSameClient(appDataDir, env);
-  if (lsAddress && csrfToken && sameClientRpc && typeof fetch === 'function') {
-    try {
-      const resp = await fetch(`http://${lsAddress}/product.v1.ConversationService/ListConversations`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': csrfToken,
-        },
-        body: JSON.stringify({ pageSize: 200 }),
-        signal: AbortSignal.timeout(2500),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        const items = Array.isArray(data?.conversations) ? data.conversations : [];
-        for (const item of items) {
-          const id = String(item?.conversationId || '');
-          const meta = item?.metadata || {};
-          const anno = item?.annotations || {};
-          if (!id || id === excludeId || meta.parentConversationId) {
-            continue;
-          }
-          if (projectId && meta.projectId && meta.projectId !== projectId) {
-            continue;
-          }
-          if (typeof anno.title === 'string' && anno.title.trim()) {
-            titles.add(anno.title.trim());
-          }
-        }
-      }
-    } catch {
-      // RPC 不可用时继续查本地 SQLite
-    }
-  }
-
-  // 2. SQLite conversation_summaries.db
+  // 1. SQLite conversation_summaries.db（本地毫秒级只读）
   const sqliteOk = typeof options.sqliteAvailable === 'boolean'
     ? options.sqliteAvailable
     : checkSqliteAvailability().ok;
@@ -853,19 +845,37 @@ export async function listExistingTitles(appDataDir, projectId, excludeId, optio
       let db = null;
       try {
         db = new DatabaseSync(dbPath, { readOnly: true });
-        const rows = projectId
-          ? db
-            .prepare(
-              'SELECT conversation_id, title FROM conversation_summaries '
-              + 'WHERE project_id = ? AND nesting_depth = 0 AND title != "" LIMIT 200',
-            )
-            .all(projectId)
-          : db
-            .prepare(
-              'SELECT conversation_id, title FROM conversation_summaries '
-              + 'WHERE nesting_depth = 0 AND title != "" ORDER BY last_modified_time DESC LIMIT 200',
-            )
-            .all();
+        let rows = [];
+        try {
+          rows = projectId
+            ? db
+              .prepare(
+                "SELECT conversation_id, title FROM conversation_summaries "
+                + "WHERE project_id = ? AND nesting_depth = 0 AND COALESCE(non_top_level, 0) = 0 AND title != '' LIMIT 200",
+              )
+              .all(projectId)
+            : db
+              .prepare(
+                "SELECT conversation_id, title FROM conversation_summaries "
+                + "WHERE nesting_depth = 0 AND COALESCE(non_top_level, 0) = 0 AND title != '' ORDER BY last_modified_time DESC LIMIT 200",
+              )
+              .all();
+        } catch {
+          // 兼容旧版不含 non_top_level 列的摘要库
+          rows = projectId
+            ? db
+              .prepare(
+                "SELECT conversation_id, title FROM conversation_summaries "
+                + "WHERE project_id = ? AND nesting_depth = 0 AND title != '' LIMIT 200",
+              )
+              .all(projectId)
+            : db
+              .prepare(
+                "SELECT conversation_id, title FROM conversation_summaries "
+                + "WHERE nesting_depth = 0 AND title != '' ORDER BY last_modified_time DESC LIMIT 200",
+              )
+              .all();
+        }
         for (const row of rows) {
           if (row.conversation_id !== excludeId && typeof row.title === 'string' && row.title.trim()) {
             titles.add(row.title.trim());

@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { build as esbuild } from 'esbuild';
+import { buildMcpBundle, buildMcpRelay } from './build-mcp.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -368,24 +368,7 @@ async function buildEmbeddedPluginBundle(resourcesDir) {
 
   // 单文件打包 MCP Server（消除对 node_modules 的运行时依赖）
   const mcpBundleOut = path.join(bundleDir, 'dist', 'mcp-server.mjs');
-  await esbuild({
-    entryPoints: [path.join(PLUGIN_PROJECT_ROOT, 'src', 'mcp-server.mjs')],
-    bundle: true,
-    format: 'esm',
-    platform: 'node',
-    target: 'node22',
-    minify: true,
-    sourcemap: false,
-    legalComments: 'none',
-    outfile: mcpBundleOut,
-    external: ['node:*'],
-    define: {
-      'globalThis.__NEXT_PROMPT_MCP_BUNDLE__': 'true',
-    },
-    banner: {
-      js: 'import { createRequire as __npCreateRequire } from "node:module"; const require = __npCreateRequire(import.meta.url);',
-    },
-  });
+  await buildMcpBundle(mcpBundleOut);
 
   // 复制静态清单、脚本、提示词、Skill 与已构建面板 HTML
   for (const relFile of ['plugin.json', 'hooks.json', path.join('assets', 'logo.png'), path.join('dist', 'panel.html')]) {
@@ -490,6 +473,7 @@ async function buildOverlayApp() {
 
   // 优先使用固定本地代码签名证书，使 designated requirement 绑定证书而非每次构建变化的 cdhash
   const { identity, isAdhoc } = resolveCodesignIdentity();
+  buildMcpRelay(path.join(resourcesDir, 'plugin-bundle', 'dist', 'mcp-relay'), identity);
   execFileSync(
     '/usr/bin/codesign',
     [

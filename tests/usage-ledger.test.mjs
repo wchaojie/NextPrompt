@@ -91,7 +91,7 @@ test('predictTitleOnly 默认模型不可识别时触发独立回退链，并在
       code: 0,
       stdout: JSON.stringify({
         status: 'SUCCESS',
-        response: JSON.stringify({ action: 'rename', title: '🧩 账本模块｜独立回退测试', reason: '测试回退' }),
+        response: JSON.stringify({ action: 'rename', title: '🛠️ 账本模块｜独立回退测试', reason: '测试回退' }),
         usage: { input_tokens: 300, output_tokens: 50, total_tokens: 350 },
       }),
       stderr: '',
@@ -112,7 +112,7 @@ test('predictTitleOnly 默认模型不可识别时触发独立回退链，并在
   assert.equal(triedModels[0], DEFAULT_TITLE_MODEL);
   assert.equal(triedModels[1], 'gemini-4-carbon-low');
   assert.equal(titleRes.modelUsed, 'gemini-4-carbon-low');
-  assert.equal(titleRes.titleCandidate.title, '🧩 账本模块｜独立回退测试');
+  assert.equal(titleRes.titleCandidate.title, '🛠️ 账本模块｜独立回退测试');
 
   // 模拟 predictSuggestions 超时失败也必须记录失败账本
   await assert.rejects(

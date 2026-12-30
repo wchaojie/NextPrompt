@@ -458,6 +458,7 @@ export function readIndex(dataDir) {
               ? Math.max(0, item.suggestionCount)
               : 0,
             tmuxPane: normalizeTmuxPane(item.tmuxPane),
+            cwd: typeof item.cwd === 'string' ? item.cwd : '',
           };
         } catch {
           // 忽略异常键，避免单条坏数据影响全局索引读取
@@ -589,6 +590,7 @@ export function saveThreadState(dataDir, conversationId, patch, options = {}) {
       updatedAt: merged.updatedAt,
       suggestionCount: merged.suggestions.length,
       tmuxPane: merged.tmuxPane,
+      cwd: merged.cwd,
     };
     if (updateLatest) {
       index.latestConversationId = cid;

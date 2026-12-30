@@ -299,8 +299,10 @@ final class ClawdSpriteView: NSView {
 
         // 3. idle 微动作（眨眼 / 呼吸 / 钳子或翅鳍咔嗒 / 猫龙抖耳或鲸尾 / 眼神扫视）
         stepIdleMicroActions(activePose: activePose)
+        // 动画时钟保持 10 FPS，只有像素内容变化才提交绘制。
+        let previousLayers = cachedLayers
         rebuildCurrentLayers()
-        needsDisplay = true
+        if cachedLayers != previousLayers { needsDisplay = true }
     }
 
     /// 更新眨眼队列、呼吸起伏、钳子咔嗒、抖耳与眼神扫视

@@ -28,6 +28,17 @@ enum MascotKind: String, CaseIterable {
         self != .clawd
     }
 
+    /// 返回与当前桌宠主色匹配的气泡打字机方块光标颜色（小白龙在浅色白底自动选用同色系银蓝深阶以保证对比度）
+    /// - Parameter appearance: 气泡所在窗口的有效外观
+    /// - Returns: 方块光标填充色
+    func cursorColor(for appearance: NSAppearance? = nil) -> NSColor {
+        let palette = ClawdAtlas.palettes[rawValue] ?? ClawdAtlas.palette
+        if self == .dragon && !OverviewTheme.isDark(appearance) {
+            return palette["X"] ?? palette["s"] ?? NSColor(srgbRed: 0.50588, green: 0.54118, blue: 0.69804, alpha: 1.0)
+        }
+        return palette["#"] ?? OverviewTheme.claudePetBrand()
+    }
+
     /// 从可选持久化字符串安全解析物种，缺失或非法时回退为火蟹
     /// - Parameter raw: 持久化存储的物种标识
     /// - Returns: 合法的 MascotKind

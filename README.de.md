@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | **Deutsch**
 
-Ein einheitliches Assistenten-Plugin für Antigravity Desktop, IDE und `agy` CLI (Plugin-ID: `next-prompt`, `v0.4.0`). Es vereint **Vorschlagsvorhersage für den nächsten Prompt** und **automatische Konversationsbenennung im Hintergrund** (einschließlich Nutzungsprotokoll und integrierter `agy-title`-Skill) in einem einzigen Node.js-Plugin. Nach jedem Gesprächszug routet ein einziger `Stop`-Hook dynamisch zwischen **Kombimodus (Vorschläge + Titel)**, **Nur-Vorschläge-Modus** und **Nur-Titel-Modus**, ergänzt durch ein Seitenleisten-Panel (MCP App), ein natives macOS-Dual-Overlay (`NextPrompt.app`) und eine Terminal-Begleit-TUI für `tmux`.
+Ein einheitliches Assistenten-Plugin für Antigravity Desktop, IDE und `agy` CLI (Plugin-ID: `next-prompt`, `v0.5.0`). Es vereint **Vorschlagsvorhersage für den nächsten Prompt** und **automatische Konversationsbenennung im Hintergrund** (einschließlich Nutzungsprotokoll und integrierter `agy-title`-Skill) in einem einzigen Node.js-Plugin. Nach jedem Gesprächszug routet ein einziger `Stop`-Hook dynamisch zwischen **Kombimodus (Vorschläge + Titel)**, **Nur-Vorschläge-Modus** und **Nur-Titel-Modus**, ergänzt durch ein Seitenleisten-Panel (MCP App), ein natives macOS-Dual-Overlay (`NextPrompt.app`) und eine Terminal-Begleit-TUI für `tmux`.
 
 ## Hauptfunktionen
 
@@ -70,7 +70,7 @@ Voraussetzungen:
 Download über [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases):
 
 - **macOS (Apple Silicon & Intel Universal)**:
-  1. Lade `NextPrompt-v0.4.0-macos-universal.dmg` (oder `.zip`) herunter und ziehe `NextPrompt.app` in `/Applications`.
+  1. Lade `NextPrompt-v0.5.0-macos-universal.dmg` (oder `.zip`) herunter und ziehe `NextPrompt.app` in `/Applications`.
   2. Da der Open-Source-Build nicht von Apple notarisiert ist, entferne beim ersten Start das Quarantäne-Attribut, falls Gatekeeper die App blockiert:
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Download über [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases
 - **Linux / Debian (`tmux`) oder manuelle Offline-Installation**:
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.4.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.5.0.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

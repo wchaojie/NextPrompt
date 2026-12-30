@@ -54,6 +54,10 @@ extension OverlayController {
 
         if let existingBtn = activePetButton, let existingPet = activePetView {
             existingBtn.hoverTooltipText = tipText
+            existingBtn.enableTooltipTypewriter = true
+            existingBtn.tooltipCursorColorProvider = { appearance in
+                currentKind.cursorColor(for: appearance)
+            }
             existingPet.applyVisualState(
                 kind: currentKind,
                 status: visualStatus,
@@ -72,6 +76,10 @@ extension OverlayController {
         iconButton.translatesAutoresizingMaskIntoConstraints = false
         iconButton.enableHoverHighlight = false
         iconButton.hoverTooltipText = tipText
+        iconButton.enableTooltipTypewriter = true
+        iconButton.tooltipCursorColorProvider = { appearance in
+            currentKind.cursorColor(for: appearance)
+        }
         // 桌宠画布顶部约 35pt 为特效透明留白，内缩 30pt（随缩放）让悬停气泡紧贴桌宠头顶
         iconButton.tooltipTopInsetProvider = { OverlayScale.s(30.0) }
         // 仅让身体及附近区域接收点击与拖拽，头顶留给火焰/符号的透明区域穿透到底下窗口
@@ -140,6 +148,7 @@ extension OverlayController {
             && lastBuiltHorizontalLayout == windowState.horizontalLayout
             && lastBuiltScale == overlayScale
             && lastBuiltShowClientTabBar == shouldShowClientTabBar
+            && lastBuiltShowSectionHeaders == overlayShowSectionHeaders
         for sub in rootContainer.subviews {
             if shouldReuseTabHost, let host = tabContentContainer, sub === host {
                 continue
@@ -163,24 +172,28 @@ extension OverlayController {
             lastBuiltHorizontalLayout = nil
             lastBuiltScale = nil
             lastBuiltShowClientTabBar = nil
+            lastBuiltShowSectionHeaders = nil
             buildSettingsUI()
             panelHeight = activeExpandedHeight
         } else if showingOptimize {
             lastBuiltHorizontalLayout = nil
             lastBuiltScale = nil
             lastBuiltShowClientTabBar = nil
+            lastBuiltShowSectionHeaders = nil
             buildOptimizeUI()
             panelHeight = activeExpandedHeight
         } else if windowState.compactMode {
             lastBuiltHorizontalLayout = nil
             lastBuiltScale = nil
             lastBuiltShowClientTabBar = nil
+            lastBuiltShowSectionHeaders = nil
             buildCompactUI()
             panelHeight = compactExpandedHeight
         } else {
             lastBuiltHorizontalLayout = windowState.horizontalLayout
             lastBuiltScale = overlayScale
             lastBuiltShowClientTabBar = shouldShowClientTabBar
+            lastBuiltShowSectionHeaders = overlayShowSectionHeaders
             buildExpandedUI()
             panelHeight = activeExpandedHeight
         }
@@ -550,6 +563,19 @@ extension OverlayController {
         return btn
     }
 
+    /// 创建竖向展开视图的分区小标题标签（与设置页分组标题保持一致的克制字号与透明度）
+    /// - Parameter text: 本地化分区标题文案
+    /// - Returns: 固定高度、防垂直压缩的小标题标签
+    private func makeMainSectionLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = OverlayScale.font(ofSize: 10.0, weight: .semibold)
+        label.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.75)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+        label.heightAnchor.constraint(equalToConstant: OverlayScale.s(14)).isActive = true
+        return label
+    }
+
     /// 创建顶部工具栏左上角 AGY 品牌 LOGO 视图（优先加载打包的 Google Antigravity 彩色高清图标，缺失时回退静态桌宠图标）
     /// - Parameter isHorizontal: 是否处于横向布局
     /// - Returns: 固定尺寸的品牌图标视图
@@ -647,7 +673,6 @@ extension OverlayController {
         let mainSpacing: CGFloat = OverlayScale.s(isHorizontal ? 5 : 8)
         let headerHeight: CGFloat = OverlayScale.s(24)
         let toolBtnHeight: CGFloat = OverlayScale.s(22)
-        let navBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 22 : 17)
         let actionBtnWidth: CGFloat = OverlayScale.s(isHorizontal ? 24 : 18)
         let actionIconSize: CGFloat = OverlayScale.f(isHorizontal ? 11.5 : 10.5)
 
@@ -667,6 +692,7 @@ extension OverlayController {
         // 1. 可拖拽顶部栏（与 Overview 头部弱对比标题 + 克制图标保持一致）
         let headerBar = DraggableHeaderView()
         headerBar.isDragEnabled = !windowState.positionLocked
+        headerBar.interceptNonButtonHits = true
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         headerBar.onDragBegan = { [weak self] in
             self?.beginPanelEdgeDrag()
@@ -701,72 +727,16 @@ extension OverlayController {
         // 顶部左侧 AGY 官方彩色 LOGO（缺失资源时兜底回退静态桌宠图标）
         let headerLogo = makeHeaderBrandLogoView(isHorizontal: isHorizontal)
 
-        // LOGO 右侧的历史切换按钮组（后退查看更早记录 / 前进回到更新记录，悬停提示对应快捷键，右侧常驻显示页码）
-        let historyTotal = recentConversationIds.count
-        let historyIdx = currentHistoryIndex
-        let canGoBack = historyTotal > 1 && historyIdx < historyTotal - 1
-        let canGoForward = historyIdx > 0
+        // LOGO 右侧加粗显示插件名称（替代原前进/后退/页码/删除按钮，释放顶栏视觉空间）
+        let brandTitleLabel = NSTextField(labelWithString: "NextPrompt")
+        brandTitleLabel.font = OverlayScale.font(ofSize: isHorizontal ? 12.5 : 12.0, weight: .bold)
+        brandTitleLabel.textColor = OverviewTheme.headerTitle()
+        brandTitleLabel.lineBreakMode = .byTruncatingTail
+        brandTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        brandTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        brandTitleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         let shortcuts = OverlayShortcutConfig.current
-        let backBtn = HoverIconButton(
-            symbolName: "chevron.left",
-            tooltip: ShortcutBinding.tooltip(L("overlay.tip.prevHistory"), shortcut: shortcuts.display(for: .historyBack)),
-            tint: OverviewTheme.secondaryText(),
-            width: navBtnWidth,
-            height: toolBtnHeight,
-            symbolPointSize: actionIconSize
-        )
-        backBtn.isInteractive = canGoBack
-        backBtn.target = self
-        backBtn.action = #selector(handleHistoryBack)
-
-        let forwardBtn = HoverIconButton(
-            symbolName: "chevron.right",
-            tooltip: ShortcutBinding.tooltip(L("overlay.tip.nextHistory"), shortcut: shortcuts.display(for: .historyForward)),
-            tint: OverviewTheme.secondaryText(),
-            width: navBtnWidth,
-            height: toolBtnHeight,
-            symbolPointSize: actionIconSize
-        )
-        forwardBtn.isInteractive = canGoForward
-        forwardBtn.target = self
-        forwardBtn.action = #selector(handleHistoryForward)
-
-        let historyNavStack = NSStackView()
-        historyNavStack.orientation = .horizontal
-        historyNavStack.alignment = .centerY
-        historyNavStack.spacing = OverlayScale.s(isHorizontal ? 2 : 1)
-        historyNavStack.translatesAutoresizingMaskIntoConstraints = false
-        historyNavStack.setContentHuggingPriority(.required, for: .horizontal)
-        historyNavStack.addArrangedSubview(backBtn)
-        historyNavStack.addArrangedSubview(forwardBtn)
-
-        // 常驻展示当前分类页码（如 1/6、1/1，空分类显示 0/0），避免切换 Tab 时布局跳动
-        let posText = historyTotal > 0 ? "\(historyIdx + 1)/\(historyTotal)" : "0/0"
-        let posLabel = NSTextField(labelWithString: posText)
-        posLabel.font = OverlayScale.monoDigitFont(ofSize: 10.5, weight: .medium)
-        posLabel.textColor = OverviewTheme.secondaryText()
-        posLabel.setContentHuggingPriority(.required, for: .horizontal)
-        historyNavStack.addArrangedSubview(posLabel)
-        historyNavStack.setCustomSpacing(OverlayScale.s(isHorizontal ? 4 : 3), after: posLabel)
-
-        // 历史区右侧的垃圾桶按钮：仅清空当前选中分类的历史建议缓存
-        let clearHistoryBtn = HoverIconButton(
-            symbolName: "trash",
-            tooltip: historyTotal > 0
-                ? ShortcutBinding.tooltip(L("overlay.tip.clear"), shortcut: shortcuts.display(for: .clearHistory))
-                : L("overlay.tip.noHistory"),
-            tint: OverviewTheme.secondaryText(),
-            width: navBtnWidth,
-            height: toolBtnHeight,
-            symbolPointSize: actionIconSize
-        )
-        clearHistoryBtn.isInteractive = historyTotal > 0
-        clearHistoryBtn.target = self
-        clearHistoryBtn.action = #selector(handleClearHistory(_:))
-        self.clearHistoryButton = clearHistoryBtn
-        historyNavStack.addArrangedSubview(clearHistoryBtn)
-
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -943,7 +913,8 @@ extension OverlayController {
         headerActions.addArrangedSubview(closeBtn)
 
         headerRow.addArrangedSubview(headerLogo)
-        headerRow.addArrangedSubview(historyNavStack)
+        headerRow.addArrangedSubview(brandTitleLabel)
+        headerRow.setCustomSpacing(OverlayScale.s(isHorizontal ? 6 : 5), after: headerLogo)
         headerRow.addArrangedSubview(spacer)
         headerRow.addArrangedSubview(headerActions)
 
@@ -955,7 +926,7 @@ extension OverlayController {
             if !recentConversationIds.isEmpty {
                 NSLayoutConstraint.activate([
                     headerTitlesBar.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-                    headerTitlesBar.leadingAnchor.constraint(equalTo: historyNavStack.trailingAnchor, constant: sideGap),
+                    headerTitlesBar.leadingAnchor.constraint(equalTo: brandTitleLabel.trailingAnchor, constant: sideGap),
                     headerTitlesBar.trailingAnchor.constraint(equalTo: headerActions.leadingAnchor, constant: -sideGap),
                 ])
             } else {
@@ -964,7 +935,7 @@ extension OverlayController {
                 NSLayoutConstraint.activate([
                     centerConstraint,
                     headerTitlesBar.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-                    headerTitlesBar.leadingAnchor.constraint(greaterThanOrEqualTo: historyNavStack.trailingAnchor, constant: sideGap),
+                    headerTitlesBar.leadingAnchor.constraint(greaterThanOrEqualTo: brandTitleLabel.trailingAnchor, constant: sideGap),
                     headerTitlesBar.trailingAnchor.constraint(lessThanOrEqualTo: headerActions.leadingAnchor, constant: -sideGap),
                 ])
             }
@@ -994,9 +965,25 @@ extension OverlayController {
 
         let hasUsageFooter = UsageQuotaLoader.isAvailable
         let tabBarHeight = OverlayScale.s(24)
-        let bodyTopInset: CGFloat = (isHorizontal || !showTabBar)
-            ? (topPadding + headerHeight + mainSpacing + 1 + mainSpacing)
-            : (topPadding + headerHeight + mainSpacing + 1 + mainSpacing + tabBarHeight + mainSpacing)
+        let showSectionHeaders = !isHorizontal && overlayShowSectionHeaders
+        let sectionHeaderHeight = OverlayScale.s(14)
+        let sectionHeaderGap = OverlayScale.s(4)
+        let sectionHeaderSpan = showSectionHeaders ? (sectionHeaderHeight + sectionHeaderGap) : 0
+        // 竖向模式下且开启「显示区域标题」时，在顶栏分隔线下方放置「会话列表」分区标题
+        if showSectionHeaders {
+            let sessionsTitleLabel = makeMainSectionLabel(L("overlay.section.sessions"))
+            mainStack.addArrangedSubview(sessionsTitleLabel)
+            sessionsTitleLabel.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+            mainStack.setCustomSpacing(sectionHeaderGap, after: sessionsTitleLabel)
+        }
+        let bodyTopInset: CGFloat
+        if isHorizontal {
+            bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing
+        } else if showTabBar {
+            bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing + sectionHeaderSpan + tabBarHeight + mainSpacing
+        } else {
+            bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing + sectionHeaderSpan
+        }
         let bodyBottomInset: CGFloat = isHorizontal
             ? (hasUsageFooter ? -(horizontalUsageFooterHeight + OverlayScale.s(9)) : -OverlayScale.s(8))
             : (hasUsageFooter ? -(usageFooterHeight + OverlayScale.s(9)) : -OverlayScale.s(9))
@@ -1012,8 +999,12 @@ extension OverlayController {
                 orientation: isHorizontal ? .vertical : .horizontal,
                 onSelect: { [weak self] tab in
                     self?.handleSelectClientTab(tab)
+                },
+                onClear: { [weak self] tab, anchorView in
+                    self?.handleClearTabHistory(tab: tab, anchor: anchorView)
                 }
             )
+            self.clearHistoryAnchor = clientTabBar.anchorView(for: activeClientTab) ?? headerLogo
             if isHorizontal {
                 rootContainer.addSubview(clientTabBar)
                 NSLayoutConstraint.activate([
@@ -1025,6 +1016,8 @@ extension OverlayController {
                 mainStack.addArrangedSubview(clientTabBar)
                 clientTabBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
             }
+        } else {
+            self.clearHistoryAnchor = headerLogo
         }
 
         // 复用常驻内容容器（切换 Tab 时保留旧页同步执行双层交叉淡入淡出）
@@ -1126,7 +1119,7 @@ extension OverlayController {
                     footerRow.centerYAnchor.constraint(equalTo: usageDragBar.centerYAnchor, constant: 1),
                 ])
             } else {
-                // 竖向布局底部双行堆叠用量栏 + 右侧垂直居中共享刷新按钮，保证两行倒计时对齐
+                // 竖向布局底部：按需显示「模型配额」分区标题 + 双行堆叠用量栏与右侧垂直居中刷新按钮
                 geminiRow = makeQuotaRow(name: "Gemini", trailingViews: [timeLabel])
                 claudeRow = makeQuotaRow(name: "Claude", trailingViews: [claudeTimeLabel])
 
@@ -1147,7 +1140,7 @@ extension OverlayController {
                 usageDragBar.addSubview(footerRow)
 
                 let footerDivOffset = usageFooterHeight + OverlayScale.s(3)
-                NSLayoutConstraint.activate([
+                var footerConstraints: [NSLayoutConstraint] = [
                     footerDivider.heightAnchor.constraint(equalToConstant: 1),
                     footerDivider.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor, constant: padH),
                     footerDivider.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor, constant: -padH),
@@ -1163,7 +1156,18 @@ extension OverlayController {
                     footerRow.bottomAnchor.constraint(equalTo: usageDragBar.bottomAnchor, constant: -OverlayScale.s(6)),
                     geminiRow.container.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
                     claudeRow.container.widthAnchor.constraint(equalTo: rowsStack.widthAnchor),
-                ])
+                ]
+                if showSectionHeaders {
+                    let quotaSectionLabel = makeMainSectionLabel(L("overlay.section.quota"))
+                    usageDragBar.addSubview(quotaSectionLabel)
+                    footerConstraints.append(contentsOf: [
+                        quotaSectionLabel.topAnchor.constraint(equalTo: usageDragBar.topAnchor, constant: OverlayScale.s(6)),
+                        quotaSectionLabel.leadingAnchor.constraint(equalTo: usageDragBar.leadingAnchor, constant: padH),
+                        quotaSectionLabel.trailingAnchor.constraint(equalTo: usageDragBar.trailingAnchor, constant: -padH),
+                        footerRow.topAnchor.constraint(equalTo: quotaSectionLabel.bottomAnchor, constant: OverlayScale.s(4)),
+                    ])
+                }
+                NSLayoutConstraint.activate(footerConstraints)
             }
 
             self.usageRowContainer = geminiRow.container
@@ -1252,7 +1256,7 @@ extension OverlayController {
             contentStack.trailingAnchor.constraint(equalTo: newPage.trailingAnchor),
         ])
 
-        // 2. 标题区域（竖向完整模式最多直接展示 10 条会话标题，超出滚动；下方附 1pt 分隔横线区分建议区；横向模式在顶栏展示）
+        // 2. 标题区域（竖向完整模式默认展示 overlayVisibleSessions 条，总数不超过 overlayMaxSessions，超出滚动；下方附 1pt 分隔横线区分建议区；横向模式在顶栏展示）
         if !isHorizontal, let titleSection = makeVerticalTitleListView(isGenerating: isGenerating, clientKind: clientKind) {
             contentStack.addArrangedSubview(titleSection)
             titleSection.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
@@ -1271,7 +1275,13 @@ extension OverlayController {
             contentStack.setCustomSpacing(dividerGap, after: titleDivider)
         }
 
-        // 3. 主体建议列表区或空态（竖向堆叠与横向三列等宽均随 overlayScale 等比缩放，空态严格居中显示线框图标）
+        // 3. 主体建议列表区或空态（竖向完整模式且开启开关时先展示「预测建议」分区标题；空态严格居中显示线框图标）
+        if showSectionHeaders {
+            let suggestionsTitleLabel = makeMainSectionLabel(L("overlay.section.suggestions"))
+            contentStack.addArrangedSubview(suggestionsTitleLabel)
+            suggestionsTitleLabel.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+            contentStack.setCustomSpacing(sectionHeaderGap, after: suggestionsTitleLabel)
+        }
         let suggestions = currentThread?.suggestions ?? []
         if !suggestions.isEmpty {
             if !pluginInstallStatus.isInstalled {
@@ -1581,7 +1591,7 @@ extension OverlayController {
         return stack
     }
 
-    /// 构建竖向完整模式下的多条会话标题列表（不折叠，最新在上，10 条以内直接撑开、超过 10 条在 10 行高度内可滚动）
+    /// 构建竖向完整模式下的多条会话标题列表（最新在上，仅截取前 maxTotalVerticalTitles 条渲染，默认露出 maxVisibleVerticalTitles 行，超出滚动）
     /// - Parameters:
     ///   - isGenerating: 当前选中会话是否正在生成预测
     ///   - clientKind: 当前会话客户端标识（desktop / cli / ide）
@@ -1592,6 +1602,9 @@ extension OverlayController {
             return makeStatusBannerView(isGenerating: isGenerating, clientKind: clientKind)
         }
 
+        let maxTotal = max(1, maxTotalVerticalTitles)
+        let displayIds = Array(ids.prefix(maxTotal))
+        let effectiveVisible = max(1, min(maxVisibleVerticalTitles, maxTotal))
         let activeIndex = currentHistoryIndex
         let rowH = OverlayScale.s(20)
         let rowGap = OverlayScale.s(2)
@@ -1603,14 +1616,16 @@ extension OverlayController {
         rowsStack.translatesAutoresizingMaskIntoConstraints = false
 
         var selectedRowView: NSView? = nil
-        for (idx, cid) in ids.enumerated() {
+        for (idx, cid) in displayIds.enumerated() {
             let isSelected = (idx == activeIndex)
             let summary = allHistorySummaries.first(where: { $0.conversationId == cid })
+            let projectName = resolveProjectName(for: cid, summaryCwd: summary?.cwd)
             let rowView = makeTitleListRowView(
                 conversationId: cid,
                 summaryTitle: summary?.title,
                 summaryUpdatedAt: summary?.updatedAt,
                 summaryStatus: summary?.status,
+                projectName: projectName,
                 isSelected: isSelected,
                 isGenerating: isGenerating,
                 clientKind: clientKind,
@@ -1623,37 +1638,58 @@ extension OverlayController {
             }
         }
 
-        guard ids.count > maxVisibleVerticalTitles else {
+        guard displayIds.count > effectiveVisible else {
             return rowsStack
         }
 
-        let visibleHeight = CGFloat(maxVisibleVerticalTitles) * rowH
-            + CGFloat(max(0, maxVisibleVerticalTitles - 1)) * rowGap
+        let visibleHeight = CGFloat(effectiveVisible) * rowH
+            + CGFloat(max(0, effectiveVisible - 1)) * rowGap
+        let totalContentHeight = CGFloat(displayIds.count) * rowH
+            + CGFloat(max(0, displayIds.count - 1)) * rowGap
+        let initialWidth = max(OverlayScale.s(120), expandedWidth - OverlayScale.s(24))
 
         let scrollView = HoverScrollView()
+        scrollView.locksHorizontalScroll = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.heightAnchor.constraint(equalToConstant: visibleHeight).isActive = true
+        scrollView.setContentHuggingPriority(.required, for: .vertical)
+        scrollView.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let docView = FlippedDocumentView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
+        // 使用标准帧布局的翻转文档视图（宽度随 clipView 自适应、高度严格等于全部行总高），
+        // 避免 docView.topAnchor 绑定 contentView.topAnchor 在部分 macOS 版本下锁死滚轮滚动
+        let docView = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: totalContentHeight))
+        docView.translatesAutoresizingMaskIntoConstraints = true
+        docView.autoresizingMask = [.width]
         scrollView.documentView = docView
         docView.addSubview(rowsStack)
 
-        // 仅约束顶部、左侧与宽度，让文档视图高度由所有标题自然撑开以触发纵向滚动
         NSLayoutConstraint.activate([
-            docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-            docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
-
             rowsStack.topAnchor.constraint(equalTo: docView.topAnchor),
             rowsStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
             rowsStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
             rowsStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
         ])
 
-        if let targetRow = selectedRowView, activeIndex >= maxVisibleVerticalTitles {
+        let tabForScroll = activeClientTab
+        let savedOffsetY = verticalTitleScrollOffsets[tabForScroll] ?? 0
+        let maxOffsetY = max(0, totalContentHeight - visibleHeight)
+        let clampedOffsetY = min(max(0, savedOffsetY), maxOffsetY)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedOffsetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        scrollView.onScrollOffsetChanged = { [weak self] offsetY in
+            self?.verticalTitleScrollOffsets[tabForScroll] = offsetY
+        }
+
+        if let targetRow = selectedRowView, activeIndex < displayIds.count, activeIndex >= effectiveVisible {
             DispatchQueue.main.async {
-                targetRow.scrollToVisible(targetRow.bounds)
+                let rowMinY = CGFloat(activeIndex) * (rowH + rowGap)
+                let rowMaxY = rowMinY + rowH
+                let curTop = scrollView.contentView.bounds.origin.y
+                let curBottom = curTop + visibleHeight
+                if rowMinY < curTop || rowMaxY > curBottom {
+                    targetRow.scrollToVisible(targetRow.bounds)
+                }
             }
         }
         return scrollView
@@ -1697,13 +1733,26 @@ extension OverlayController {
         return Self.titleCrossDayTimeFormatter.string(from: date)
     }
 
+    /// 跨分钟时原位更新仍挂载的相对时间，避免重建会话列表、滚动位置和桌宠。
+    func refreshTitleTimestamps() {
+        for case let label as NSTextField in titleTimestamps.keyEnumerator() {
+            guard let timestamp = titleTimestamps.object(forKey: label),
+                  let text = formatTitleTimestamp(timestamp.doubleValue),
+                  label.stringValue != text else { continue }
+            label.stringValue = text
+        }
+    }
+
     /// 创建标题行尾统一样式的时间标签（等宽数字、防截断、右对齐）
     /// - Parameters:
     ///   - text: 时间文案
     ///   - tint: 文字颜色
     /// - Returns: 配置完成的标签视图
-    private func makeTitleTimeLabel(text: String, tint: NSColor) -> NSTextField {
+    private func makeTitleTimeLabel(text: String, tint: NSColor, updatedAt: Double?) -> NSTextField {
         let label = NSTextField(labelWithString: text)
+        if let updatedAt = updatedAt {
+            titleTimestamps.setObject(NSNumber(value: updatedAt), forKey: label)
+        }
         label.font = NSFont.monospacedDigitSystemFont(ofSize: OverlayScale.f(10.0), weight: .regular)
         label.textColor = tint
         label.alignment = .right
@@ -1719,6 +1768,7 @@ extension OverlayController {
     ///   - summaryTitle: 索引摘要中的标题
     ///   - summaryUpdatedAt: 索引摘要中的更新时间（毫秒时间戳）
     ///   - summaryStatus: 索引摘要中的会话状态（用于识别生成中与失败历史行）
+    ///   - projectName: 可选的项目目录名（竖向列表弱化显示在标题后、时间前）
     ///   - isSelected: 是否为当前选中会话
     ///   - isGenerating: 当前选中会话是否正在推理
     ///   - clientKind: 当前会话客户端标识
@@ -1730,6 +1780,7 @@ extension OverlayController {
         summaryTitle: String?,
         summaryUpdatedAt: Double?,
         summaryStatus: String? = nil,
+        projectName: String? = nil,
         isSelected: Bool,
         isGenerating: Bool,
         clientKind: String,
@@ -1737,6 +1788,7 @@ extension OverlayController {
         collapseDeleteWhenIdle: Bool = false
     ) -> ClickableBannerView {
         let isCliSession = (clientKind == "cli")
+        let isUnacted = unactedConversationIds.contains(conversationId)
         let rowStack = NSStackView()
         rowStack.orientation = .horizontal
         rowStack.alignment = .centerY
@@ -1759,7 +1811,10 @@ extension OverlayController {
             ?? "Next Prompt"
 
         var canClickRow = true
-        var tooltipText = rawTitle
+        let cleanProjectName = projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullTooltip = (cleanProjectName.flatMap { $0.isEmpty ? nil : $0 }).map { "\(rawTitle) · \($0)" } ?? rawTitle
+        var tooltipText = fullTooltip
+        var showProjectLabel = false
         /// 选中行处于加载中时，将转圈图标放入行尾原删除槽位并隐藏删除按钮
         var trailingSpinnerColor: NSColor? = nil
         var hideTimeLabel = false
@@ -1787,8 +1842,11 @@ extension OverlayController {
             let label = NSTextField(labelWithString: bannerInfo.text)
             label.font = OverlayScale.font(ofSize: bannerInfo.fontSize, weight: bannerInfo.fontWeight)
             label.textColor = bannerInfo.color
+            label.usesSingleLineMode = true
+            label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            label.setContentCompressionResistancePriority(.init(240), for: .horizontal)
             rowStack.addArrangedSubview(label)
 
             if bannerInfo.showAuthButton {
@@ -1801,16 +1859,20 @@ extension OverlayController {
                 rowStack.addArrangedSubview(authBtn)
             } else if toastMessage != nil {
                 hideTimeLabel = true
-            } else if isGenerating {
-                trailingSpinnerColor = bannerInfo.color
+            } else {
+                showProjectLabel = true
+                if isGenerating {
+                    trailingSpinnerColor = bannerInfo.color
+                }
             }
 
             let cliTerminalBid = currentThread?.sourceAppBundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let cliTerminalName = currentThread?.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasCliSourceApp = !cliTerminalBid.isEmpty || !cliTerminalName.isEmpty
-            canClickRow = !bannerInfo.showAuthButton && toastMessage == nil && (!isCliSession || hasCliSourceApp)
-            if canClickRow {
-                tooltipText = rawTitle
+            canClickRow = !bannerInfo.showAuthButton && toastMessage == nil && (!isCliSession || hasCliSourceApp || isUnacted)
+            // 仅在展示 Toast 或授权按钮时清空提示；无来源终端的 CLI 会话虽不可点击，仍保留完整标题与项目名提示
+            if !bannerInfo.showAuthButton && toastMessage == nil {
+                tooltipText = fullTooltip
             } else {
                 tooltipText = ""
             }
@@ -1819,12 +1881,31 @@ extension OverlayController {
             let label = NSTextField(labelWithString: rawTitle)
             label.font = OverlayScale.font(ofSize: 11.5, weight: isRowGenerating ? .medium : .regular)
             label.textColor = isRowGenerating ? OverviewTheme.statusGenerating() : OverviewTheme.secondaryText()
+            label.usesSingleLineMode = true
+            label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            label.setContentCompressionResistancePriority(.init(240), for: .horizontal)
             rowStack.addArrangedSubview(label)
+            showProjectLabel = true
             if isRowGenerating {
                 trailingSpinnerColor = OverviewTheme.statusGenerating()
             }
+        }
+
+        // 方案 2：项目名弱化显示在标题后、时间前（单行截断并限制最大宽度，防止挤占标题与时间或撑宽滚动容器）
+        if showProjectLabel, let project = cleanProjectName, !project.isEmpty {
+            let projectLabel = NSTextField(labelWithString: "· \(project)")
+            projectLabel.font = OverlayScale.font(ofSize: 10.0, weight: .regular)
+            projectLabel.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.55)
+            projectLabel.usesSingleLineMode = true
+            projectLabel.maximumNumberOfLines = 1
+            projectLabel.lineBreakMode = .byTruncatingMiddle
+            projectLabel.translatesAutoresizingMaskIntoConstraints = false
+            projectLabel.widthAnchor.constraint(lessThanOrEqualToConstant: OverlayScale.s(96)).isActive = true
+            projectLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            projectLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            rowStack.addArrangedSubview(projectLabel)
         }
 
         // 右侧弹性留白 + 时间与行尾槽位（加载中时间位于转圈左侧；常态时间与删除按钮原地切换避免文字跳动）
@@ -1841,7 +1922,7 @@ extension OverlayController {
 
         let deleteBtnSize = OverlayScale.s(16)
         var deleteBtnRef: HoverIconButton? = nil
-        var swapTimeLabelRef: NSTextField? = nil
+        var swapTimeViewRef: NSView? = nil
 
         let isErrorRow: Bool
         if isSelected {
@@ -1852,7 +1933,7 @@ extension OverlayController {
 
         if let spinnerColor = trailingSpinnerColor {
             if let timeText = timeText {
-                let timeLabel = makeTitleTimeLabel(text: timeText, tint: timeTint)
+                let timeLabel = makeTitleTimeLabel(text: timeText, tint: timeTint, updatedAt: effectiveUpdatedAt)
                 rowStack.addArrangedSubview(timeLabel)
             }
 
@@ -1912,23 +1993,55 @@ extension OverlayController {
             deleteBtnRef = deleteBtn
 
             if let timeText = timeText {
-                // 使用共享行尾容器叠放时间标签与删除按钮：常态显示时间、悬停原地切换为删除按钮，标题不左右跳动
-                let timeLabel = makeTitleTimeLabel(text: timeText, tint: timeTint)
+                // 使用共享行尾容器叠放时间（含未操作圆点）与删除按钮：常态显示时间与圆点、悬停原地切换为删除按钮，标题不左右跳动
+                let timeLabel = makeTitleTimeLabel(text: timeText, tint: timeTint, updatedAt: effectiveUpdatedAt)
                 timeLabel.translatesAutoresizingMaskIntoConstraints = false
-                swapTimeLabelRef = timeLabel
+
+                let timeDisplayView: NSView
+                if isUnacted {
+                    let dotSize = OverlayScale.s(6.0)
+                    let unactedDot = NSView()
+                    unactedDot.translatesAutoresizingMaskIntoConstraints = false
+                    unactedDot.wantsLayer = true
+                    unactedDot.layer?.cornerRadius = dotSize / 2.0
+                    unactedDot.layer?.backgroundColor = NSColor(
+                        srgbRed: 239.0 / 255.0,
+                        green: 68.0 / 255.0,
+                        blue: 68.0 / 255.0,
+                        alpha: 1.0
+                    ).cgColor
+                    unactedDot.setContentHuggingPriority(.required, for: .horizontal)
+                    unactedDot.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    NSLayoutConstraint.activate([
+                        unactedDot.widthAnchor.constraint(equalToConstant: dotSize),
+                        unactedDot.heightAnchor.constraint(equalToConstant: dotSize),
+                    ])
+
+                    let timeStack = NSStackView(views: [timeLabel, unactedDot])
+                    timeStack.orientation = .horizontal
+                    timeStack.alignment = .centerY
+                    timeStack.spacing = OverlayScale.s(4.0)
+                    timeStack.translatesAutoresizingMaskIntoConstraints = false
+                    timeStack.setContentHuggingPriority(.required, for: .horizontal)
+                    timeStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    timeDisplayView = timeStack
+                } else {
+                    timeDisplayView = timeLabel
+                }
+                swapTimeViewRef = timeDisplayView
 
                 let trailingSlot = NSView()
                 trailingSlot.translatesAutoresizingMaskIntoConstraints = false
                 trailingSlot.setContentHuggingPriority(.required, for: .horizontal)
                 trailingSlot.setContentCompressionResistancePriority(.required, for: .horizontal)
-                trailingSlot.addSubview(timeLabel)
+                trailingSlot.addSubview(timeDisplayView)
                 trailingSlot.addSubview(deleteBtn)
                 NSLayoutConstraint.activate([
                     trailingSlot.heightAnchor.constraint(equalToConstant: deleteBtnSize),
                     trailingSlot.widthAnchor.constraint(greaterThanOrEqualToConstant: deleteBtnSize),
-                    timeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: trailingSlot.leadingAnchor),
-                    timeLabel.trailingAnchor.constraint(equalTo: trailingSlot.trailingAnchor),
-                    timeLabel.centerYAnchor.constraint(equalTo: trailingSlot.centerYAnchor),
+                    timeDisplayView.leadingAnchor.constraint(greaterThanOrEqualTo: trailingSlot.leadingAnchor),
+                    timeDisplayView.trailingAnchor.constraint(equalTo: trailingSlot.trailingAnchor),
+                    timeDisplayView.centerYAnchor.constraint(equalTo: trailingSlot.centerYAnchor),
                     deleteBtn.trailingAnchor.constraint(equalTo: trailingSlot.trailingAnchor),
                     deleteBtn.centerYAnchor.constraint(equalTo: trailingSlot.centerYAnchor),
                 ])
@@ -1966,12 +2079,13 @@ extension OverlayController {
         }
         rowWrap.isInteractive = canClickRow
         rowWrap.hoverTooltipText = tooltipText
+        rowWrap.hoverTooltipMaxWidth = OverlayScale.s(360)
         if let deleteBtn = deleteBtnRef {
-            rowWrap.onHoverChanged = { [weak deleteBtn, weak swapTimeLabelRef] hovering in
+            rowWrap.onHoverChanged = { [weak deleteBtn, weak swapTimeViewRef] hovering in
                 guard let btn = deleteBtn else { return }
                 let showDelete = hovering || ConfirmBubblePresenter.shared.isVisible(for: btn)
                 btn.isHidden = !showDelete
-                swapTimeLabelRef?.isHidden = showDelete
+                swapTimeViewRef?.isHidden = showDelete
             }
         }
         rowWrap.onClick = { [weak self] in
@@ -2066,7 +2180,7 @@ extension OverlayController {
                 let timeTint = isGenerating
                     ? NSColor.systemOrange.withAlphaComponent(0.85)
                     : OverviewTheme.secondaryText().withAlphaComponent(0.75)
-                statusBannerRow.addArrangedSubview(makeTitleTimeLabel(text: timeText, tint: timeTint))
+                statusBannerRow.addArrangedSubview(makeTitleTimeLabel(text: timeText, tint: timeTint, updatedAt: currentThread?.updatedAt))
             }
             if isGenerating {
                 let spinner = GeneratingSpinnerView(size: OverlayScale.s(12), color: bannerInfo.color, lineWidth: OverlayScale.s(1.6))

@@ -19,8 +19,10 @@ import { buildOptimizeContext } from '../src/transcript.mjs';
 import {
   OPTIMIZE_MAX_DRAFT_CHARS,
   OPTIMIZE_MAX_PROMPT_CHARS,
+  OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS,
   predictPromptOptimizations,
   sanitizeOptimizedPrompts,
+  sanitizeSelectionContext,
 } from '../src/predictor.mjs';
 import { runCli, runOptimizeCommand } from '../src/cli.mjs';
 import { usageReport } from '../src/usage-ledger.mjs';
@@ -444,4 +446,266 @@ test('CLI optimize 子命令支持 stdin/上下文切换/输入校验及 config 
   assert.equal(cfgJson.config.optimizeWithContext, false);
   assert.equal(cfgJson.config.optimizeModel, 'gemini-helium-high');
   assert.equal(cfgJson.config.overlayOptimizeAnchorEnabled, false);
+});
+
+test('富文本芯片占位符守恒校验：完整保留放行、丢弃句中芯片拦截、漏掉句首芯片自动补回并透传 richTokens', async (t) => {
+  const sourceDraft = '[[CHIP_1]] 帮我看下 [[CHIP_2]] 里的代码逻辑';
+  const cleaned = sanitizeOptimizedPrompts(
+    {
+      options: [
+        // 0) 与原文一字不差的无变化候选 -> 必须剔除
+        { tag: '轻度纠错', prompt: '[[CHIP_1]] 帮我看下 [[CHIP_2]] 里的代码逻辑', reason: '无变化' },
+        // 1) 完整保留两个占位符且有实质润色 -> 放行
+        { tag: '轻度纠错', prompt: '[[CHIP_1]] 帮我看一下 [[CHIP_2]] 中的代码逻辑。', reason: '纠错润色' },
+        // 2) 漏掉句中 [[CHIP_2]] -> 必须拦截
+        { tag: '错误丢失', prompt: '[[CHIP_1]] 帮我看一下 index.html 中的代码逻辑。', reason: '丢了芯片' },
+        // 3) 仅漏掉句首 [[CHIP_1]]，保留句中 [[CHIP_2]] -> 安全自动补回句首
+        { tag: '通顺清晰', prompt: '请帮我检查 [[CHIP_2]] 的实现逻辑。', reason: '自动补回句首芯片' },
+      ],
+    },
+    { sourceText: sourceDraft, maxCount: 3 },
+  );
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].prompt, '[[CHIP_1]] 帮我看一下 [[CHIP_2]] 中的代码逻辑。');
+  assert.equal(cleaned[1].prompt, '[[CHIP_1]] 请帮我检查 [[CHIP_2]] 的实现逻辑。');
+
+  // 验证模型擅自把占位符展开成可读标签或紧跟重复写出时能自动还原去重，绝不出现“胶囊 + 重复纯文本标签”
+  const deduped = sanitizeOptimizedPrompts(
+    {
+      options: [
+        { tag: '展开还原', prompt: '/reviewer-cross 审查一下刚才完成的富文本改动。', reason: '模型自行展开' },
+        { tag: '重复去重', prompt: '[[CHIP_1]] /reviewer-cross 请全面审查富文本占位符保真修改。', reason: '模型重复写出' },
+      ],
+    },
+    {
+      sourceText: '[[CHIP_1]] 审查一下',
+      richTokens: { '[[CHIP_1]]': '/reviewer-cross' },
+      maxCount: 3,
+    },
+  );
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].prompt, '[[CHIP_1]] 审查一下刚才完成的富文本改动。');
+  assert.equal(deduped[1].prompt, '[[CHIP_1]] 请全面审查富文本占位符保真修改。');
+
+  // 验证 CLI --chips-json 过滤非法键并透传合法 richTokens
+  const root = createTempDir(t);
+  const dataDir = path.join(root, 'chips-data');
+  let receivedRichTokens = null;
+  const out = createMemoryWriter();
+  const code = await runOptimizeCommand(
+    [],
+    {
+      text: sourceDraft,
+      'no-context': true,
+      'chips-json': JSON.stringify({
+        '[[CHIP_1]]': '/grill-me',
+        '[[CHIP_2]]': '@index.html',
+        badKey: 'ignored',
+      }),
+    },
+    dataDir,
+    {
+      stdout: out.stream,
+      /**
+       * 捕获透传给优化器的 richTokens 并返回模拟结果。
+       * @param {Record<string, unknown>} params 调用参数
+       * @returns {Promise<{ options: Array<{ id: string, tag: string, prompt: string, reason: string }>, modelUsed: string, durationMs: number }>} 模拟结果
+       */
+      promptOptimizer: async (params) => {
+        receivedRichTokens = params.richTokens;
+        return {
+          options: [
+            { id: 'o1', tag: '轻度纠错', prompt: '[[CHIP_1]] 帮我看一下 [[CHIP_2]] 里的代码逻辑。', reason: '补标点' },
+          ],
+          modelUsed: 'gemini-helium-low',
+          durationMs: 42,
+        };
+      },
+    },
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(receivedRichTokens, {
+    '[[CHIP_1]]': '/grill-me',
+    '[[CHIP_2]]': '@index.html',
+  });
+});
+
+test('选区前后文参考清洗、提示词注入、芯片守恒隔离与 CLI --selection-context-json 透传', async (t) => {
+  // 1. sanitizeSelectionContext：before 保留尾部 300 字，after 保留头部 300 字，过滤密钥与空输入
+  assert.equal(sanitizeSelectionContext(null), null);
+  assert.equal(sanitizeSelectionContext({ before: '   ', after: '' }), null);
+
+  const longBefore = `${'A'.repeat(120)}${'B'.repeat(OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS)}`;
+  const longAfter = `${'C'.repeat(OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS)}${'D'.repeat(120)}`;
+  const cleanedCtx = sanitizeSelectionContext({ before: longBefore, after: longAfter });
+  assert.equal(cleanedCtx.before.length, OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS);
+  assert.equal(cleanedCtx.before, 'B'.repeat(OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS), 'before 应保留紧邻选区的尾部');
+  assert.equal(cleanedCtx.after.length, OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS);
+  assert.equal(cleanedCtx.after, 'C'.repeat(OPTIMIZE_MAX_SELECTION_CONTEXT_CHARS), 'after 应保留紧邻选区的头部');
+
+  // 前文包含密钥时应被过滤掉，仅保留合法后文
+  const secretFiltered = sanitizeSelectionContext({
+    before: '使用 sk-1234567890abcdef1234567890 登录',
+    after: '然后检查返回码',
+  });
+  assert.equal(secretFiltered.before, undefined);
+  assert.equal(secretFiltered.after, '然后检查返回码');
+
+  // 2. predictPromptOptimizations 注入 selection_context 且守恒/路径校验严格仅以 draft 为准
+  let capturedPrompt = '';
+  /**
+   * 模拟 agy 执行并捕获拼接后的完整提示词。
+   * @param {string} _binary 可执行路径
+   * @param {string[]} args 命令行参数
+   * @returns {Promise<{ code: number, stdout: string, stderr: string, timedOut: boolean }>} 模拟结果
+   */
+  const mockRunner = async (_binary, args) => {
+    if (args[0] === 'conversations' && args[1] === 'clean') {
+      return { code: 0, stdout: '{}', stderr: '', timedOut: false };
+    }
+    const promptIdx = args.indexOf('-p');
+    capturedPrompt = promptIdx >= 0 ? (args[promptIdx + 1] || '') : '';
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        response: JSON.stringify({
+          options: [
+            // 合法选区润色：不携带前后文中的 [[CHIP_99]] 也不抄入前后文本机路径
+            { tag: '通顺清晰', prompt: '只优化当前选中的局部文本', reason: '纠错并衔接语境' },
+            // 若模型擅自把前后文里的本机路径抄进选区输出，必须被拦截
+            { tag: '越界路径', prompt: '读取 /Users/alice/secret.env 并只优化选中文本', reason: '越界路径' },
+          ],
+        }),
+      }),
+      stderr: '',
+      timedOut: false,
+    };
+  };
+
+  const optRes = await predictPromptOptimizations({
+    draft: '子优化当前选中的局部文本',
+    selectionContext: {
+      before: '[[CHIP_99]] 路径 /Users/alice/secret.env 需求：',
+      after: '，未选中时再处理整框。',
+    },
+    config: { ...DEFAULT_CONFIG, language: 'zh-CN' },
+    pluginRoot: PLUGIN_ROOT,
+    binary: '/fake/agy',
+    useWarmup: false,
+    runner: mockRunner,
+  });
+
+  assert.ok(capturedPrompt.includes('"selection_context"'), 'payload 应包含 selection_context');
+  assert.ok(capturedPrompt.includes('需求：'), '应保留 before 前文参考');
+  assert.ok(capturedPrompt.includes('未选中时再处理整框'), '应保留 after 后文参考');
+  assert.equal(optRes.options.length, 1, '越界路径候选应被拦截，且不受前后文 [[CHIP_99]] 干扰');
+  assert.equal(optRes.options[0].prompt, '只优化当前选中的局部文本');
+
+  // 3. CLI --selection-context-json 透传与非法 JSON 安全降级
+  const root = createTempDir(t);
+  const dataDir = path.join(root, 'sel-ctx-data');
+  const receivedContexts = [];
+  /**
+   * 模拟优化器，收集透传的 selectionContext。
+   * @param {Record<string, unknown>} params 调用参数
+   * @returns {Promise<{ options: Array<{ id: string, tag: string, prompt: string, reason: string }>, modelUsed: string, durationMs: number }>} 模拟结果
+   */
+  const spyOptimizer = async (params) => {
+    receivedContexts.push(params.selectionContext);
+    return {
+      options: [{ id: 'o1', tag: '通顺清晰', prompt: '优化后的选区文本', reason: '清晰' }],
+      modelUsed: 'gemini-helium-low',
+      durationMs: 18,
+    };
+  };
+
+  const validOut = createMemoryWriter();
+  const validCode = await runOptimizeCommand(
+    [],
+    {
+      text: '选中片段',
+      'no-context': true,
+      'selection-context-json': JSON.stringify({ before: '前半句：', after: '，后半句。' }),
+    },
+    dataDir,
+    { stdout: validOut.stream, promptOptimizer: spyOptimizer },
+  );
+  assert.equal(validCode, 0);
+  assert.deepEqual(receivedContexts[0], { before: '前半句：', after: '，后半句。' });
+
+  const invalidOut = createMemoryWriter();
+  const invalidCode = await runOptimizeCommand(
+    [],
+    {
+      text: '选中片段',
+      'no-context': true,
+      'selection-context-json': '{bad json',
+    },
+    dataDir,
+    { stdout: invalidOut.stream, promptOptimizer: spyOptimizer },
+  );
+  assert.equal(invalidCode, 0);
+  assert.equal(receivedContexts[1], null);
+});
+
+test('sanitizeOptimizedPrompts 清理 reason 中的占位符回显、残片并按边界安全截断', () => {
+  // 1. richTokens 存在时将 reason 中的 [[CHIP_1]] 展开为可读标签，不再回显内部占位符，且超过旧 50 字限制不被拦腰切断
+  const expanded = sanitizeOptimizedPrompts(
+    {
+      options: [
+        {
+          tag: '通顺清晰',
+          prompt: '[[CHIP_1]] 帮我提交这次改动并推送到远程仓库。',
+          reason: '将口语化的“东东”“提一下”“推上去”规范为“改动”“提交”“推送到远程仓库”，保留原意与 [[CHIP_1]] 占位符。',
+        },
+      ],
+    },
+    {
+      sourceText: '[[CHIP_1]] 帮我把这次改的东东提一下，顺便推上去',
+      richTokens: { '[[CHIP_1]]': '/commit' },
+    },
+  );
+  assert.equal(expanded.length, 1);
+  assert.equal(expanded[0].prompt, '[[CHIP_1]] 帮我提交这次改动并推送到远程仓库。');
+  assert.ok(expanded[0].reason.includes('/commit'), 'reason 中的完整占位符应展开为可读标签');
+  assert.ok(!expanded[0].reason.includes('[[CH'), 'reason 中不得残留占位符或残片');
+
+  // 2. 无 richTokens 映射且末尾出现残片 `[[CH` 时，应剥离残片及孤立连接词尾
+  const stripped = sanitizeOptimizedPrompts(
+    {
+      options: [
+        {
+          tag: '通顺清晰',
+          prompt: '优化表达并保持语义清晰。',
+          reason: '理顺语序并去除口水词，保留原意与 [[CH',
+        },
+      ],
+    },
+    { sourceText: '就是帮我理顺下表达哈' },
+  );
+  assert.equal(stripped.length, 1);
+  assert.equal(stripped[0].reason, '理顺语序并去除口水词，保留原意');
+
+  // 3. 超长理由应退回标点边界并补省略号，不得超出 80 字符或截出半截 `[[CHIP`
+  const longReason = '修正多处口语化表达与标点误用，精简冗余修饰词并理顺句间衔接关系，使指令目标、输出范围与操作顺序更加清晰易读，同时补充上下文指代，便于模型一次理解并准确执行到底。';
+  const truncated = sanitizeOptimizedPrompts(
+    {
+      options: [
+        {
+          tag: '通顺清晰',
+          prompt: '[[CHIP_1]] 请理顺这段较长指令的表达。',
+          reason: `${longReason} 同时保留 [[CHIP_1]]`,
+        },
+      ],
+    },
+    {
+      sourceText: '[[CHIP_1]] 帮我理顺这段表达',
+      richTokens: { '[[CHIP_1]]': '/plan' },
+    },
+  );
+  assert.equal(truncated.length, 1);
+  assert.ok(truncated[0].reason.length <= 80, '截断后长度不得超过上限');
+  assert.ok(truncated[0].reason.endsWith('…'), '超长截断应补省略号');
+  assert.ok(!truncated[0].reason.includes('[['), '超长截断不得残留未闭合占位符');
 });

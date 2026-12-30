@@ -22,7 +22,10 @@ import {
   detectClientKind,
   detectTerminalSource,
   detectTmuxContext,
+  isHeadlessCliProcess,
   isIdeWorkspaceConversation,
+  isNestedAgentCliEnv,
+  isRecursiveWorkdir,
   isSubagentConversationSync,
   readConversationTitle,
   readTranscriptTurns,
@@ -30,7 +33,8 @@ import {
   resolveHookAppDataDir,
   resolveTranscriptPath,
 } from './transcript.mjs';
-import { predictSuggestions, predictTitleOnly } from './predictor.mjs';
+import { findAgyBinary, predictSuggestions, predictTitleOnly } from './predictor.mjs';
+import { ensureWarmupDaemonRunning } from './warmup-daemon.mjs';
 import {
   applyCombinedTitleResult,
   auditTitleEvent,
@@ -95,6 +99,7 @@ const VALUE_FLAGS = new Set([
   'cwd',
   'socket',
   'clear-lines',
+  'chips-json',
   'optimize-model',
   'optimize-with-context',
   'optimize-anchor',
@@ -189,6 +194,26 @@ export function isRecursiveWorkerEnv(env = process.env) {
 }
 
 /**
+ * 判断进程环境变量是否显式要求跳过本次 Hook 触发（预留给外部脚本或自定义工作流静默调用）。
+ * 支持 AGY_NEXT_PROMPT_SKIP 与 NEXT_PROMPT_SKIP，识别 1 / true / yes / on（不区分大小写）。
+ * @param {NodeJS.ProcessEnv} [env=process.env] 环境变量对象
+ * @returns {boolean} 显式声明跳过时返回 true
+ */
+export function isExplicitSkipEnv(env = process.env) {
+  for (const key of ['AGY_NEXT_PROMPT_SKIP', 'NEXT_PROMPT_SKIP']) {
+    const raw = env?.[key];
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const norm = raw.trim().toLowerCase();
+    if (norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 根据客户端类型与统一配置，决定本轮执行模式（先检查对应端总开关，再结合提示词与自动命名主从门控）。
  * @param {'desktop' | 'cli' | 'ide'} client 客户端类型
  * @param {Record<string, unknown>} config 插件配置对象
@@ -242,15 +267,27 @@ export function spawnWorkerDetached(payload, options = {}) {
 }
 
 /**
- * 处理单次 Stop Hook 事件：过滤无效事件，按主从门控路由三态模式并派生后台 worker。
+ * 首次模型调用事件与停止事件共用过滤规则，仅停止事件按三态模式派生后台 worker。
  * 关键边界：仅 combined / suggest_only 模式写 threads/ 与拉起悬浮窗；title_only 不写 threads/、不改 index.json、不拉悬浮窗。
- * @param {Record<string, unknown>} event Stop Hook 事件 JSON 对象
- * @param {{ dataDir: string, env?: NodeJS.ProcessEnv, spawnWorker?: typeof spawnWorkerDetached, ensureOverlay?: boolean }} options 执行选项
+ * @param {Record<string, unknown>} event 首次模型调用事件只预热，停止事件才派发预测
+ * @param {{ dataDir: string, env?: NodeJS.ProcessEnv, spawnWorker?: typeof spawnWorkerDetached, ensureOverlay?: boolean, ensureWarmup?: boolean }} options 执行选项
  * @returns {{ dispatched: boolean, reason?: string, conversationId?: string, mode?: 'combined' | 'suggest_only' | 'title_only' }} 调度结果
  */
 export function handleHookEvent(event, options) {
   const env = options.env || process.env;
   if (isRecursiveWorkerEnv(env)) {
+    return { dispatched: false, reason: 'worker_recursion' };
+  }
+  if (isExplicitSkipEnv(env)) {
+    return { dispatched: false, reason: 'skip_env' };
+  }
+  const prewarming = event?.hookEventName === 'PreInvocation';
+  // 同一轮的工具调用会再次触发此事件。只响应第一轮，避免反复续期和查询会话。
+  if (prewarming && Number(event.invocationNum ?? 0) !== 0) {
+    return { dispatched: false, reason: 'followup_invocation' };
+  }
+  // 共享宿主可能只提供工作区列表，不透传预测子进程的环境变量。
+  if (prewarming && Array.isArray(event.workspacePaths) && event.workspacePaths.some(isRecursiveWorkdir)) {
     return { dispatched: false, reason: 'worker_recursion' };
   }
   const dataDir = options.dataDir;
@@ -264,17 +301,17 @@ export function handleHookEvent(event, options) {
   if (!event || typeof event !== 'object') {
     return { dispatched: false, reason: 'invalid_event' };
   }
-  if (event.hookEventName && event.hookEventName !== 'Stop') {
+  if (!prewarming && event.hookEventName && event.hookEventName !== 'Stop') {
     return { dispatched: false, reason: 'unsupported_event' };
   }
-  if (event.continuationActive === true) {
+  if (!prewarming && event.continuationActive === true) {
     return { dispatched: false, reason: 'continuation_active' };
   }
-  if (event.fullyIdle === false) {
+  if (!prewarming && event.fullyIdle === false) {
     return { dispatched: false, reason: 'not_fully_idle' };
   }
   const terminationReason = String(event.terminationReason || '');
-  if (IGNORED_TERMINATION_REASONS.has(terminationReason)) {
+  if (!prewarming && IGNORED_TERMINATION_REASONS.has(terminationReason)) {
     return { dispatched: false, reason: `ignored_${terminationReason.toLowerCase()}` };
   }
 
@@ -294,8 +331,10 @@ export function handleHookEvent(event, options) {
     return { dispatched: false, reason: 'invalid_conversation_id' };
   }
 
-  // 第一道防线：拦截子代理会话（payload 显式标记或本地摘要库 nesting_depth > 0），不写 threads/ 与 index.json
+  // 第一道防线：拦截子代理及非顶层无头会话（payload 显式标记或本地摘要库 parent/spawner/nesting_depth/non_top_level），不写 threads/ 与 index.json
   const isEventSubagent = Boolean(event.parentConversationId)
+    || Boolean(event.spawnerConversationId)
+    || event.nonTopLevel === true
     || Number(event.nestingDepth || 0) > 0
     || isSubagentConversationSync(cid, targetAppDataDir);
   if (isEventSubagent) {
@@ -323,6 +362,37 @@ export function handleHookEvent(event, options) {
 
   const terminalSource = client === 'cli' ? detectTerminalSource(env) : { bundleId: '', name: '' };
   const tmuxCtx = client === 'cli' ? detectTmuxContext(env) : { pane: '', socket: '' };
+
+  // CLI 第一道无头进程防线：在 DB 尚未落盘的首轮即同步拦截 agy -p / --print 等非交互调用与嵌套子代理 CLI
+  if (client === 'cli') {
+    const isHeadlessCli = isNestedAgentCliEnv(cid, env, {
+      tmuxPane: tmuxCtx.pane,
+      sourceAppBundleId: terminalSource.bundleId,
+    }) || isHeadlessCliProcess({
+      startPid: options.parentPid,
+      getProcessInfo: options.getProcessInfo,
+    });
+    if (isHeadlessCli) {
+      return { dispatched: false, reason: 'headless_cli_skipped' };
+    }
+  }
+  // 通过同一套开关、客户端和递归检查后才预热。预热阶段不读取正文、不写预测状态。
+  if (options.ensureWarmup !== false) {
+    try {
+      const agyBin = findAgyBinary(config.agyBin, env);
+      const warmModel = mode === 'title_only'
+        ? String(config.titleModel || config.model || '')
+        : String(config.model || '');
+      if (agyBin && warmModel) {
+        ensureWarmupDaemonRunning({ dataDir, binary: agyBin, model: warmModel, env });
+      }
+    } catch {
+      // 预热失败不影响宿主提交消息和后续冷启动预测
+    }
+  }
+  if (prewarming) {
+    return { dispatched: false, reason: 'prewarm_only' };
+  }
   const transcriptPath = resolveTranscriptPath(
     cid,
     targetAppDataDir,
@@ -568,6 +638,7 @@ async function runTitleOnlyWorker(payload, options) {
                 config: slotConfig,
                 pluginRoot,
                 dataDir,
+                env,
                 purpose: 'title_only',
                 deadline,
                 shouldAbort: checkTitleAbort,
@@ -889,6 +960,7 @@ export async function runWorker(payload, options = {}) {
             pluginRoot,
             mode: titleEligible ? 'combined' : 'suggest_only',
             dataDir,
+            env,
             deadline,
             shouldAbort: checkPredictAbort,
           });
@@ -1068,6 +1140,7 @@ export async function runWorker(payload, options = {}) {
                     config: retryCfg,
                     pluginRoot,
                     dataDir,
+                    env,
                     purpose: 'combined_conflict_retry',
                     deadline,
                     shouldAbort: checkRetryAbort,
@@ -1246,11 +1319,15 @@ async function main(argv = process.argv.slice(2)) {
   const cliDataDir = typeof flags['data-dir'] === 'string' ? flags['data-dir'] : undefined;
   const dataDir = resolveDataDir(cliDataDir);
 
-  if (command === 'hook') {
+  if (command === 'hook' || command === 'prewarm') {
     try {
       const raw = await readStdinLimited(process.stdin);
       if (raw.trim()) {
         const event = JSON.parse(raw);
+        // 即使宿主省略事件名，预热入口也绝不能误派发正式预测。
+        if (command === 'prewarm') {
+          event.hookEventName = 'PreInvocation';
+        }
         handleHookEvent(event, { dataDir });
       }
     } catch {

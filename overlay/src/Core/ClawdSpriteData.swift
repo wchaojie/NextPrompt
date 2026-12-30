@@ -6,7 +6,7 @@ import Cocoa
 // 许可协议：GPL-3.0
 
 /// 单个像素图层帧：记录相对 16×10 基础网格的左上角偏移与字符点阵行
-struct ClawdFrame {
+struct ClawdFrame: Equatable {
     /// 网格 X 偏移（可为负，允许道具伸出本体左侧）
     let ox: Int
     /// 网格 Y 偏移（可为负，允许火焰/警报灯/Zzz 伸出本体顶部）

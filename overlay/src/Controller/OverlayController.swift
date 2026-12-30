@@ -34,6 +34,14 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var activeClientTab: ClientFilterTab = .app
     /// 存在新更新待查看的客户端 Tab 集合（对应 Tab 胶囊展示珊瑚红提示圆点）
     var unreadTabs: Set<ClientFilterTab> = []
+    /// 尚未被用户点击或操作的会话 ID 集合（在会话行时间后展示未操作圆点，点击会话或操作建议后清除）
+    var unactedConversationIds: Set<String> = []
+    /// 是否已完成首次会话状态基线采样（防止应用刚启动时给所有历史会话误亮未操作圆点）
+    var hasObservedConversationBaseline: Bool = false
+    /// 各会话最近一次观察到的摘要状态基线（用于区分新一轮建议就绪与无变化轮询）
+    var lastObservedConversationStates: [String: (status: String, updatedAt: Int, suggestionCount: Int)] = [:]
+    /// 各会话最近一次就绪建议内容指纹（用于在标题延迟写回仅刷新 updatedAt 时避免误复亮未操作圆点）
+    var lastReadySuggestionsDigest: [String: String] = [:]
     /// 各端最新会话指纹基线（用于判断哪个端产生了新建议更新，首次启动仅建基线不误亮）
     var lastObservedTabKeys: [ClientFilterTab: String] = [:]
     /// 各端上一次观察到的最新会话 ID（用于区分新建议到达与归档/删除引起的次新回退）
@@ -48,6 +56,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastBuiltScale: CGFloat? = nil
     /// 上一次构建内容区时是否显示了 Tab 切换栏（变化时重建 tabContentContainer 以更新顶部/左侧约束）
     var lastBuiltShowClientTabBar: Bool? = nil
+    /// 上一次构建内容区时是否显示了竖向分区标题（变化时重建 tabContentContainer 以更新顶部/底部约束）
+    var lastBuiltShowSectionHeaders: Bool? = nil
+    /// 各客户端 Tab 竖向会话列表的最近滚动偏移量（重建界面时恢复，避免刷新回弹顶部）
+    var verticalTitleScrollOffsets: [ClientFilterTab: CGFloat] = [:]
     /// 是否正在展示悬浮窗内嵌设置页
     var showingSettings: Bool = false
     /// 是否正在展示「提示词优化」临时视图
@@ -62,8 +74,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var optimizeAutoExitMonitorTimer: Timer? = nil
     /// 标记本次优化视图是否已向目标输入框填入过候选或原文
     var optimizeDidFillInput: Bool = false
-    /// 竖向完整模式下最多直接展示的最近会话标题数量
-    let maxVisibleVerticalTitles: Int = 10
+    /// 发起优化时命中的目标文本输入框 AX 句柄（用于选区精确重选与第三方通用输入框回填校验）
+    var activeOptimizeInputElement: AXUIElement? = nil
+    /// 竖向完整模式下默认直接展示的最近会话标题行数（与 config.json 的 overlayVisibleSessions 同步）
+    var maxVisibleVerticalTitles: Int = 5
+    /// 竖向完整模式下会话列表最多渲染的历史会话总数上限（与 config.json 的 overlayMaxSessions 同步）
+    var maxTotalVerticalTitles: Int = 20
     /// 设置页背景不透明度滑块防抖保存定时器
     var settingsSaveTimer: Timer?
     /// 设置页背景不透明度百分比标签弱引用
@@ -174,6 +190,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var overlaySyncFocusedConversation: Bool = true
     /// 多 Tab 跨端预测加载中是否立即切换 Tab（对应 config.json 的 overlaySwitchTabWhileGenerating，默认关闭）
     var overlaySwitchTabWhileGenerating: Bool = false
+    /// 竖向展开态是否显示各分区标题（对应 config.json 的 overlayShowSectionHeaders，默认开启）
+    var overlayShowSectionHeaders: Bool = true
     /// 是否在 Antigravity APP / IDE 聊天输入框旁显示跟随的优化小图标（对应 config.json 的 overlayOptimizeAnchorEnabled）
     var overlayOptimizeAnchorEnabled: Bool = true
     /// 输入框跟随优化小图标的独立悬浮面板与按钮引用
@@ -181,18 +199,33 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var optimizeAnchorButton: OptimizeAnchorButtonView? = nil
     /// 前台为 Antigravity APP / IDE 期间用于校准跟随浮标位置的轻量定时器
     var optimizeAnchorTimer: Timer? = nil
+    /// 最近一次实际提交探测的单调时钟，供定时校准避开刚处理过的事件。
+    var lastAnchorProbeUptime: TimeInterval = 0
     /// 打字或光标变化期间的浮标重定位防抖定时器（避免连续输入时高频横跳）
     var optimizeAnchorDebounceTimer: Timer? = nil
     /// 监听目标应用窗口移动/缩放/焦点变更的 macOS AXObserver
     var optimizeAnchorObserver: AXObserver? = nil
     /// 当前 AXObserver 绑定的目标应用 PID
     var optimizeAnchorObservedPid: pid_t = 0
-    /// 缓存的当前提示词输入框节点引用，避免每次坐标校准都重扫整棵 DOM 树
+    /// 缓存的当前合法文本输入框节点引用、所属进程、Bundle ID 与来源类型（避免每次坐标校准都重扫整棵 AX 树）
     var cachedAnchorInputElement: AXUIElement? = nil
     var cachedAnchorInputPid: pid_t = 0
     var cachedAnchorInputStrict: Bool = false
+    var cachedAnchorBundleId: String? = nil
+    var cachedAnchorIsAntigravity: Bool = false
+    /// 跟随浮标当前是否处于「选中部分文本」模式（同步驱动悬停提示区分选区与全文）
+    var optimizeAnchorSelectionMode: Bool = false
     /// 上一次完整遍历 AX 树查找输入框的时间戳（用于节流重扫）
     var lastAnchorFullScanTime: Date = .distantPast
+    /// 浮标追踪代次号（停止追踪或切换前台应用时自增，用于在途后台结果返回时丢弃过期数据）
+    var anchorSyncGeneration: UInt64 = 0
+    /// 连续全扫未命中合法输入框的次数（用于指数退避，减少无输入框场景下的后台 AX 树遍历 CPU）
+    var anchorConsecutiveMissCount: Int = 0
+    /// 缓存运行中的 Antigravity 桌面端 / IDE 主进程引用与上次未命中全量扫描时间（必须强引用，避免 temporary NSRunningApplication 被 autorelease 回收后在 2s 节流窗内误判未运行）
+    var cachedAntigravityDesktopApp: NSRunningApplication? = nil
+    var lastAntigravityDesktopLookupTime: Date = .distantPast
+    var cachedAntigravityIdeApp: NSRunningApplication? = nil
+    var lastAntigravityIdeLookupTime: Date = .distantPast
     /// 当前生效的全局快捷键配置（对应 config.json 的 overlayShortcuts，支持热更新与设置页录制）
     var overlayShortcuts: OverlayShortcutConfig = .defaults
     /// 设置页当前正在录制的快捷键动作键；非 nil 时临时暂停全局热键拦截
@@ -216,6 +249,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastDataSignature: String = ""
     var lastConfigMtime: Date?
     var pollTimer: Timer?
+    /// 仅在主线程替换整轮快照，保证观察到的版本与本轮读取顺序一致。
+    var pollSnapshot: OverlayPollSnapshot?
+    var lastMaintenanceTime = ProcessInfo.processInfo.systemUptime
+    var lastTitleMinute = Int(Date().timeIntervalSince1970 / 60)
+    /// 弱引用时间标签，切换页面时不持有已卸载的视图。
+    let titleTimestamps = NSMapTable<NSTextField, NSNumber>.weakToStrongObjects()
     var usageRefreshTimer: Timer?
     var toastTimer: Timer?
     /// Option（⌥）+ 鼠标左键任意位置拖动悬浮窗的本地事件监听器
@@ -290,10 +329,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var lastPetAnimationKey: String? = nil
     /// 右键菜单手动预览的 Clawd 姿态名；为 nil 时跟随实时会话状态
     var manualPetPose: String? = nil
-    /// 当前活跃的桌面独立小怪兽按钮、Clawd 像素视图与清空历史锚点按钮弱引用
+    /// 当前活跃的桌面独立小怪兽按钮、Clawd 像素视图与清空历史确认气泡锚点视图弱引用
     weak var activePetButton: DraggableHeaderView?
     weak var activePetView: ClawdSpriteView?
-    weak var clearHistoryButton: HoverIconButton?
+    weak var clearHistoryAnchor: NSView?
     /// 展开/最小化过渡动画序号，防止快速连点触发旧回调覆盖新状态
     var transitionGeneration: Int = 0
     /// 像素宠物吸附动画序号，防止拖拽打断吸附动画时旧回调把宠物拉回
@@ -306,7 +345,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     var expandedHeight: CGFloat { OverlayScale.s(352) }
     var horizontalExpandedWidth: CGFloat { OverlayScale.s(1060) }
     var horizontalExpandedHeight: CGFloat { OverlayScale.s(118) }
-    var usageFooterHeight: CGFloat { OverlayScale.s(48) }
+    /// 竖向模式底部配额区高度（开启分区标题时含「模型配额」标题 14pt + 间距 4pt，关闭时收紧为 48pt）
+    var usageFooterHeight: CGFloat { OverlayScale.s(overlayShowSectionHeaders ? 66 : 48) }
     var horizontalUsageFooterHeight: CGFloat { OverlayScale.s(30) }
     var compactUsageFooterHeight: CGFloat { OverlayScale.s(22) }
     /// 底部 Gemini 与 Claude 重置倒计时列的统一宽度（随缩放比例同步调整）
@@ -334,7 +374,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 ? (OverlayScale.s(20) + dividerSpan)
                 : 0
         }
-        let visibleRows = min(maxVisibleVerticalTitles, total)
+        let maxTotal = max(1, maxTotalVerticalTitles)
+        let cappedTotal = min(total, maxTotal)
+        let effectiveVisible = max(1, min(maxVisibleVerticalTitles, maxTotal))
+        let visibleRows = min(effectiveVisible, cappedTotal)
         let rowH = OverlayScale.s(20)
         let rowGap = OverlayScale.s(2)
         let height = CGFloat(visibleRows) * rowH + CGFloat(max(0, visibleRows - 1)) * rowGap
@@ -350,9 +393,10 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 ? (horizontalExpandedHeight + horizontalUsageFooterHeight)
                 : horizontalExpandedHeight
         }
-        // expandedHeight(352) 扣减原单行标题(20) + 间距(8) = 28pt 得基准 324pt，刚好紧贴 3 张卡片并留 5pt 对称底距；隐藏 Tab 栏再扣减 32pt
+        // 基准 324pt；开启竖向分区标题时增加「会话列表」与「预测建议」两处各 18pt（14pt 高 + 4pt 间距）共 36pt；隐藏 Tab 栏再扣减 32pt
+        let sectionHeaderBonus: CGFloat = overlayShowSectionHeaders ? OverlayScale.s(36) : 0
         let tabBarDeduction: CGFloat = shouldShowClientTabBar ? 0 : OverlayScale.s(32)
-        let baseBody = OverlayScale.s(324) - tabBarDeduction + verticalTitleAreaHeight
+        let baseBody = OverlayScale.s(324) + sectionHeaderBonus - tabBarDeduction + verticalTitleAreaHeight
         return UsageQuotaLoader.isAvailable ? (baseBody + usageFooterHeight) : baseBody
     }
     var compactExpandedHeight: CGFloat {
@@ -600,8 +644,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 if self.windowState.collapsed {
                     self.setCollapsed(false, animated: false)
                 }
-                if let btn = self.clearHistoryButton {
-                    self.handleClearHistory(btn)
+                if let anchor = self.clearHistoryAnchor {
+                    self.handleClearHistory(anchor)
                 }
             case .togglePause:
                 self.handleTogglePause()
@@ -886,6 +930,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 根据当前聚焦应用自动切换 APP / CLI / IDE 标签（方案 A：目标分类为空时不切换；终端优先定位对应最近 CLI 会话）
     /// - Parameter app: 当前激活的前台应用
     func autoSwitchClientTabIfNeeded(for app: NSRunningApplication?) {
+        // 优化视图或设置页打开期间禁止因前台应用切换触发强制重绘，防止「填入」激活目标应用时闪断当前操作
+        guard !showingOptimize, !showingSettings else { return }
         guard let app = app,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               app.activationPolicy == .regular,
@@ -928,14 +974,24 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         // 方案 A：目标分类暂无记录时跳过，避免切换到 0/0 空态
         guard !targetIds.isEmpty else { return }
 
-        let targetSelectedId: String?
-        if let cid = preferredCid, targetIds.contains(cid), cid != targetIds.first {
-            targetSelectedId = cid
-        } else {
-            targetSelectedId = nil
-        }
-
-        if activeClientTab == targetTab && selectedConversationId == targetSelectedId {
+        // 已处于目标客户端 Tab 且未命中更精确的终端会话时，保留当前正在查看的历史会话不重置回第 1 条
+        if activeClientTab == targetTab {
+            if let cid = preferredCid, targetIds.contains(cid) {
+                let targetSelectedId: String? = (cid == targetIds.first) ? nil : cid
+                if currentThread?.conversationId == cid && selectedConversationId == targetSelectedId {
+                    if unreadTabs.remove(targetTab) != nil {
+                        lastDataSignature = ""
+                        refreshData(forceRender: true)
+                    }
+                    return
+                }
+                ConfirmBubblePresenter.shared.hide()
+                unreadTabs.remove(targetTab)
+                selectedConversationId = targetSelectedId
+                lastDataSignature = ""
+                refreshData(forceRender: true, preserveCurrentViewing: false)
+                return
+            }
             if unreadTabs.remove(targetTab) != nil {
                 lastDataSignature = ""
                 refreshData(forceRender: true)
@@ -943,12 +999,19 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             return
         }
 
+        let targetSelectedId: String?
+        if let cid = preferredCid, targetIds.contains(cid), cid != targetIds.first {
+            targetSelectedId = cid
+        } else {
+            targetSelectedId = nil
+        }
+
         ConfirmBubblePresenter.shared.hide()
         unreadTabs.remove(targetTab)
         activeClientTab = targetTab
         selectedConversationId = targetSelectedId
         lastDataSignature = ""
-        refreshData(forceRender: true)
+        refreshData(forceRender: true, preserveCurrentViewing: false)
     }
 
     /// 判断当前已启用的目标客户端是否在任意显示器的活跃 Space 上可见（取消全局置顶图钉时驱动自动显隐）：
@@ -993,8 +1056,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
             return true
         }
         for cid in historyIds(for: .cli).prefix(10) {
-            if let thread = loadThreadState(conversationId: cid),
-               let sourceBid = thread.sourceAppBundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            if let sourceBid = threadHostMetaCache[cid]?.sourceAppBundleId,
                !sourceBid.isEmpty,
                sourceBid == bid {
                 return true
@@ -1012,6 +1074,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 复核 Antigravity 主窗口屏幕可见性，仅在状态变化或强制要求时同步窗口显隐（避免反复闪烁）
     /// - Parameter force: 是否强制执行一次显隐同步
     func refreshAntigravityVisibility(force: Bool = false) {
+        // 全局置顶时显隐与宿主窗口无关，无需轮询 WindowServer 的完整窗口列表。
+        guard !windowState.alwaysVisible else {
+            if force { updateVisibilityForFrontmostApp() }
+            return
+        }
         let nextVisible = checkIsAntigravityVisibleOnScreen()
         let changed = (nextVisible != isAntigravityVisibleOnScreen)
         isAntigravityVisibleOnScreen = nextVisible
@@ -1041,10 +1108,24 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         return name == "antigravity"
     }
 
-    /// 查找运行中的 Antigravity 桌面端主应用
+    /// 查找运行中的 Antigravity 桌面端主应用（缓存有效进程引用，默认未命中时 2s 节流避免高频触发 LaunchServices XPC）
+    /// - Parameter forceRefresh: 用户主动点击/热键激活时传 true 绕过未命中节流
     /// - Returns: 匹配到的运行应用实例，未运行时返回 nil
-    func findRunningAntigravityApp() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first(where: { isAntigravityDesktopApp($0) })
+    func findRunningAntigravityApp(forceRefresh: Bool = false) -> NSRunningApplication? {
+        if let cached = cachedAntigravityDesktopApp, !cached.isTerminated {
+            return cached
+        }
+        cachedAntigravityDesktopApp = nil
+        let now = Date()
+        if !forceRefresh {
+            guard now.timeIntervalSince(lastAntigravityDesktopLookupTime) >= 2.0 else {
+                return nil
+            }
+        }
+        lastAntigravityDesktopLookupTime = now
+        let found = NSWorkspace.shared.runningApplications.first(where: { isAntigravityDesktopApp($0) })
+        cachedAntigravityDesktopApp = found
+        return found
     }
 
     /// 精确判断给定运行应用是否为 Antigravity IDE 主进程（排除桌面端、Helper 与悬浮窗自身）
@@ -1068,10 +1149,24 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         return name == "antigravity ide"
     }
 
-    /// 查找运行中的 Antigravity IDE 主应用
+    /// 查找运行中的 Antigravity IDE 主应用（缓存有效进程引用，默认未命中时 2s 节流避免高频触发 LaunchServices XPC）
+    /// - Parameter forceRefresh: 用户主动点击/热键激活时传 true 绕过未命中节流
     /// - Returns: 匹配到的运行应用实例，未运行时返回 nil
-    func findRunningAntigravityIdeApp() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first(where: { isAntigravityIdeApp($0) })
+    func findRunningAntigravityIdeApp(forceRefresh: Bool = false) -> NSRunningApplication? {
+        if let cached = cachedAntigravityIdeApp, !cached.isTerminated {
+            return cached
+        }
+        cachedAntigravityIdeApp = nil
+        let now = Date()
+        if !forceRefresh {
+            guard now.timeIntervalSince(lastAntigravityIdeLookupTime) >= 2.0 else {
+                return nil
+            }
+        }
+        lastAntigravityIdeLookupTime = now
+        let found = NSWorkspace.shared.runningApplications.first(where: { isAntigravityIdeApp($0) })
+        cachedAntigravityIdeApp = found
+        return found
     }
 
     /// 判断目标运行应用是否属于 Antigravity 桌面端或悬浮窗自身

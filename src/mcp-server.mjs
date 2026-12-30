@@ -8,10 +8,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareStdio } from './mcp-stdio.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { isClientEnabled, loadConfig, resolveDataDir, saveConfigPatch } from './config.mjs';
+import { isClientEnabled, loadConfig, saveConfigPatch } from './config.mjs';
 import {
   buildPanelPayload,
   dismissThreadSuggestions,
@@ -24,8 +25,8 @@ import {
 import { detectClientKind, resolveConversationAppDataDir, resolveTranscriptPath } from './transcript.mjs';
 import { spawnWorkerDetached } from './hook.mjs';
 import { resolveTitleDataDir, setTitleLockState } from './title-sync.mjs';
-import { inspectLegacyPlugins, migrateLegacyDataIfNeeded } from './migration.mjs';
-import { ensureOverlayRunning, syncOverlayWithConfig } from './overlay.mjs';
+import { inspectLegacyPlugins } from './migration.mjs';
+import { syncOverlayWithConfig } from './overlay.mjs';
 import { createTranslator, resolveLocale, t, translateSkipReason } from './i18n.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -65,23 +66,7 @@ export function readPluginVersion(pluginRoot) {
   return '0.0.0';
 }
 
-/**
- * 从命令行参数中解析 `--data-dir=...` 或 `--data-dir <path>`。
- * @param {string[]} argv 命令行参数切片
- * @returns {string | undefined} 解析出的数据目录参数或 undefined
- */
-export function parseDataDirArg(argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith('--data-dir=')) {
-      return arg.slice('--data-dir='.length);
-    }
-    if (arg === '--data-dir' && argv[i + 1]) {
-      return argv[i + 1];
-    }
-  }
-  return undefined;
-}
+export { parseDataDirArg } from './mcp-stdio.mjs';
 
 /**
  * 读取面板 HTML 资源；若构建产物尚不存在，返回友好降级 HTML 而不抛出未捕获异常。
@@ -560,21 +545,7 @@ export function createNextPromptServer(options) {
  * @returns {Promise<void>} 服务连接启动完成
  */
 async function startStdioServer() {
-  const cliDataDir = parseDataDirArg(process.argv.slice(2));
-  const dataDir = resolveDataDir(cliDataDir);
-  try {
-    await migrateLegacyDataIfNeeded(dataDir);
-  } catch {
-    // 忽略懒迁移异常，保证 MCP Server 稳定启动
-  }
-  try {
-    const cfg = loadConfig(dataDir);
-    if (cfg.overlayEnabled) {
-      ensureOverlayRunning(dataDir, PLUGIN_ROOT);
-    }
-  } catch {
-    // 忽略悬浮窗启动异常，保证 MCP Server 稳定接入宿主
-  }
+  const dataDir = await prepareStdio(PLUGIN_ROOT);
   const server = createNextPromptServer({ dataDir, pluginRoot: PLUGIN_ROOT });
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -604,7 +575,7 @@ function isDirectCliEntry(modulePath) {
   return normalizePath(process.argv[1]) === normalizePath(modulePath);
 }
 
-if (isDirectCliEntry(__filename)) {
+if (!globalThis.__NEXT_PROMPT_MCP_BUNDLE__ && isDirectCliEntry(__filename)) {
   startStdioServer().catch(
     /**
      * 捕获 MCP 服务启动异常并输出到 stderr（不污染 stdio 协议流）。

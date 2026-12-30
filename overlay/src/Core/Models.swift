@@ -19,6 +19,8 @@ struct ConversationSummary: Codable, Equatable {
     let status: String
     let updatedAt: Double
     let suggestionCount: Int
+    /// 会话关联的工作区路径（向后兼容旧版 index.json）
+    let cwd: String?
 }
 
 /// 索引文件结构
@@ -67,18 +69,19 @@ enum HostConversationSyncState: Equatable {
 
 /// 单会话宿主元信息轻量缓存（基于 threads/<cid>.json 的 mtime 与文件大小，避免 0.9s 轮询重复解码 JSON）
 struct CachedThreadHostMeta: Equatable {
-    let mtime: Date
-    let fileSize: UInt64
+    let stamp: OverlayFileStamp
+    let sourceAppBundleId: String
     let appDataDir: String
     let transcriptPath: String
     let status: String
+    /// 会话关联的工作区目录路径（供旧索引回退提取项目名称）
+    let cwd: String
 }
 
 /// 单会话 annotations/<cid>.pbtxt 元信息缓存（同时缓存归档标记与 last_user_view_time，文件未变化时零读取）
 struct CachedArchiveCheck: Equatable {
     let path: String
-    let mtime: Date
-    let fileSize: UInt64
+    let stamp: OverlayFileStamp
     let isArchived: Bool
     /// pbtxt 中 last_user_view_time 的秒级时间戳（无字段时为 0）
     let lastViewSeconds: Int64
@@ -112,6 +115,12 @@ struct PluginConfig: Codable {
     let overlaySyncFocusedConversation: Bool?
     /// 多 Tab 跨端预测加载中是否立即切换到目标 Tab（关闭时等待成功或失败后再切换）
     let overlaySwitchTabWhileGenerating: Bool?
+    /// 竖向展开态是否显示各分区标题（会话列表 / 预测建议 / 模型配额，默认开启）
+    let overlayShowSectionHeaders: Bool?
+    /// 竖向会话列表默认可见行数（1..20，默认 5，超出滚动）
+    let overlayVisibleSessions: Int?
+    /// 竖向会话列表显示总数上限（1..20，默认 20，仅影响列表渲染）
+    let overlayMaxSessions: Int?
     /// 是否在 Antigravity APP / IDE 输入框旁显示跟随的快捷优化小图标
     let overlayOptimizeAnchorEnabled: Bool?
     /// 自定义全局快捷键映射（键名 -> 规范快捷键字符串，空串表示禁用）
@@ -365,12 +374,34 @@ struct PromptOptimizeState: Equatable {
     var originalText: String = ""
     var readSource: InputInjector.PromptReadSource = .inputBox
     var targetClient: ClientFilterTab = .app
+    /// 来源是否为 Antigravity APP / IDE（第三方通用应用为 false，不注入会话上下文且不显示自动发送）
+    var isAntigravityTarget: Bool = true
+    /// 当前是否为「选中部分文本」局部优化模式
+    var isSelectionOptimize: Bool = false
+    /// 同输入框选区前文只读参考（截断 <=300 字符）
+    var selectionContextBefore: String? = nil
+    /// 同输入框选区后文只读参考（截断 <=300 字符）
+    var selectionContextAfter: String? = nil
+    /// 原选区自带的前导空白（局部纯文本替换时原样保留，防止吞掉英文/句中分隔空格）
+    var selectionLeadingWhitespace: String = ""
+    /// 原选区自带的尾随空白（局部纯文本替换时原样保留，防止吞掉英文/句中分隔空格）
+    var selectionTrailingWhitespace: String = ""
+    /// 原生纯文本选区在输入框中的 UTF-16 起始偏移（用于 AX 精确重选支持连续换档与还原原文）
+    var selectionReplaceLocation: Int? = nil
+    /// 上一次写入选区内容的 UTF-16 长度
+    var selectionLastAppliedLength: Int = 0
+    /// 选区是否已执行过至少一次回填替换
+    var selectionHasAppliedOnce: Bool = false
+    /// 富文本 / 含芯片选区优先走 ⌘Z 撤销换档，避免 AX range 偏移错位误伤芯片
+    var preferUndoForSelectionReplace: Bool = false
     var targetAppPid: pid_t? = nil
     var targetAppBundleId: String? = nil
     var targetAppName: String? = nil
     var tmuxPane: String? = nil
     var tmuxSocket: String? = nil
     var tmuxLineCount: Int = 1
+    /// 富文本输入框快照（含 Skill / @文件 等 Lexical 胶囊节点；非空时优先走原生富文本保真回填）
+    var richSnapshot: LexicalRichSnapshot? = nil
     var conversationId: String? = nil
     var cwd: String? = nil
     var options: [SuggestionItem] = []
@@ -378,6 +409,45 @@ struct PromptOptimizeState: Equatable {
     var errorMessage: String? = nil
     var usedContext: Bool = false
     var modelUsed: String? = nil
+
+    /// 当前优化上下文是否源自真实 CLI 终端通道（tmux 输入行或终端选区），防止第三方应用受当前 UI Tab 影响被误判为终端
+    var isCliTerminalTarget: Bool {
+        readSource == .tmuxInput || readSource == .terminalSelection
+    }
+
+    /// 当前优化上下文是否允许「填入并发送（自动按回车）」：
+    /// Antigravity、CLI 终端及微信等白名单自绘应用全量优化（`.opaqueInputBox`）放行发送，局部选区与其他第三方通用输入框保持仅填入
+    var allowAutoSend: Bool {
+        !isSelectionOptimize && (isAntigravityTarget || isCliTerminalTarget || readSource == .opaqueInputBox)
+    }
+
+    /// 将局部纯文本选区的优化结果重新包裹原始前导与尾随空白，避免替换后吞掉相邻分隔空格
+    /// - Parameter coreText: 去首尾空白后的核心文本
+    /// - Returns: 恢复首尾空白后的实际写入文本
+    func wrappingSelectionWhitespace(_ coreText: String) -> String {
+        guard isSelectionOptimize, readSource != .richSelection else {
+            return coreText
+        }
+        return "\(selectionLeadingWhitespace)\(coreText)\(selectionTrailingWhitespace)"
+    }
+
+    /// 序列化选区前后文参考为 JSON 字符串，供 `cli.mjs optimize --selection-context-json` 透传给模型
+    /// - Returns: JSON 字符串；无前后文参考时返回 nil
+    func selectionContextJsonString() -> String? {
+        var obj: [String: String] = [:]
+        if let before = selectionContextBefore?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
+            obj["before"] = before
+        }
+        if let after = selectionContextAfter?.trimmingCharacters(in: .whitespacesAndNewlines), !after.isEmpty {
+            obj["after"] = after
+        }
+        guard !obj.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
+    }
 
     /// 空闲初始状态实例
     static let idle = PromptOptimizeState()

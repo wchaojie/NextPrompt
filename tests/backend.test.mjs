@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { buildMcpBundle, buildMcpRelay } from '../overlay/build-mcp.mjs';
 import {
   AVAILABLE_MODELS,
   DEFAULT_CONFIG,
@@ -50,6 +52,7 @@ import {
 import {
   applyCombinedTitleResult,
   evaluateTitleEligibility,
+  needsFormatMigration,
   normalizeTitleProjectPrefix,
   readTitleThreadState,
   replacePbtxtTitle,
@@ -71,6 +74,7 @@ import {
   _workerEnv,
   extractJsonObject,
   predictSuggestions,
+  runProcessAsync,
   sanitizeSuggestions,
 } from '../src/predictor.mjs';
 import { handleHookEvent, runWorker } from '../src/hook.mjs';
@@ -137,6 +141,9 @@ test('配置读写、默认模型与安全校验', (t) => {
   assert.equal(initial.overlayScale, 1.0);
   assert.equal(initial.overlaySyncFocusedConversation, true);
   assert.equal(initial.overlaySwitchTabWhileGenerating, false);
+  assert.equal(initial.overlayShowSectionHeaders, true);
+  assert.equal(initial.overlayVisibleSessions, 5);
+  assert.equal(initial.overlayMaxSessions, 20);
   assert.ok(AVAILABLE_MODELS.some(
     /**
      * 校验可选模型列表中包含默认 helium-low 模型。
@@ -152,6 +159,9 @@ test('配置读写、默认模型与安全校验', (t) => {
     enableCli: true,
     enableIde: false,
     overlaySwitchTabWhileGenerating: true,
+    overlayShowSectionHeaders: false,
+    overlayVisibleSessions: 4,
+    overlayMaxSessions: 12,
     model: 'gemini-helium-medium',
     suggestionCount: 2,
   });
@@ -160,10 +170,19 @@ test('配置读写、默认模型与安全校验', (t) => {
   assert.equal(updated.enableCli, true);
   assert.equal(updated.enableIde, false);
   assert.equal(updated.overlaySwitchTabWhileGenerating, true);
+  assert.equal(updated.overlayShowSectionHeaders, false);
+  assert.equal(updated.overlayVisibleSessions, 4);
+  assert.equal(updated.overlayMaxSessions, 12);
   assert.equal(updated.model, 'gemini-helium-medium');
   assert.equal(updated.suggestionCount, 2);
   assert.deepEqual(loadConfig(dataDir), updated);
   assert.throws(() => validateConfig({ overlaySwitchTabWhileGenerating: 'yes' }), /布尔值|boolean/i);
+  assert.throws(() => validateConfig({ overlayShowSectionHeaders: 'no' }), /布尔值|boolean/i);
+  assert.throws(() => validateConfig({ overlayVisibleSessions: 0 }));
+  assert.throws(() => validateConfig({ overlayVisibleSessions: 21 }));
+  assert.throws(() => validateConfig({ overlayMaxSessions: 0 }));
+  assert.throws(() => validateConfig({ overlayMaxSessions: 21 }));
+  assert.throws(() => validateConfig({ overlayVisibleSessions: 3.5 }));
 
   // 三端开关硬约束：不能同时关闭 APP / CLI / IDE
   assert.throws(
@@ -246,9 +265,9 @@ test('transcript 解析、pbtxt 标题、指纹去重与防递归目录过滤', 
   fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
   fs.mkdirSync(path.dirname(pbtxtPath), { recursive: true });
 
-  fs.writeFileSync(pbtxtPath, 'title:"🧩 后端｜实现下一步提示词" archived:false\n', 'utf8');
+  fs.writeFileSync(pbtxtPath, 'title:"🛠️ 后端｜实现下一步提示词" archived:false\n', 'utf8');
   assert.equal(parsePbtxtTitle('title:"Hello \\"World\\""'), 'Hello "World"');
-  assert.equal(await readConversationTitle(cid, appDataDir, { useRpc: false }), '🧩 后端｜实现下一步提示词');
+  assert.equal(await readConversationTitle(cid, appDataDir, { useRpc: false }), '🛠️ 后端｜实现下一步提示词');
 
   // 验证用户输入标签清理与助手文本清理
   const rawUser = '<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA><USER_REQUEST>先帮我排查一下登录超时<SYSTEM_MESSAGE>hidden</SYSTEM_MESSAGE></USER_REQUEST>';
@@ -481,6 +500,138 @@ test('JSON 提取、建议清洗边界、隔离环境变量、模型 Fallback �
   }
 });
 
+test('cleanupEphemeralSessions 异步触发不阻塞返回，生产路径 detached 不拖住短生命周期进程退出', async (t) => {
+  const hostCid = '11111111-2222-4333-8444-555555555555';
+  const ephemeralCid = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+  let cleanupStarted = false;
+  let releaseCleanup;
+  const cleanupGate = new Promise(
+    /**
+     * 构造受控挂起的清理 Promise，验证预测结果不会等待其完成。
+     * @param {() => void} resolve 放行函数
+     */
+    (resolve) => {
+      releaseCleanup = resolve;
+    },
+  );
+
+  /**
+   * 模拟慢清理与清理失败的 runner，验证 predictSuggestions 立即返回且不抛未处理拒绝。
+   * @param {string} _binary 二进制路径
+   * @param {string[]} args 命令行参数
+   * @returns {Promise<{ code: number, stdout: string, stderr: string, timedOut: boolean }>} 模拟结果
+   */
+  const slowCleanupRunner = async (_binary, args) => {
+    if (args[0] === 'conversations' && args[1] === 'clean') {
+      cleanupStarted = true;
+      await cleanupGate;
+      throw new Error('simulated cleanup failure');
+    }
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        conversation_id: ephemeralCid,
+        response: JSON.stringify({
+          suggestions: [{ tag: '继续', prompt: '继续验证异步清理路径', reason: '非阻塞' }],
+        }),
+      }),
+      stderr: '',
+      timedOut: false,
+    };
+  };
+
+  const startedAt = Date.now();
+  const res = await predictSuggestions({
+    conversationId: hostCid,
+    context: { recent_turns: [{ id: '1', messages: [{ role: 'user', text: '测试' }] }], suggestion_count: 1 },
+    config: { ...DEFAULT_CONFIG },
+    pluginRoot: PLUGIN_ROOT,
+    binary: '/mock/bin/agy',
+    runner: slowCleanupRunner,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(res.suggestions.length, 1);
+  assert.equal(cleanupStarted, true, '应已异步触发清理调用');
+  assert.ok(elapsedMs < 500, `预测返回不应被挂起的清理阻塞，实际耗时 ${elapsedMs}ms`);
+  // 放行并触发清理内部异常，确保被静默吞掉不会引起未处理拒绝
+  releaseCleanup();
+  await new Promise(
+    /** 等待微任务队列排空以确认无未处理拒绝 */
+    (resolve) => setTimeout(resolve, 20),
+  );
+
+  // 真实子进程集成测试：短生命周期 Node 进程调用生产路径（不传 runner），
+  // 假 agy 在 clean 时延迟 2500ms 写标记文件；验证父进程不必等 2500ms 即刻退出，且后台清理仍会完成。
+  const tmpDir = createTempDir(t);
+  const markerFile = path.join(tmpDir, 'cleaned.txt');
+  const fakeAgyPath = path.join(tmpDir, 'fake-agy.mjs');
+  const childDriverPath = path.join(tmpDir, 'driver.mjs');
+
+  fs.writeFileSync(
+    fakeAgyPath,
+    [
+      `#!${process.execPath}`,
+      "import fs from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      "if (args[0] === 'conversations' && args[1] === 'clean') {",
+      '  setTimeout(() => {',
+      `    fs.writeFileSync(${JSON.stringify(markerFile)}, args.join(' '), 'utf8');`,
+      '  }, 2500);',
+      '} else {',
+      '  process.stdout.write(JSON.stringify({',
+      "    status: 'SUCCESS',",
+      `    conversation_id: ${JSON.stringify(ephemeralCid)},`,
+      '    response: JSON.stringify({ suggestions: [{ tag: "验证", prompt: "后台清理验证通过", reason: "快速返回" }] }),',
+      '  }));',
+      '}',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+  const predictorModuleUrl = new URL('../src/predictor.mjs', import.meta.url).href;
+  const configModuleUrl = new URL('../src/config.mjs', import.meta.url).href;
+  fs.writeFileSync(
+    childDriverPath,
+    [
+      `import { predictSuggestions } from ${JSON.stringify(predictorModuleUrl)};`,
+      `import { DEFAULT_CONFIG } from ${JSON.stringify(configModuleUrl)};`,
+      'const res = await predictSuggestions({',
+      `  conversationId: ${JSON.stringify(hostCid)},`,
+      '  context: { recent_turns: [{ id: "1", messages: [{ role: "user", text: "hi" }] }], suggestion_count: 1 },',
+      '  config: { ...DEFAULT_CONFIG },',
+      `  pluginRoot: ${JSON.stringify(PLUGIN_ROOT)},`,
+      `  binary: ${JSON.stringify(fakeAgyPath)},`,
+      '});',
+      'process.stdout.write(JSON.stringify({ count: res.suggestions.length }));',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const procStart = Date.now();
+  const procRes = await runProcessAsync(process.execPath, [childDriverPath], { timeoutMs: 5000 });
+  const procElapsedMs = Date.now() - procStart;
+
+  assert.equal(procRes.code, 0, `driver 应正常退出，stderr=${procRes.stderr}`);
+  assert.equal(JSON.parse(procRes.stdout).count, 1);
+  assert.ok(procElapsedMs < 2000, `短生命周期父进程不应等待 2500ms 后台清理完成，实际耗时 ${procElapsedMs}ms`);
+  assert.equal(fs.existsSync(markerFile), false, '父进程退出瞬间后台清理尚未完成，证明未阻塞等待');
+
+  // 轮询等待后台 detached 清理子进程完成并写入标记文件
+  const waitDeadline = Date.now() + 5000;
+  while (!fs.existsSync(markerFile) && Date.now() < waitDeadline) {
+    await new Promise(
+      /** 轮询间隔 */
+      (resolve) => setTimeout(resolve, 50),
+    );
+  }
+  assert.equal(fs.existsSync(markerFile), true, '后台 detached 清理子进程应在父进程退出后完成清理');
+  assert.ok(fs.readFileSync(markerFile, 'utf8').includes(ephemeralCid));
+});
+
 test('UUID 防穿越、文件锁互斥/过期清理、并发槽位与索引裁剪', async (t) => {
   const dataDir = createTempDir(t);
 
@@ -588,6 +739,7 @@ test('UUID 防穿越、文件锁互斥/过期清理、并发槽位与索引裁�
     saveThreadState(dataDir, cid, {
       title: `会话 ${i}`,
       status: 'ready',
+      cwd: `/tmp/project-${i}`,
       suggestions: [{ id: 's1', tag: '继续', prompt: `第 ${i} 条提示词`, reason: '测试' }],
       updatedAt: 1700000000000 + i * 1000,
     });
@@ -595,6 +747,7 @@ test('UUID 防穿越、文件锁互斥/过期清理、并发槽位与索引裁�
   const index = readIndex(dataDir);
   assert.equal(Object.keys(index.conversations).length, MAX_RECENT_CONVERSATIONS);
   assert.equal(index.latestConversationId, '11111111-2222-4333-8444-000000000025');
+  assert.equal(index.conversations['11111111-2222-4333-8444-000000000025'].cwd, '/tmp/project-25');
 });
 
 test('Stop Hook 快速标记 generating、事件过滤与 Worker 状态流转', async (t) => {
@@ -727,7 +880,8 @@ test('Stop Hook 快速标记 generating、事件过滤与 Worker 状态流转', 
   assert.equal(predictCallCount, 1);
 });
 
-test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t) => {
+/** 同一组客户端请求分别验证源码入口与离线包的延迟加载及接管行为。 */
+async function verifyStdio(t, bundled = false) {
   const root = createTempDir(t);
   const dataDir = path.join(root, 'mcp-data');
   const htmlPath = path.join(root, 'panel.html');
@@ -747,7 +901,29 @@ test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t
     updatedAt: 1700000100000,
   });
 
-  const serverScript = path.join(PLUGIN_ROOT, 'src', 'mcp-server.mjs');
+  const serverScript = bundled
+    ? path.join(root, 'dist', 'mcp-server.mjs')
+    : path.join(PLUGIN_ROOT, 'src', 'mcp-server.mjs');
+  if (bundled) {
+    await buildMcpBundle(serverScript);
+    fs.cpSync(path.join(PLUGIN_ROOT, 'locales'), path.join(root, 'locales'), { recursive: true });
+    // 错误的客户端能力必须在首次握手时就被 SDK 拒绝，不能等到调用工具时才断开。
+    const invalid = spawnSync(process.execPath, [serverScript, `--data-dir=${dataDir}`], {
+      env: { ...process.env, AGY_NEXT_PROMPT_DISABLE_OVERLAY: '1' },
+      input: JSON.stringify({
+        jsonrpc: '2.0', method: 'initialize', id: 0,
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: { roots: { listChanged: 'invalid' } },
+          clientInfo: { name: 'test', version: '1' },
+        },
+      }) + '\n',
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(invalid.status, 0, invalid.stderr);
+    assert.ok(JSON.parse(invalid.stdout).error);
+  }
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [serverScript, `--data-dir=${dataDir}`],
@@ -813,7 +989,13 @@ test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t
   assert.equal(panelRes.mimeType, PANEL_MIME_TYPE);
   assert.equal(panelRes._meta?.ui?.prefersBorder, false);
 
-  const readRes = await client.readResource({ uri: PANEL_RESOURCE_URI });
+  const [readRes, afterTools, afterResources] = await Promise.all([
+    client.readResource({ uri: PANEL_RESOURCE_URI }),
+    client.listTools(),
+    client.listResources(),
+  ]);
+  assert.deepEqual(afterTools, toolsResult, '接管后工具定义不得变化');
+  assert.deepEqual(afterResources, resourcesResult, '接管后资源定义不得变化');
   assert.equal(readRes.contents.length, 1);
   assert.equal(readRes.contents[0].mimeType, PANEL_MIME_TYPE);
   assert.ok(readRes.contents[0].text.includes('Next Prompt Panel'));
@@ -877,6 +1059,75 @@ test('MCP Server 端到端 stdio 握手、资源与工具契约验证', async (t
   // 验证直接通过 buildPanelPayload 读取与 MCP 返回一致
   const directPayload = buildPanelPayload(dataDir, { conversationId: cid });
   assert.equal(directPayload.active.status, 'idle');
+}
+
+test('源码 MCP 端到端握手、资源与工具契约', verifyStdio);
+test('离线 MCP 枚举后并发接管、资源与工具契约',
+  /** 在临时目录构建真实单文件服务。 */
+  async (t) => verifyStdio(t, true),
+);
+
+test('共享 MCP 并发选主、会话隔离、首客户端退出、故障恢复与回收', {
+  skip: process.platform !== 'darwin' || typeof process.execve !== 'function', timeout: 30000,
+},
+/** 在临时目录启动真实转发器，所有测试连接都使用相同的初始请求编号。 */
+async (t) => {
+  const root = fs.realpathSync(createTempDir(t));
+  const entry = path.join(root, 'dist', 'mcp-server.mjs');
+  await buildMcpBundle(entry);
+  buildMcpRelay(path.join(root, 'dist', 'mcp-relay'));
+  fs.cpSync(path.join(PLUGIN_ROOT, 'locales'), path.join(root, 'locales'), { recursive: true });
+  const clients = [];
+  /** 核对指定测试目录的服务端进程，不依赖实现内部计数器。 */
+  function daemons() {
+    const pids = [];
+    for (const line of execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).split('\n')) {
+      if (line.includes(entry + ' --np-shared ')) pids.push(Number(line.trim().split(/\s+/)[0]));
+    }
+    return pids;
+  }
+  /** 每条连接使用不同面板内容，验证同编号并发请求不会串流或共享环境。 */
+  async function open(id, dir = 'data', direct = false) {
+    const html = path.join(root, id + '.html');
+    const text = id + '界'.repeat(80000);
+    fs.writeFileSync(html, text);
+    const client = new Client({ name: id, version: '1' });
+    clients.push(client);
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [entry, '--data-dir=' + path.join(root, dir)],
+      env: {
+        AGY_NEXT_PROMPT_DISABLE_SHARED: direct ? '1' : '0',
+        AGY_NEXT_PROMPT_DISABLE_OVERLAY: '1', AGY_NEXT_PROMPT_PANEL_HTML: html,
+      },
+    }));
+    assert.ok((await client.listTools()).tools.length);
+    assert.equal((await client.readResource({ uri: 'ui://next-prompt/panel.html' })).contents[0].text, text);
+    return client;
+  }
+  try {
+    const [first, second, third] = await Promise.all([open('A'), open('B'), open('C')]);
+    const original = daemons();
+    assert.equal(original.length, 1);
+    await first.close();
+    await Promise.all([second.ping(), third.ping()]);
+    assert.deepEqual(daemons(), original);
+    const direct = await open('D', 'data', true);
+    assert.deepEqual(daemons(), original);
+    await direct.close();
+    const other = await open('E', 'other');
+    assert.equal(daemons().length, 2);
+    process.kill(original[0], 'SIGTERM');
+    await delay(250);
+    await other.ping();
+    const replacement = await open('F');
+    await replacement.ping();
+    assert.equal(daemons().length, 2);
+    assert.ok(!daemons().includes(original[0]));
+  } finally {
+    for (const client of clients) await client.close();
+  }
+  await delay(5500);
+  assert.deepEqual(daemons(), []);
 });
 
 test('hook 子进程标准输入输出、面板降级 HTML 与 regenerate_suggestions 派生验证', async (t) => {
@@ -1097,15 +1348,20 @@ test('单次合并调用（会话标题 + 下一步建议）校验、外部改�
   const appDataDir = path.join(root, '.gemini', 'antigravity');
   const cid = '55555555-6666-4777-8888-999999999999';
 
-  // 1. 标题格式校验与项目前缀去重
-  assert.equal(validateTitleCandidate({ action: 'rename', title: '🧩 悬浮窗｜单次合并调用', reason: '主线' }, '')?.title, '🧩 悬浮窗｜单次合并调用');
+  // 1. 标题格式校验与项目前缀去重（含无 \uFE0F 变体符归一化与旧开发图标迁移判定）
+  assert.equal(validateTitleCandidate({ action: 'rename', title: '🛠️ 悬浮窗｜单次合并调用', reason: '主线' }, '')?.title, '🛠️ 悬浮窗｜单次合并调用');
+  assert.equal(validateTitleCandidate({ action: 'rename', title: '🛠 悬浮窗｜无变体符兼容', reason: '兼容' }, '')?.title, '🛠️ 悬浮窗｜无变体符兼容');
+  assert.equal(validateTitleCandidate({ action: 'rename', title: '⚙ 本地代理｜无变体符兼容', reason: '兼容' }, '')?.title, '⚙️ 本地代理｜无变体符兼容');
+  assert.equal(validateTitleCandidate({ action: 'rename', title: `🛠 ${'a'.repeat(22)}｜${'b'.repeat(22)}`, reason: '补齐后超48字符' }, ''), null);
+  assert.equal(needsFormatMigration('🧩 悬浮窗｜旧图标迁移'), true);
+  assert.equal(needsFormatMigration('🛠️ 悬浮窗｜已迁移标题'), false);
   assert.equal(validateTitleCandidate({ action: 'rename', title: '缺少emoji｜结构', reason: '坏' }, ''), null);
-  assert.equal(validateTitleCandidate({ action: 'rename', title: '🧩 含路径｜/Users/test', reason: '坏' }, ''), null);
+  assert.equal(validateTitleCandidate({ action: 'rename', title: '🛠️ 含路径｜/Users/test', reason: '坏' }, ''), null);
   assert.equal(
-    normalizeTitleProjectPrefix({ action: 'rename', title: '🧩 Maple 邮箱登录｜修复过期', reason: '' }, 'Maple').title,
-    '🧩 邮箱登录｜修复过期',
+    normalizeTitleProjectPrefix({ action: 'rename', title: '🛠️ Maple 邮箱登录｜修复过期', reason: '' }, 'Maple').title,
+    '🛠️ 邮箱登录｜修复过期',
   );
-  assert.equal(replacePbtxtTitle('pinned: true', '🧩 新标题｜目标'), 'title:"🧩 新标题｜目标" pinned: true');
+  assert.equal(replacePbtxtTitle('pinned: true', '🛠️ 新标题｜目标'), 'title:"🛠️ 新标题｜目标" pinned: true');
 
   // 2. 准备 transcript 与初始 pbtxt，通过单次合并 worker 同时更新标题并生成建议
   const transcriptPath = path.join(appDataDir, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
@@ -1133,7 +1389,7 @@ test('单次合并调用（会话标题 + 下一步建议）校验、外部改�
     modelCalls += 1;
     capturedContext = params.context;
     return {
-      titleCandidate: { action: 'rename', title: '🧩 agy-next-prompt｜合并标题调用', reason: '单次合并维护' },
+      titleCandidate: { action: 'rename', title: '🛠️ agy-next-prompt｜合并标题调用', reason: '单次合并维护' },
       suggestions: [
         { id: 's1', tag: '跑测试', prompt: '先运行 npm test 验证单次合并调用逻辑', reason: '验证合并主线' },
       ],
@@ -1151,10 +1407,10 @@ test('单次合并调用（会话标题 + 下一步建议）校验、外部改�
   assert.equal(modelCalls, 1, '合并模式应只触发 1 次模型调用');
   assert.equal(capturedContext.title_enabled, true);
   assert.equal(res1.status, 'ready');
-  assert.equal(res1.title, '🧩 agy-next-prompt｜合并标题调用');
+  assert.equal(res1.title, '🛠️ agy-next-prompt｜合并标题调用');
   assert.equal(res1.suggestions.length, 1);
-  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('title:"🧩 agy-next-prompt｜合并标题调用"'));
-  assert.equal(readTitleThreadState(titleDataDir, cid).last_generated_title, '🧩 agy-next-prompt｜合并标题调用');
+  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('title:"🛠️ agy-next-prompt｜合并标题调用"'));
+  assert.equal(readTitleThreadState(titleDataDir, cid).last_generated_title, '🛠️ agy-next-prompt｜合并标题调用');
 
   // 3. 模拟用户外部手动改名：下次检查应自动加锁保护，不再覆盖用户标题
   fs.writeFileSync(pbtxtPath, 'title:"用户手工固定标题"', 'utf8');
@@ -1180,7 +1436,7 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
   fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
   fs.mkdirSync(path.dirname(pbtxtPath), { recursive: true });
   fs.writeFileSync(transcriptPath, '', 'utf8');
-  fs.writeFileSync(pbtxtPath, 'title:"🧩 互斥保护｜自动让位"', 'utf8');
+  fs.writeFileSync(pbtxtPath, 'title:"🛠️ 互斥保护｜自动让位"', 'utf8');
 
   // 1. handleHookEvent 开启 enableCombinedTitle 时在 generating 状态写入 combinedTitle: true
   const spawned = [];
@@ -1229,8 +1485,8 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
   fs.writeFileSync(
     threadStatePath,
     JSON.stringify({
-      last_seen_title: '🧩 互斥保护｜自动让位',
-      last_generated_title: '🧩 互斥保护｜自动让位',
+      last_seen_title: '🛠️ 互斥保护｜自动让位',
+      last_generated_title: '🛠️ 互斥保护｜自动让位',
       last_turn_id: '12',
       policy_version: 1,
     }),
@@ -1239,7 +1495,7 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
   const sameTurn = evaluateTitleEligibility({
     conversationId: cid,
     titleDataDir,
-    meta: { title: '🧩 互斥保护｜自动让位', archived: false, isSubagent: false },
+    meta: { title: '🛠️ 互斥保护｜自动让位', archived: false, isSubagent: false },
     latestTurnId: '12',
     fromHook: true,
   });
@@ -1249,7 +1505,7 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
   // 4. applyCombinedTitleResult 在执行期间检测到外部标题变更或同轮已写入时拒绝覆写
   const staleRes = await applyCombinedTitleResult({
     conversationId: cid,
-    rawTitleCandidate: { action: 'rename', title: '🧩 并发覆写｜不应生效', reason: '竞态' },
+    rawTitleCandidate: { action: 'rename', title: '🛠️ 并发覆写｜不应生效', reason: '竞态' },
     currentTitle: '旧标题',
     projectHint: '',
     projectId: '',
@@ -1260,13 +1516,13 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
     env: {},
   });
   assert.equal(staleRes.status, 'stale_title_skipped');
-  assert.equal(staleRes.title, '🧩 互斥保护｜自动让位');
-  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('🧩 互斥保护｜自动让位'));
+  assert.equal(staleRes.title, '🛠️ 互斥保护｜自动让位');
+  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('🛠️ 互斥保护｜自动让位'));
 
   const sameTurnApply = await applyCombinedTitleResult({
     conversationId: cid,
-    rawTitleCandidate: { action: 'rename', title: '🧩 并发覆写｜不应生效', reason: '竞态' },
-    currentTitle: '🧩 互斥保护｜自动让位',
+    rawTitleCandidate: { action: 'rename', title: '🛠️ 并发覆写｜不应生效', reason: '竞态' },
+    currentTitle: '🛠️ 互斥保护｜自动让位',
     projectHint: '',
     projectId: '',
     latestTurnId: '12',
@@ -1276,7 +1532,7 @@ test('双插件自动互斥：combinedTitle 标记、同轮防重与并发防覆
     env: {},
   });
   assert.equal(sameTurnApply.status, 'same_user_turn_skipped');
-  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('🧩 互斥保护｜自动让位'));
+  assert.ok(fs.readFileSync(pbtxtPath, 'utf8').includes('🛠️ 互斥保护｜自动让位'));
 });
 
 test('通过符号链接路径直接调用 hook.mjs 时应正常触发 CLI 入口', (t) => {
@@ -1690,7 +1946,7 @@ test('宿主归档动态隐藏（取消归档恢复）与删除自动同步清�
   assert.equal(isPbtxtArchived('title:"Demo" archived:true last_user_view_time:{seconds:1}'), true);
   assert.equal(isPbtxtArchived('archived:true'), true);
   assert.equal(isPbtxtArchived('title:"Demo" archived:false'), false);
-  assert.equal(isPbtxtArchived('title:"🧩 悬浮窗｜支持 archived:true 同步" last_user_view_time:{seconds:1}'), false);
+  assert.equal(isPbtxtArchived('title:"🛠️ 悬浮窗｜支持 archived:true 同步" last_user_view_time:{seconds:1}'), false);
 
   saveConfigPatch(dataDir, { enableApp: true, enableCli: true, enableIde: false });
   const activeCid = 'aaaa1111-1111-4111-8111-111111111111';
@@ -1700,7 +1956,7 @@ test('宿主归档动态隐藏（取消归档恢复）与删除自动同步清�
 
   // 创建宿主会话文件
   fs.writeFileSync(path.join(convDir, `${activeCid}.db`), 'db');
-  fs.writeFileSync(path.join(annoDir, `${activeCid}.pbtxt`), 'title:"🧩 标题含 archived:true 字符"');
+  fs.writeFileSync(path.join(annoDir, `${activeCid}.pbtxt`), 'title:"🛠️ 标题含 archived:true 字符"');
   fs.writeFileSync(path.join(convDir, `${archiveCid}.db`), 'db');
   fs.writeFileSync(path.join(annoDir, `${archiveCid}.pbtxt`), 'title:"待归档会话" archived:false');
   fs.writeFileSync(path.join(convDir, `${deleteCid}.db`), 'db');

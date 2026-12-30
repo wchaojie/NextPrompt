@@ -4,14 +4,21 @@ import Foundation
 // MARK: - 用户交互、历史切换、状态反馈与展开动画
 
 extension OverlayController {
-    /// 点击垃圾桶按钮时弹出二次确认气泡，防止误清空历史记录；再次点击垃圾桶可收起气泡
-    /// - Parameter sender: 触发事件的垃圾桶按钮
+    /// 点击垃圾桶按钮或触发全局快捷键时，弹出二次确认气泡清空当前活跃分类的历史记录
+    /// - Parameter sender: 触发事件的锚点视图或按钮
     @objc func handleClearHistory(_ sender: Any?) {
-        let targetTab = activeClientTab
-        let idsSnapshot = recentConversationIds
+        handleClearTabHistory(tab: activeClientTab, anchor: sender as? NSView)
+    }
+
+    /// 针对指定客户端 Tab 弹出二次确认气泡以清空其历史建议记录；再次点击同一锚点可收起气泡
+    /// - Parameters:
+    ///   - tab: 目标客户端 Tab（支持直接清空未选中的 Tab 而不切走当前浏览视图）
+    ///   - anchor: 确认气泡锚定视图（胶囊右侧删除按钮或胶囊本身）
+    func handleClearTabHistory(tab: ClientFilterTab, anchor: NSView?) {
+        let idsSnapshot = historyIds(for: tab)
         guard !idsSnapshot.isEmpty else { return }
-        guard let anchor = sender as? NSView else {
-            performClearHistory(targetTab: targetTab, idsToRemove: idsSnapshot)
+        guard let anchor = anchor else {
+            performClearHistory(targetTab: tab, idsToRemove: idsSnapshot)
             return
         }
         if ConfirmBubblePresenter.shared.isVisible(for: anchor) {
@@ -19,10 +26,10 @@ extension OverlayController {
             return
         }
         ConfirmBubblePresenter.shared.show(
-            message: L("overlay.confirm.clearTab", ["tab": targetTab.label, "count": "\(idsSnapshot.count)"]),
+            message: L("overlay.confirm.clearTab", ["tab": tab.label, "count": "\(idsSnapshot.count)"]),
             anchor: anchor,
             onConfirm: { [weak self] in
-                self?.performClearHistory(targetTab: targetTab, idsToRemove: idsSnapshot)
+                self?.performClearHistory(targetTab: tab, idsToRemove: idsSnapshot)
             }
         )
     }
@@ -105,6 +112,9 @@ extension OverlayController {
             threadHostMetaCache.removeValue(forKey: cid)
             pbtxtArchiveCache.removeValue(forKey: cid)
             lastArchivedConversationIds.remove(cid)
+            unactedConversationIds.remove(cid)
+            lastObservedConversationStates.removeValue(forKey: cid)
+            lastReadySuggestionsDigest.removeValue(forKey: cid)
         }
         lastObservedTabNewestIds.removeValue(forKey: resolvedTab)
         unreadTabs.remove(resolvedTab)
@@ -210,6 +220,9 @@ extension OverlayController {
         threadHostMetaCache.removeValue(forKey: conversationId)
         pbtxtArchiveCache.removeValue(forKey: conversationId)
         lastArchivedConversationIds.remove(conversationId)
+        unactedConversationIds.remove(conversationId)
+        lastObservedConversationStates.removeValue(forKey: conversationId)
+        lastReadySuggestionsDigest.removeValue(forKey: conversationId)
         recentConversationIds = historyIds(for: activeClientTab)
         if wasViewingDeleted {
             selectedConversationId = nil
@@ -266,12 +279,14 @@ extension OverlayController {
         toastTargetItemId = nil
         toastShowPermissionAction = false
 
-        selectedConversationId = (targetIndex == 0) ? nil : recentConversationIds[targetIndex]
+        let targetCid = recentConversationIds[targetIndex]
+        unactedConversationIds.remove(targetCid)
+        selectedConversationId = (targetIndex == 0) ? nil : targetCid
         lastDataSignature = ""
-        refreshData(forceRender: true)
+        refreshData(forceRender: true, preserveCurrentViewing: false)
     }
 
-    /// 点击多条标题列表中的某一条会话：APP 端立即切换浮窗并激活 APP 内对应会话；IDE 端立即切换浮窗并聚焦 Antigravity IDE；CLI 端未选中切换、已选中聚焦来源终端
+    /// 点击多条标题列表中的某一条会话：立即清除该会话的未操作圆点；APP 端切换并激活对应会话；IDE 端切换并聚焦 Antigravity IDE；CLI 端未选中切换、已选中聚焦来源终端
     /// - Parameter conversationId: 被点击的会话 ID
     func handleSelectHistoryConversation(_ conversationId: String) {
         ConfirmBubblePresenter.shared.hide()
@@ -279,9 +294,12 @@ extension OverlayController {
             return
         }
         let wasAlreadySelected = (targetIndex == currentHistoryIndex)
+        let clearedUnacted = (unactedConversationIds.remove(conversationId) != nil)
+        let clearedTabUnread = (unreadTabs.remove(activeClientTab) != nil)
         let targetTitle = allHistorySummaries.first(where: { $0.conversationId == conversationId })?.title
         let isAppTab = (activeClientTab == .app)
         let isIdeTab = (activeClientTab == .ide)
+        let isCliTab = (activeClientTab == .cli)
 
         if !wasAlreadySelected {
             toastTimer?.invalidate()
@@ -293,20 +311,25 @@ extension OverlayController {
             selectedConversationId = (targetIndex == 0) ? nil : conversationId
             if isAppTab {
                 suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
-                lastObservedAppWindowTitle = nil
-                lastObservedAppFocusedCid = conversationId
             }
+            lastDataSignature = ""
+            refreshData(forceRender: true, preserveCurrentViewing: false)
+        } else if clearedUnacted || clearedTabUnread {
             lastDataSignature = ""
             refreshData(forceRender: true)
         }
 
         if isAppTab {
             suppressAppTitleSyncUntil = Date().addingTimeInterval(1.2)
-            lastObservedAppWindowTitle = nil
-            lastObservedAppFocusedCid = conversationId
             activateAntigravityConversation(conversationId: conversationId, title: targetTitle)
-        } else if isIdeTab || wasAlreadySelected {
+        } else if isIdeTab {
             performFocusAntigravity()
+        } else if isCliTab && wasAlreadySelected {
+            let cliBid = currentThread?.sourceAppBundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cliName = currentThread?.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cliBid.isEmpty || !cliName.isEmpty {
+                performFocusAntigravity()
+            }
         }
     }
 
@@ -347,7 +370,11 @@ extension OverlayController {
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if !pressed {
+                if pressed {
+                    // 仅在确实成功触发侧边栏切换后重置标题基线，避免切换失败时 1.2s 后被焦点轮询强行弹回原会话
+                    self.lastObservedAppWindowTitle = nil
+                    self.lastObservedAppFocusedCid = conversationId
+                } else {
                     self.showToast(L("overlay.toast.focusedNotFoundInSidebar"), showPermissionAction: false)
                 }
             }
@@ -548,7 +575,7 @@ extension OverlayController {
     /// - Returns: activated 表示是否找到并执行激活；switchedFromOtherApp 表示是否从其他应用切换过来
     @discardableResult
     func focusAntigravityDesktop() -> (activated: Bool, switchedFromOtherApp: Bool) {
-        guard let target = findRunningAntigravityApp() else {
+        guard let target = findRunningAntigravityApp(forceRefresh: true) else {
             return (false, false)
         }
         isAntigravityActive = true
@@ -561,7 +588,7 @@ extension OverlayController {
     /// - Returns: activated 表示是否找到并执行激活；switchedFromOtherApp 表示是否从其他应用切换过来
     @discardableResult
     func focusAntigravityIde(preferredCwd: String? = nil) -> (activated: Bool, switchedFromOtherApp: Bool) {
-        guard let target = findRunningAntigravityIdeApp() else {
+        guard let target = findRunningAntigravityIdeApp(forceRefresh: true) else {
             return (false, false)
         }
         let dirToken: String?
@@ -608,6 +635,10 @@ extension OverlayController {
         let sourceItems: [SuggestionItem]
         if isOptimizeMode {
             guard optimizeState.phase == .ready else { return }
+            // 选区优化或第三方通用文本输入框下禁用「填入并发送」热键，防止误按回车发送或换行
+            if autoSend && !optimizeState.allowAutoSend {
+                return
+            }
             sourceItems = optimizeState.options
         } else {
             // 当前会话正在预测新建议期间，禁止通过快捷键填入或发送旧建议
@@ -617,7 +648,8 @@ extension OverlayController {
         guard index >= 0, index < sourceItems.count else { return }
         let selected = sourceItems[index]
 
-        let deadline = Date().addingTimeInterval(autoSend ? 0.35 : 0.25)
+        // 双修饰键直接发送组合（如 rcmd+ropt+1）松手耗时更长，适度放宽等待上限，松开即立刻执行
+        let deadline = Date().addingTimeInterval(autoSend ? 0.80 : 0.45)
         /// 轮询等待物理修饰键松开，避免目标应用将后续 Cmd+V 误识别为组合键
         func waitAndFill() {
             let flags = CGEventSource.flagsState(.hidSystemState)
@@ -686,10 +718,11 @@ extension OverlayController {
         let trimmed = item.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let clearedUnread = (unreadTabs.remove(activeClientTab) != nil)
+        let clearedUnacted = currentThread.map { unactedConversationIds.remove($0.conversationId) != nil } ?? false
         let markedUsed = markSuggestionUsed(item, in: currentThread)
-        if clearedUnread || markedUsed {
+        if clearedUnread || clearedUnacted || markedUsed {
             lastDataSignature = ""
-            if markedUsed {
+            if markedUsed || clearedUnacted {
                 rebuildUI()
             }
         }
@@ -778,6 +811,9 @@ extension OverlayController {
     func performCopy(_ item: SuggestionItem) {
         markSuggestionUsed(item, in: currentThread)
         unreadTabs.remove(activeClientTab)
+        if let cid = currentThread?.conversationId {
+            unactedConversationIds.remove(cid)
+        }
         InputInjector.copyToPasteboard(item.prompt)
         showToast(L("overlay.toast.copied"), targetItemId: item.id, showPermissionAction: false)
     }
@@ -1057,7 +1093,7 @@ extension OverlayController {
         activeClientTab = tab
         selectedConversationId = nil
         lastDataSignature = ""
-        refreshData(forceRender: true)
+        refreshData(forceRender: true, preserveCurrentViewing: false)
     }
 
     /// 响应右键菜单切换或清除手动预览姿态
@@ -1194,7 +1230,7 @@ extension OverlayController {
         triggerRegenerate(conversationId: currentThread?.conversationId ?? "")
     }
 
-    /// 点击失败会话标题行右侧的刷新按钮，强制重新生成该行对应会话的建议
+    /// 点击失败会话标题行右侧的刷新按钮，在后台强制重新生成该行对应会话的建议（不抢切当前正在查看的会话）
     /// - Parameter sender: 携带目标 conversationId 的按钮
     @objc func handleRegenerateHistoryTap(_ sender: NSButton) {
         let cid = sender.identifier?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1202,9 +1238,6 @@ extension OverlayController {
         guard !targetCid.isEmpty else {
             showToast(L("overlay.toast.noRegenerateTarget"), showPermissionAction: false)
             return
-        }
-        if targetCid != currentThread?.conversationId {
-            selectedConversationId = targetCid
         }
         triggerRegenerate(conversationId: targetCid)
     }
@@ -1225,6 +1258,7 @@ extension OverlayController {
             return
         }
 
+        unactedConversationIds.remove(cid)
         // 先在界面上给出即时反馈
         showToast(L("overlay.toast.regenerateTriggered"), showPermissionAction: false)
 
@@ -1664,6 +1698,10 @@ extension OverlayController {
     @objc func handleToggleAlwaysVisible() {
         ConfirmBubblePresenter.shared.hide()
         windowState.alwaysVisible.toggle()
+        // 取消置顶之前的可见性缓存可能已过期，先校准再决定是否展示。
+        if !windowState.alwaysVisible {
+            isAntigravityVisibleOnScreen = checkIsAntigravityVisibleOnScreen()
+        }
         saveWindowState()
         lastDataSignature = ""
         rebuildUI()

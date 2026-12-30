@@ -10,6 +10,7 @@ final class SuggestionCardView: NSView {
     private let isGenerating: Bool
     private let isDisabled: Bool
     private let isUsed: Bool
+    private let showSendButton: Bool
     private var isInteractionDisabled: Bool { isGenerating || isDisabled }
     private var isMutedAppearance: Bool { isUsed || isDisabled || isGenerating }
     private let onFill: (SuggestionItem) -> Void
@@ -59,6 +60,7 @@ final class SuggestionCardView: NSView {
         isGenerating: Bool = false,
         isDisabled: Bool = false,
         isUsed: Bool = false,
+        showSendButton: Bool = true,
         onExpandCompact: (() -> Void)? = nil,
         inlineToast: String? = nil,
         inlineToastIsWarning: Bool = false,
@@ -72,6 +74,7 @@ final class SuggestionCardView: NSView {
         self.isGenerating = isGenerating
         self.isDisabled = isDisabled
         self.isUsed = isUsed
+        self.showSendButton = showSendButton
         self.onFill = onFill
         self.onSend = onSend
         self.onCopy = onCopy
@@ -90,7 +93,7 @@ final class SuggestionCardView: NSView {
         } else if (0..<3).contains(index) {
             let shortcuts = OverlayShortcutConfig.current
             let fillPart = ShortcutBinding.tooltip(L("overlay.tip.clickFill"), shortcut: shortcuts.slotDisplay(for: .fillSuggestion, slot: slotNum))
-            if let sendSc = shortcuts.slotDisplay(for: .sendSuggestion, slot: slotNum) {
+            if showSendButton, let sendSc = shortcuts.slotDisplay(for: .sendSuggestion, slot: slotNum) {
                 computedToolTip = "\(fillPart) · \(L("overlay.tip.sendWithShortcut", ["shortcut": sendSc]))"
             } else {
                 computedToolTip = fillPart
@@ -371,7 +374,9 @@ final class SuggestionCardView: NSView {
         copyBtn.target = self
         copyBtn.action = #selector(handleCopyTap)
 
-        actionCol.addArrangedSubview(sendBtn)
+        if showSendButton {
+            actionCol.addArrangedSubview(sendBtn)
+        }
         actionCol.addArrangedSubview(copyBtn)
 
         addSubview(textCol)

@@ -62,6 +62,11 @@ import {
   syncOverlayWithConfig,
 } from './overlay.mjs';
 import {
+  ensureWarmupDaemonRunning,
+  getWarmupDaemonStatus,
+  stopWarmupDaemon,
+} from './warmup-daemon.mjs';
+import {
   getTmuxEnvironmentStatus,
   readPromptFromTmuxPane,
   replacePromptInTmuxPane,
@@ -134,6 +139,7 @@ export async function runDoctor(dataDir, conversationId, options = {}) {
     agyError,
     legacyPlugins,
     overlay: getOverlayStatus(dataDir, PLUGIN_ROOT),
+    warmup: await getWarmupDaemonStatus(dataDir, { env }),
     tmux: getTmuxEnvironmentStatus(),
   };
 
@@ -531,15 +537,63 @@ export async function runOptimizeCommand(positional, flags, dataDir, io = {}) {
     }
   }
 
+  let richTokens = null;
+  if (typeof flags['chips-json'] === 'string' && flags['chips-json'].trim()) {
+    try {
+      const parsedChips = JSON.parse(flags['chips-json']);
+      if (parsedChips && typeof parsedChips === 'object' && !Array.isArray(parsedChips)) {
+        const sanitized = {};
+        for (const [key, val] of Object.entries(parsedChips)) {
+          if (/^\[\[CHIP_\d+\]\]$/.test(key) && typeof val === 'string' && val.trim()) {
+            sanitized[key] = val.trim().slice(0, 80);
+          }
+        }
+        if (Object.keys(sanitized).length > 0) {
+          richTokens = sanitized;
+        }
+      }
+    } catch {
+      // 非法 chips-json 静默忽略，不影响主优化流程
+      richTokens = null;
+    }
+  }
+
+  let selectionContext = null;
+  if (typeof flags['selection-context-json'] === 'string' && flags['selection-context-json'].trim()) {
+    try {
+      const parsedSelCtx = JSON.parse(flags['selection-context-json']);
+      if (parsedSelCtx && typeof parsedSelCtx === 'object' && !Array.isArray(parsedSelCtx)) {
+        const ctxObj = {};
+        if (typeof parsedSelCtx.before === 'string' && parsedSelCtx.before.trim()) {
+          const normBefore = parsedSelCtx.before.replace(/\r\n?/g, '\n').trim();
+          ctxObj.before = normBefore.length > 300 ? normBefore.slice(normBefore.length - 300) : normBefore;
+        }
+        if (typeof parsedSelCtx.after === 'string' && parsedSelCtx.after.trim()) {
+          const normAfter = parsedSelCtx.after.replace(/\r\n?/g, '\n').trim();
+          ctxObj.after = normAfter.length > 300 ? normAfter.slice(0, 300) : normAfter;
+        }
+        if (ctxObj.before || ctxObj.after) {
+          selectionContext = ctxObj;
+        }
+      }
+    } catch {
+      // 非法 selection-context-json 静默忽略，不影响主优化流程
+      selectionContext = null;
+    }
+  }
+
   const optimizerFn = io.promptOptimizer || predictPromptOptimizations;
   try {
     const res = await optimizerFn({
       draft,
       conversationId,
       context: lightContext,
+      richTokens,
+      selectionContext,
       config,
       pluginRoot: PLUGIN_ROOT,
       dataDir,
+      env,
       modelOverride: modelOverride || undefined,
       optionCount: 3,
     });
@@ -713,9 +767,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     const config = loadConfig(dataDir, { env });
     const index = readIndex(dataDir);
     const titleDataDir = resolveTitleDataDir(env, dataDir);
+    const warmup = await getWarmupDaemonStatus(dataDir, { env });
     stdout.write(`${JSON.stringify({
       dataDir,
       config,
+      warmup,
       latestConversationId: index.latestConversationId,
       trackedCount: Object.keys(index.conversations).length,
       trackedTitleCount: countTrackedTitleStates(titleDataDir),
@@ -764,6 +820,24 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       return 0;
     }
     stdout.write(`${JSON.stringify(getOverlayStatus(dataDir, PLUGIN_ROOT), null, 2)}\n`);
+    return 0;
+  }
+
+  if (command === 'warmup') {
+    const action = positional[0] || 'status';
+    if (action === 'start') {
+      const cfg = loadConfig(dataDir, { env });
+      const agyBin = findAgyBinary(cfg.agyBin, env);
+      const res = ensureWarmupDaemonRunning({ dataDir, binary: agyBin, model: cfg.model, env });
+      stdout.write(`${JSON.stringify({ ...res, status: await getWarmupDaemonStatus(dataDir, { env }) }, null, 2)}\n`);
+      return 0;
+    }
+    if (action === 'stop') {
+      const res = await stopWarmupDaemon(dataDir);
+      stdout.write(`${JSON.stringify({ ...res, status: await getWarmupDaemonStatus(dataDir, { env }) }, null, 2)}\n`);
+      return 0;
+    }
+    stdout.write(`${JSON.stringify(await getWarmupDaemonStatus(dataDir, { env }), null, 2)}\n`);
     return 0;
   }
 
@@ -872,6 +946,13 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         syncOverlayWithConfig(dataDir, PLUGIN_ROOT, result);
       } catch {
         // 忽略悬浮窗启停异常
+      }
+    }
+    if (result.enabled === false && result.titleEnabled === false) {
+      try {
+        await stopWarmupDaemon(dataDir);
+      } catch {
+        // 忽略预热守护进程停止异常
       }
     }
     stdout.write(`${JSON.stringify({ dataDir, config: result }, null, 2)}\n`);

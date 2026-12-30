@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | **Español** | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Un complemento de asistencia unificado para Antigravity Desktop, IDE y `agy` CLI (ID del complemento: `next-prompt`, `v0.4.0`). Combina la **predicción de sugerencias para el siguiente prompt** y el **nombrado automático de conversaciones en segundo plano** (incluido el registro de uso y la Skill integrada `agy-title`) en un único complemento de Node.js. Al finalizar cada turno de conversación, un solo hook `Stop` enruta dinámicamente entre el **modo combinado (sugerencias + título)**, el **modo solo sugerencias** y el **modo solo título**, junto con un panel lateral MCP App, una ventana flotante dual nativa de macOS (`NextPrompt.app`) y una TUI complementaria para `tmux` en terminal.
+Un complemento de asistencia unificado para Antigravity Desktop, IDE y `agy` CLI (ID del complemento: `next-prompt`, `v0.5.0`). Combina la **predicción de sugerencias para el siguiente prompt** y el **nombrado automático de conversaciones en segundo plano** (incluido el registro de uso y la Skill integrada `agy-title`) en un único complemento de Node.js. Al finalizar cada turno de conversación, un solo hook `Stop` enruta dinámicamente entre el **modo combinado (sugerencias + título)**, el **modo solo sugerencias** y el **modo solo título**, junto con un panel lateral MCP App, una ventana flotante dual nativa de macOS (`NextPrompt.app`) y una TUI complementaria para `tmux` en terminal.
 
 ## Características principales
 
@@ -70,7 +70,7 @@ Requisitos:
 Descarga desde [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases):
 
 - **macOS (Apple Silicon e Intel Universal)**:
-  1. Descarga `NextPrompt-v0.4.0-macos-universal.dmg` (o `.zip`) y arrastra `NextPrompt.app` a `/Applications`.
+  1. Descarga `NextPrompt-v0.5.0-macos-universal.dmg` (o `.zip`) y arrastra `NextPrompt.app` a `/Applications`.
   2. Como la compilación de código abierto no está notarizada por Apple, elimina el atributo de cuarentena en el primer inicio si Gatekeeper la bloquea:
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Descarga desde [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases
 - **Linux / Debian (`tmux`) o despliegue manual sin conexión**:
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.4.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.5.0.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 
