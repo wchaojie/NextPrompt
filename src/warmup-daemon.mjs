@@ -17,7 +17,7 @@ import { atomicWriteJsonSync, readJsonObjectSync } from './config.mjs';
 import { isProcessAlive } from './overlay.mjs';
 import { tryAcquireLockSync, validateConversationId } from './storage.mjs';
 import {
-  _workerEnv,
+  predictionCommand,
   cleanupEphemeralSessions,
   findEphemeralCidsByTmpDir,
 } from './predictor.mjs';
@@ -374,9 +374,10 @@ class WarmSlot {
       '--sandbox',
     ];
     try {
-      this.child = spawn(this.binary, args, {
+      const command = predictionCommand(this.binary, args, this.baseEnv);
+      this.child = spawn(command.binary, command.args, {
         cwd: this.tmpDir,
-        env: _workerEnv(this.baseEnv),
+        env: command.env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -722,7 +723,7 @@ class WarmSlot {
       } catch {
         // 忽略 stdin 关闭异常
       }
-      if (child.exitCode === null && !child.killed) {
+      if (child.exitCode === null && child.signalCode === null && !child.killed) {
         try {
           child.kill('SIGTERM');
         } catch {
@@ -731,7 +732,7 @@ class WarmSlot {
         const killTimer = setTimeout(
           /** SIGTERM 未能及时退出时强制 SIGKILL 防止残留进程 */
           () => {
-            if (child.exitCode === null) {
+            if (child.exitCode === null && child.signalCode === null) {
               try {
                 child.kill('SIGKILL');
               } catch {
@@ -746,37 +747,20 @@ class WarmSlot {
       try {
         child.stdout?.destroy();
         child.stderr?.destroy();
-        if (typeof child.unref === 'function') {
-          child.unref();
-        }
       } catch {
-        // 忽略管道销毁与 unref 异常
+        // 忽略已关闭的管道
       }
     }
 
-    // 异步清理本次空锅产生的临时会话，绝不阻塞调用返回
-    const tmpDirName = path.basename(this.tmpDir);
-    if (this.ephemeralCid) {
-      cleanupEphemeralSessions(this.binary, [this.ephemeralCid], {
-        excludeId: options.excludeId,
-      });
+    // 推理结果照常立即返回。保留子进程句柄直到退出，避免清理命令和 agy 同时驻留。
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      child.once(
+        'exit',
+        /** 等系统释放推理进程，再使用相同的会话排除规则执行清理。 */
+        () => this._cleanupSession(options.excludeId),
+      );
     } else {
-      void findEphemeralCidsByTmpDir(tmpDirName, options.excludeId || '')
-        .then(
-          /**
-           * 异步拿到反查的临时会话 ID 后执行后台清理。
-           * @param {string[]} cids 临时会话 UUID 列表
-           */
-          (cids) => {
-            cleanupEphemeralSessions(this.binary, cids, {
-              excludeId: options.excludeId,
-            });
-          },
-        )
-        .catch(
-          /** 忽略反查清理异常 */
-          () => {},
-        );
+      this._cleanupSession(options.excludeId);
     }
 
     try {
@@ -800,6 +784,37 @@ class WarmSlot {
 
     if (typeof this.onClosed === 'function') {
       this.onClosed(this);
+    }
+  }
+
+  /**
+   * 清理一次性预测会话；初始化失败时按临时目录反查，始终排除宿主会话。
+   * @param {string} [excludeId] 需要保留的宿主会话编号
+   */
+  _cleanupSession(excludeId) {
+    // 异步清理本次空锅产生的临时会话，绝不阻塞调用返回
+    const tmpDirName = path.basename(this.tmpDir);
+    if (this.ephemeralCid) {
+      cleanupEphemeralSessions(this.binary, [this.ephemeralCid], {
+        excludeId,
+      });
+    } else {
+      void findEphemeralCidsByTmpDir(tmpDirName, excludeId || '')
+        .then(
+          /**
+           * 异步拿到反查的临时会话 ID 后执行后台清理。
+           * @param {string[]} cids 临时会话 UUID 列表
+           */
+          (cids) => {
+            cleanupEphemeralSessions(this.binary, cids, {
+              excludeId,
+            });
+          },
+        )
+        .catch(
+          /** 忽略反查清理异常 */
+          () => {},
+        );
     }
   }
 }

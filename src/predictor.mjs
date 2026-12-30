@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   DEFAULT_MODEL,
   DEFAULT_TITLE_MODEL,
@@ -152,6 +152,43 @@ export function _workerEnv(baseEnv = process.env) {
     delete env[key];
   }
   return env;
+}
+
+const MAC_SANDBOX = '/usr/bin/sandbox-exec';
+// 仅禁止读取插件附带的 MCP 清单。保留 agy 的用户设置、登录目录、Hook 和原有 --sandbox。
+const PREDICTION_PROFILE = `(version 1)
+(allow default)
+(deny file-read-data (regex #"/[.]gemini/config/plugins/[^/]+/mcp_config[.]json$"))`;
+let canFilterMcp;
+
+/**
+ * 为本机独立推理进程生成命令。预热和冷启动共享策略，清理会话及主宿主不经过此入口。
+ * @param {string} binary agy 可执行路径
+ * @param {string[]} args 原始参数，直接透传，不拼接到脚本或沙盒规则中
+ * @param {NodeJS.ProcessEnv} baseEnv 调用方环境
+ * @returns {{binary: string, args: string[], env: NodeJS.ProcessEnv}} 派生参数
+ */
+export function predictionCommand(binary, args, baseEnv = process.env) {
+  const env = _workerEnv(baseEnv);
+  if (process.platform !== 'darwin' || env.AGY_NEXT_PROMPT_DISABLE_LEAN_AGY === '1') {
+    return { binary, args, env };
+  }
+  // 为短时推理单独收紧继承自宿主的通用软目标，保留更小的限制、显式 off 和未知格式。
+  const limit = /^(\d+)(B|KiB|MiB|GiB|TiB)?$/.exec(env.GOMEMLIMIT || '');
+  const units = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 };
+  if (!env.GOMEMLIMIT || (limit && Number(limit[1]) * units[limit[2] || 'B'] > 112 * units.MiB)) {
+    env.GOMEMLIMIT = '112MiB';
+  }
+  if (canFilterMcp === undefined) {
+    // 嵌套沙盒等环境可能拒绝加载规则。用无副作用命令探测一次，避免重放已提交的推理。
+    canFilterMcp = isExecutableFile(MAC_SANDBOX) && spawnSync(
+      MAC_SANDBOX, ['-p', PREDICTION_PROFILE, '/usr/bin/true'],
+      { env, stdio: 'ignore', timeout: 500, killSignal: 'SIGKILL' },
+    ).status === 0;
+  }
+  return canFilterMcp
+    ? { binary: MAC_SANDBOX, args: ['-p', PREDICTION_PROFILE, binary, ...args], env }
+    : { binary, args, env };
 }
 
 /**
@@ -1153,9 +1190,12 @@ async function invokeAgyOnce(params) {
       '--output-format', 'json',
       '--print-timeout', `${timeoutSec}s`,
     ];
-    const proc = await runner(params.binary, args, {
+    const command = params.runner
+      ? { binary: params.binary, args, env: _workerEnv(env) }
+      : predictionCommand(params.binary, args, env);
+    const proc = await runner(command.binary, command.args, {
       cwd: tmpDir,
-      env: _workerEnv(env),
+      env: command.env,
       timeoutMs: (timeoutSec + 5) * 1000,
     });
     if (proc.timedOut) {

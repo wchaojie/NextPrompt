@@ -91,7 +91,7 @@ test('提示词优化配置项与 optimizePrompt 快捷键校验、持久化与�
   assert.equal(DEFAULT_CONFIG.optimizeWithContext, true);
   assert.equal(DEFAULT_CONFIG.optimizeModel, '');
   assert.equal(DEFAULT_CONFIG.overlayOptimizeAnchorEnabled, true);
-  assert.equal(DEFAULT_OVERLAY_SHORTCUTS.optimizePrompt, 'rcmd+e');
+  assert.equal(DEFAULT_OVERLAY_SHORTCUTS.optimizePrompt, 'rcmd+rcmd');
   assert.equal(DEFAULT_OVERLAY_SHORTCUTS.toggleOptimizePrompt, 'rcmd+o');
   assert.equal(DEFAULT_OVERLAY_SHORTCUTS.toggleSettings, 'rcmd+comma');
 
@@ -99,9 +99,27 @@ test('提示词优化配置项与 optimizePrompt 快捷键校验、持久化与�
   assert.equal(initial.optimizeWithContext, true);
   assert.equal(initial.optimizeModel, '');
   assert.equal(initial.overlayOptimizeAnchorEnabled, true);
-  assert.equal(initial.overlayShortcuts.optimizePrompt, 'rcmd+e');
+  assert.equal(initial.overlayShortcuts.optimizePrompt, 'rcmd+rcmd');
   assert.equal(initial.overlayShortcuts.toggleOptimizePrompt, 'rcmd+o');
   assert.equal(initial.overlayShortcuts.toggleSettings, 'rcmd+comma');
+
+  // 支持配置其他双击单修饰键，且不与 fillSuggestion(rcmd) 冲突
+  const doubleOpt = saveConfigPatch(
+    dataDir,
+    { overlayShortcuts: { optimizePrompt: 'RCMD+RCMD' } },
+    { detectClients: false },
+  );
+  assert.equal(doubleOpt.overlayShortcuts.optimizePrompt, 'rcmd+rcmd');
+
+  // 非法双击（modifiersOnly 项或混合左右修饰键）应被拦截
+  assert.throws(
+    () => validateConfig({ overlayShortcuts: { fillSuggestion: 'rcmd+rcmd' } }),
+    /fillSuggestion|shortcut|快捷键/i,
+  );
+  assert.throws(
+    () => validateConfig({ overlayShortcuts: { optimizePrompt: 'lcmd+rcmd' } }),
+    /optimizePrompt|shortcut|快捷键|Command/i,
+  );
 
   const updated = saveConfigPatch(
     dataDir,

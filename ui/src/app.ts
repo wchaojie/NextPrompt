@@ -1021,7 +1021,7 @@ function renderSettingsDrawer(): void {
   dom.settingOverlayGlass.checked = settings.overlayGlassEnabled !== false;
   dom.settingOverlayGlass.disabled = uiState.settingsSaving || !uiState.connected;
 
-  const refreshMin = String(settings.quotaRefreshMinutes ?? 5);
+  const refreshMin = String(settings.quotaRefreshMinutes ?? 3);
   const hasRefreshOption = Array.from(dom.settingQuotaRefresh.options).some(
     /**
      * 检查下拉选项中是否已包含当前额度刷新间隔。
@@ -1139,6 +1139,22 @@ function formatShortcutDisplay(raw: string, modifiersOnly: boolean): string {
   const leftPrefix = t("common.shortcutLeft");
   const rightPrefix = t("common.shortcutRight");
   const tokens = trimmed.split("+").filter(Boolean);
+  // 双击单个修饰键（如 rcmd+rcmd）统一展示为「右⌘×2」或「R⌘×2」
+  if (!modifiersOnly && tokens.length === 2 && tokens[0] === tokens[1]) {
+    const modMap: Record<string, string> = {
+      ctrl: "⌃",
+      shift: "⇧",
+      cmd: "⌘",
+      lcmd: `${leftPrefix}⌘`,
+      rcmd: `${rightPrefix}⌘`,
+      opt: "⌥",
+      lopt: `${leftPrefix}⌥`,
+      ropt: `${rightPrefix}⌥`,
+    };
+    if (modMap[tokens[0]]) {
+      return `${modMap[tokens[0]]}×2`;
+    }
+  }
   let out = "";
   for (const token of tokens) {
     if (token === "ctrl") {

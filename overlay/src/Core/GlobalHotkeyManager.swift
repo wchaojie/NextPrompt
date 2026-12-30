@@ -40,7 +40,7 @@ enum ShortcutActionKey: String, CaseIterable {
         switch self {
         case .fillSuggestion: return "rcmd"
         case .sendSuggestion: return "rcmd+ropt"
-        case .optimizePrompt: return "rcmd+e"
+        case .optimizePrompt: return "rcmd+rcmd"
         case .toggleOptimizePrompt: return "rcmd+o"
         case .tabApp: return "rcmd+a"
         case .tabCli: return "rcmd+c"
@@ -158,29 +158,94 @@ struct ShortcutBinding: Equatable {
         "semicolon": ";", "quote": "'", "comma": ",", "period": ".", "slash": "/", "grave": "`",
     ]
 
+    /// 支持配置为双击连按（如 rcmd+rcmd）的合法修饰键 token 集合
+    static let allowedDoubleTapModifiers: Set<String> = [
+        "ctrl", "shift", "cmd", "lcmd", "rcmd", "opt", "lopt", "ropt",
+    ]
+
+    /// IOKit/hidsystem 设备级左右 Shift 修饰键掩码
+    static let leftShiftMask: UInt64 = 0x0000_0002
+    static let rightShiftMask: UInt64 = 0x0000_0004
+
     let ctrl: Bool
     let shift: Bool
     let cmd: SideModifier
     let opt: SideModifier
     let keyToken: String?
+    /// 若为双击单修饰键快捷键（如 rcmd+rcmd），保存对应的规范修饰键 token；普通组合键为 nil
+    let doubleTapModifier: String?
 
-    /// 对应 macOS 虚拟键码（modifiersOnly 为 nil）
+    /// 初始化普通组合键或双击修饰键模型
+    /// - Parameters:
+    ///   - ctrl: 是否需要 Control
+    ///   - shift: 是否需要 Shift
+    ///   - cmd: Command 左右侧匹配模式
+    ///   - opt: Option 左右侧匹配模式
+    ///   - keyToken: 规范主键 token
+    ///   - doubleTapModifier: 可选双击修饰键 token
+    init(
+        ctrl: Bool,
+        shift: Bool,
+        cmd: SideModifier,
+        opt: SideModifier,
+        keyToken: String?,
+        doubleTapModifier: String? = nil
+    ) {
+        self.ctrl = ctrl
+        self.shift = shift
+        self.cmd = cmd
+        self.opt = opt
+        self.keyToken = keyToken
+        self.doubleTapModifier = doubleTapModifier
+    }
+
+    /// 构造双击单个修饰键快捷键（如 rcmd+rcmd）
+    /// - Parameter modifierToken: 规范修饰键 token
+    /// - Returns: 合法时返回对应 ShortcutBinding，否则返回 nil
+    static func doubleTap(_ modifierToken: String) -> ShortcutBinding? {
+        let token = modifierToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard allowedDoubleTapModifiers.contains(token) else { return nil }
+        return ShortcutBinding(
+            ctrl: false,
+            shift: false,
+            cmd: .none,
+            opt: .none,
+            keyToken: nil,
+            doubleTapModifier: token
+        )
+    }
+
+    /// 是否为双击单修饰键触发的快捷键（例如按两下右 Command）
+    var isDoubleTap: Bool {
+        doubleTapModifier != nil
+    }
+
+    /// 对应 macOS 虚拟键码（modifiersOnly 或双击修饰键为 nil）
     var keyCode: Int64? {
         keyToken.flatMap { Self.keyTokenToCode[$0] }
     }
 
     /// 是否有至少一个修饰键
     var hasAnyModifier: Bool {
-        ctrl || shift || cmd != .none || opt != .none
+        isDoubleTap || ctrl || shift || cmd != .none || opt != .none
     }
 
     /// 匹配精确度评分（值越高越优先匹配）
     var specificity: Int {
-        (ctrl ? 1 : 0) + (shift ? 1 : 0) + cmd.specificity + opt.specificity
+        if let mod = doubleTapModifier {
+            switch mod {
+            case "lcmd", "rcmd", "lopt", "ropt": return 2
+            default: return 1
+            }
+        }
+        return (ctrl ? 1 : 0) + (shift ? 1 : 0) + cmd.specificity + opt.specificity
     }
 
-    /// 规范化存储字符串（顺序：ctrl → shift → cmd → opt → key）
+    /// 规范化存储字符串（组合键顺序：ctrl → shift → cmd → opt → key；双击修饰键为 mod+mod）
     var canonicalString: String {
+        if let mod = doubleTapModifier {
+            return "\(mod)+\(mod)"
+        }
         var parts: [String] = []
         if ctrl { parts.append("ctrl") }
         if shift { parts.append("shift") }
@@ -192,6 +257,7 @@ struct ShortcutBinding: Equatable {
 
     /// 仅修饰键部分的规范字符串（用于与 1/2/3 建议快捷键做冲突判定）
     var modifierCanonicalString: String {
+        if isDoubleTap { return "" }
         var parts: [String] = []
         if ctrl { parts.append("ctrl") }
         if shift { parts.append("shift") }
@@ -200,8 +266,28 @@ struct ShortcutBinding: Equatable {
         return parts.joined(separator: "+")
     }
 
-    /// 面向用户的精简快捷键展示文案（保持默认展示如 ⌘、右⌘右⌥、右⌘R、右⌘←）
+    /// 将单个规范修饰键 token 格式化为展示符号（如 rcmd -> 右⌘ / R⌘）
+    /// - Parameter token: 规范修饰键 token
+    /// - Returns: 本地化符号文案
+    static func modifierDisplay(for token: String) -> String {
+        switch token {
+        case "ctrl": return "⌃"
+        case "shift": return "⇧"
+        case "cmd": return SideModifier.any.display(symbol: "⌘")
+        case "lcmd": return SideModifier.left.display(symbol: "⌘")
+        case "rcmd": return SideModifier.right.display(symbol: "⌘")
+        case "opt": return SideModifier.any.display(symbol: "⌥")
+        case "lopt": return SideModifier.left.display(symbol: "⌥")
+        case "ropt": return SideModifier.right.display(symbol: "⌥")
+        default: return token.uppercased()
+        }
+    }
+
+    /// 面向用户的精简快捷键展示文案（组合键如 右⌘R，双击修饰键如 右⌘×2）
     var displayText: String {
+        if let mod = doubleTapModifier {
+            return "\(Self.modifierDisplay(for: mod))×2"
+        }
         var result = ""
         if ctrl { result += "⌃" }
         if shift { result += "⇧" }
@@ -223,6 +309,12 @@ struct ShortcutBinding: Equatable {
         guard !trimmed.isEmpty else { return nil }
         let tokens = trimmed.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         guard !tokens.isEmpty, tokens.allSatisfy({ !$0.isEmpty }) else { return nil }
+
+        // 支持同类单修饰键连按两次（如 rcmd+rcmd、lopt+lopt、cmd+cmd）；仅允许普通动作，不用于 1-3 修饰键前缀
+        if !modifiersOnly && tokens.count == 2 && tokens[0] == tokens[1],
+           allowedDoubleTapModifiers.contains(tokens[0]) {
+            return ShortcutBinding.doubleTap(tokens[0])
+        }
 
         var ctrl = false
         var shift = false
@@ -377,9 +469,23 @@ struct ShortcutBinding: Equatable {
         return true
     }
 
-    /// 将当前组合键中的左/右 Command 切换为不限左右（任意 ⌘）
+    /// 校验一次完整的单修饰键双击事件是否命中本条双击规则（精确区分左/右，cmd/opt 兼容双侧）
+    /// - Parameter token: 刚完成纯净双击的修饰键 token（如 "rcmd" / "lcmd" / "ropt"）
+    /// - Returns: 匹配返回 true
+    func matchesDoubleTap(token: String) -> Bool {
+        guard let target = doubleTapModifier else { return false }
+        if target == token { return true }
+        if target == "cmd" && (token == "lcmd" || token == "rcmd") { return true }
+        if target == "opt" && (token == "lopt" || token == "ropt") { return true }
+        return false
+    }
+
+    /// 将当前组合键或双击键中的左/右 Command 切换为不限左右的任意 ⌘
     /// - Returns: 更新后的组合键
     func withAnyCommand() -> ShortcutBinding {
+        if doubleTapModifier == "lcmd" || doubleTapModifier == "rcmd" {
+            return ShortcutBinding.doubleTap("cmd") ?? self
+        }
         guard cmd == .left || cmd == .right else { return self }
         return ShortcutBinding(ctrl: ctrl, shift: shift, cmd: .any, opt: opt, keyToken: keyToken)
     }
@@ -579,6 +685,16 @@ final class GlobalHotkeyManager {
         let action: Action
     }
 
+    /// 已编译的双击修饰键规则（按精确度降序排序）
+    private struct CompiledDoubleTapRule {
+        let binding: ShortcutBinding
+        let action: Action
+    }
+
+    /// 双击单修饰键状态机的防误触时间窗口（秒）
+    private static let doubleTapMaxHoldSeconds: TimeInterval = 0.35
+    private static let doubleTapMaxIntervalSeconds: TimeInterval = 0.38
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private let onTrigger: (Action) -> Void
@@ -587,11 +703,21 @@ final class GlobalHotkeyManager {
     /// 当前是否处于「提示词优化」临时视图（仅此时激活上下文热键如 右⌘Z 还原原文）
     private var isOptimizeViewActive: Bool = false
     private var rulesByKeyCode: [Int64: [CompiledRule]] = [:]
+    private var doubleTapRules: [CompiledDoubleTapRule] = []
+
+    // 单修饰键双击识别状态机（仅在主 RunLoop 事件回调中访问，无并发竞争）
+    private var activeSingleMod: String? = nil
+    private var activeModDownTime: TimeInterval = 0
+    private var activeModDirtied: Bool = false
+    private var lastCleanTapMod: String? = nil
+    private var lastCleanTapUpTime: TimeInterval = 0
 
     /// 快捷键录制期间设为 true，临时放行全部按键避免误触发已绑定动作
     var isSuspended: Bool = false
     /// 快捷键录制回调：非 nil 时在事件流首层截获并吞掉 .keyDown，传回精确键码与设备级修饰键位掩码
     var onRecordKeyDown: ((Int64, UInt64) -> Void)?
+    /// 快捷键录制期间检测到纯净双击修饰键时的回调，传回规范修饰键 token（如 "rcmd"）
+    var onRecordDoubleTap: ((String) -> Void)?
     /// 是否在放行普通按键时触发轻量观察回调（仅 Antigravity 前台且启用跟随浮标时开启，切走零开销）
     var shouldNotifyPassthroughKeyDown: Bool = false
     /// 普通按键放行后的只读观察回调（用于驱动输入框跟随图标在按键瞬间即时跟手移动）
@@ -650,10 +776,20 @@ final class GlobalHotkeyManager {
         rebuildRules()
     }
 
-    /// 按当前配置与启用键集合重建键码分桶匹配表，未启用的动作绝不编译进规则表，避免吞掉前台应用按键
+    /// 重置双击修饰键状态机（用于切换录制态或重建规则后避免残余半次轻按误触发）
+    func resetDoubleTapState() {
+        activeSingleMod = nil
+        activeModDownTime = 0
+        activeModDirtied = false
+        lastCleanTapMod = nil
+        lastCleanTapUpTime = 0
+    }
+
+    /// 按当前配置与启用键集合重建键码分桶与双击修饰键匹配表，未启用的动作绝不编译进规则表，避免吞掉前台应用按键
     private func rebuildRules() {
         let config = currentConfig
         var bucket: [Int64: [CompiledRule]] = [:]
+        var doubleTaps: [CompiledDoubleTapRule] = []
 
         /// 向分桶表中追加单条匹配规则
         func appendRule(keyCode: Int64, binding: ShortcutBinding, action: Action) {
@@ -692,8 +828,10 @@ final class GlobalHotkeyManager {
             (.toggleCollapsed, .toggleCollapsed),
         ]
         for (key, action) in singleActions {
-            guard enabledKeys.contains(key) else { continue }
-            if let binding = config.binding(for: key), let code = binding.keyCode {
+            guard enabledKeys.contains(key), let binding = config.binding(for: key) else { continue }
+            if binding.isDoubleTap {
+                doubleTaps.append(CompiledDoubleTapRule(binding: binding, action: action))
+            } else if let code = binding.keyCode {
                 appendRule(keyCode: code, binding: binding, action: action)
             }
         }
@@ -710,13 +848,15 @@ final class GlobalHotkeyManager {
             bucket[code] = list.sorted { $0.binding.specificity > $1.binding.specificity }
         }
         self.rulesByKeyCode = bucket
+        self.doubleTapRules = doubleTaps.sorted { $0.binding.specificity > $1.binding.specificity }
     }
 
-    /// 创建并启用主动式 CGEventTap 监听 `.keyDown`（需辅助功能权限；部分系统版本可能同时需输入监控权限）
+    /// 创建并启用主动式 CGEventTap 监听 `.keyDown` 与 `.flagsChanged`（支持组合键与双击单修饰键）
     func registerAll() {
         unregisterAll()
+        resetDoubleTapState()
 
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let mask = CGEventMask((1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue))
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -750,7 +890,116 @@ final class GlobalHotkeyManager {
         }
     }
 
-    /// Quartz 事件回调：按当前动态快捷键配置匹配键码与设备级修饰键；未绑定或录制挂起期间原样放行
+    /// 从 CGEventFlags 中解析当前唯一被按下的单修饰键 token（忽略 CapsLock；同时按下多个或左右双键时返回 nil）
+    /// - Parameter flags: 系统事件修饰键掩码
+    /// - Returns: 唯一单修饰键规范 token（如 "rcmd" / "lcmd" / "ropt" / "ctrl" / "shift"），否则返回 nil
+    static func singleActiveModifierToken(flags: CGEventFlags) -> String? {
+        let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        let active = flags.intersection(relevant)
+        guard !active.isEmpty else { return nil }
+
+        let hasCmd = active.contains(.maskCommand)
+        let hasOpt = active.contains(.maskAlternate)
+        let hasCtrl = active.contains(.maskControl)
+        let hasShift = active.contains(.maskShift)
+        let activeCategories = (hasCmd ? 1 : 0) + (hasOpt ? 1 : 0) + (hasCtrl ? 1 : 0) + (hasShift ? 1 : 0)
+        guard activeCategories == 1 else { return nil }
+
+        let raw = flags.rawValue
+        if hasCmd {
+            let hasLeft = (raw & ShortcutBinding.leftCommandMask) != 0
+            let hasRight = (raw & ShortcutBinding.rightCommandMask) != 0
+            if hasLeft && hasRight { return nil }
+            if hasRight { return "rcmd" }
+            if hasLeft { return "lcmd" }
+            return "cmd"
+        }
+        if hasOpt {
+            let hasLeft = (raw & ShortcutBinding.leftOptionMask) != 0
+            let hasRight = (raw & ShortcutBinding.rightOptionMask) != 0
+            if hasLeft && hasRight { return nil }
+            if hasRight { return "ropt" }
+            if hasLeft { return "lopt" }
+            return "opt"
+        }
+        if hasShift {
+            let hasLeft = (raw & ShortcutBinding.leftShiftMask) != 0
+            let hasRight = (raw & ShortcutBinding.rightShiftMask) != 0
+            if hasLeft && hasRight { return nil }
+            return "shift"
+        }
+        return "ctrl"
+    }
+
+    /// 当有任意普通按键按下时污染当前修饰键会话并清空上一次轻按记录，防止组合键（如 右⌘+M）误触发双击
+    private func markModifierSequenceDirtied() {
+        if activeSingleMod != nil {
+            activeModDirtied = true
+        }
+        lastCleanTapMod = nil
+        lastCleanTapUpTime = 0
+    }
+
+    /// 推进单修饰键双击识别状态机：仅当同一修饰键在时间窗口内完成两次无其他按键干扰的纯净按下并松开时返回该 token
+    /// - Parameters:
+    ///   - flags: 当前修饰键掩码
+    ///   - now: 当前单调递增时间戳（ProcessInfo.systemUptime）
+    /// - Returns: 刚完成纯净双击的修饰键 token，未完成返回 nil
+    private func processFlagsChanged(flags: CGEventFlags, now: TimeInterval) -> String? {
+        let relevant: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        let activeMods = flags.intersection(relevant)
+
+        if activeMods.isEmpty {
+            guard let active = activeSingleMod else {
+                activeModDirtied = false
+                return nil
+            }
+            let holdDuration = now - activeModDownTime
+            let wasClean = !activeModDirtied && holdDuration <= Self.doubleTapMaxHoldSeconds
+            activeSingleMod = nil
+            activeModDirtied = false
+
+            guard wasClean else {
+                lastCleanTapMod = nil
+                lastCleanTapUpTime = 0
+                return nil
+            }
+
+            if let prevMod = lastCleanTapMod,
+               prevMod == active,
+               (activeModDownTime - lastCleanTapUpTime) <= Self.doubleTapMaxIntervalSeconds {
+                // 命中后立即清零，避免连续按三下重复触发两次
+                lastCleanTapMod = nil
+                lastCleanTapUpTime = 0
+                return active
+            }
+
+            lastCleanTapMod = active
+            lastCleanTapUpTime = now
+            return nil
+        }
+
+        let single = Self.singleActiveModifierToken(flags: flags)
+        if activeSingleMod == nil {
+            if let single = single {
+                activeSingleMod = single
+                activeModDownTime = now
+                activeModDirtied = false
+            } else {
+                activeModDirtied = true
+                lastCleanTapMod = nil
+                lastCleanTapUpTime = 0
+            }
+        } else if single != activeSingleMod {
+            // 按住期间叠加或切换了其他修饰键（如 右⌘+右⌥），视为脏序列
+            activeModDirtied = true
+            lastCleanTapMod = nil
+            lastCleanTapUpTime = 0
+        }
+        return nil
+    }
+
+    /// Quartz 事件回调：按当前动态快捷键配置匹配组合键与单修饰键双击；未绑定或录制挂起期间原样放行
     /// - Parameters:
     ///   - proxy: CGEventTap 代理句柄
     ///   - type: 事件类型
@@ -770,9 +1019,36 @@ final class GlobalHotkeyManager {
             return Unmanaged.passUnretained(event)
         }
 
+        // 处理修饰键按下/松开事件（始终原样放行事件本身，绝不吞掉 .flagsChanged 以免卡住系统修饰键状态）
+        if type == .flagsChanged {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let recordDoubleTap = manager.onRecordDoubleTap {
+                if let tappedMod = manager.processFlagsChanged(flags: event.flags, now: now) {
+                    DispatchQueue.main.async {
+                        recordDoubleTap(tappedMod)
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            guard !manager.isSuspended, !manager.doubleTapRules.isEmpty else {
+                return Unmanaged.passUnretained(event)
+            }
+            if let tappedMod = manager.processFlagsChanged(flags: event.flags, now: now),
+               let matched = manager.doubleTapRules.first(where: { $0.binding.matchesDoubleTap(token: tappedMod) }) {
+                let matchedAction = matched.action
+                DispatchQueue.main.async {
+                    manager.onTrigger(matchedAction)
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         guard type == .keyDown else {
             return Unmanaged.passUnretained(event)
         }
+
+        // 任何普通按键按下都应立即污染当前修饰键状态，防止组合键松开后误触发双击修饰键
+        manager.markModifierSequenceDirtied()
 
         // 快捷键录制模式：吞掉按下事件并转交主线程解析，防止穿透到背后的 Antigravity 或触发系统热键
         if let recordHandler = manager.onRecordKeyDown {

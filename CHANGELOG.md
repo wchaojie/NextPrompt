@@ -2,6 +2,19 @@
 
 All notable changes to `next-prompt` will be documented in this file.
 
+## [v0.6.0] - 2026-12-30
+
+### ✨ 新增功能
+
+- **overlay**: 统一删除按钮悬停样式并新增行首多色项目胶囊 (`0bf7f4d`)
+- **next-prompt**: 将配额自动刷新默认间隔调整为 3 分钟 (`01547aa`)
+- **overlay**: 优化像素桌宠右键菜单图标与键帽布局并新增界面语言子菜单 (`a88ecb0`)
+- **next-prompt**: 将提示词优化默认快捷键改为双击右 Command 并支持双击修饰键 (`c207773`)
+
+### ⚡ 性能优化
+
+- **next-prompt**: 为 macOS 推理进程增加插件 MCP 沙盒屏蔽与内存软上限 (`2627f79`)
+
 ## [v0.5.0] - 2026-12-30
 
 ### ✨ 新增功能

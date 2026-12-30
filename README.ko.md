@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | **한국어** | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity 데스크톱 앱, IDE 및 `agy` CLI를 위한 통합 어시스턴트 플러그인(플러그인 ID: `next-prompt`, `v0.5.0`)입니다. **다음 프롬프트 제안 예측**과 **백그라운드 대화 제목 자동 지정 엔진**(사용량 원장 및 내장 `agy-title` Skill 포함)을 단일 Node.js 플러그인으로 통합했습니다. 각 대화 턴이 끝날 때마다 단일 `Stop` Hook이 토글 설정에 따라 **통합 모드(제안 + 제목)**, **제안 전용 모드**, **제목 전용 모드**로 자동 라우팅되며, 사이드바 MCP App 패널, macOS 네이티브 듀얼 플로팅 오버레이(`NextPrompt.app`), 터미널용 `tmux` 컴패니언 TUI를 제공합니다.
+Antigravity 데스크톱 앱, IDE 및 `agy` CLI를 위한 통합 어시스턴트 플러그인(플러그인 ID: `next-prompt`, `v0.6.0`)입니다. **다음 프롬프트 제안 예측**과 **백그라운드 대화 제목 자동 지정 엔진**(사용량 원장 및 내장 `agy-title` Skill 포함)을 단일 Node.js 플러그인으로 통합했습니다. 각 대화 턴이 끝날 때마다 단일 `Stop` Hook이 토글 설정에 따라 **통합 모드(제안 + 제목)**, **제안 전용 모드**, **제목 전용 모드**로 자동 라우팅되며, 사이드바 MCP App 패널, macOS 네이티브 듀얼 플로팅 오버레이(`NextPrompt.app`), 터미널용 `tmux` 컴패니언 TUI를 제공합니다.
 
 ## 주요 기능
 
@@ -70,7 +70,7 @@ Antigravity Overview 사이드바와 조화를 이루는 플랫 인디고 그레
 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases)에서 플랫폼에 맞는 패키지를 다운로드합니다.
 
 - **macOS (Apple Silicon & Intel Universal)**:
-  1. `NextPrompt-v0.5.0-macos-universal.dmg`(또는 `.zip`)를 다운로드해 `NextPrompt.app`을 `/Applications`로 드래그합니다.
+  1. `NextPrompt-v0.6.0-macos-universal.dmg`(또는 `.zip`)를 다운로드해 `NextPrompt.app`을 `/Applications`로 드래그합니다.
   2. 오픈소스 빌드는 Apple 공증이 되어 있지 않으므로 첫 실행 시 Gatekeeper가 차단하면 격리 속성을 제거한 뒤 실행합니다.
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Antigravity Overview 사이드바와 조화를 이루는 플랫 인디고 그레
 - **Linux / Debian (`tmux`) 또는 수동 오프라인 배포**:
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.5.0.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.6.0.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

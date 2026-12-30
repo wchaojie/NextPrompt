@@ -273,7 +273,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     /// 上一次渲染到底部时间列的重置倒计时键（用于在轮询时仅在跨分钟变化时就地刷新）
     var lastDisplayedResetKey: String = ""
     /// 配额自动刷新间隔（分钟，与 config.json 的 quotaRefreshMinutes 实时同步，范围 1..60）
-    var quotaRefreshMinutes: Int = 5
+    var quotaRefreshMinutes: Int = 3
     /// 是否正在后台刷新用量数据
     var isRefreshingUsage: Bool = false
     /// 底部用量栏子视图弱引用（Gemini / Claude 两行就地刷新文本、悬停热区与状态，避免重绘卡片列表）

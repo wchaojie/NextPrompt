@@ -129,7 +129,12 @@ final class ShortcutRecorderButton: NSView {
         self.isDisabledValue = raw.isEmpty
         self.isModifiedFromDefault = (raw != actionKey.defaultValue)
         if let b = config.binding(for: actionKey) {
-            self.canConvertToAnyCmd = (b.cmd == .left || b.cmd == .right)
+            self.canConvertToAnyCmd = (
+                b.cmd == .left
+                || b.cmd == .right
+                || b.doubleTapModifier == "lcmd"
+                || b.doubleTapModifier == "rcmd"
+            )
         } else {
             self.canConvertToAnyCmd = false
         }
@@ -1554,13 +1559,7 @@ extension OverlayController {
         guard let rawLang = sender.selectedItem?.representedObject as? String, !rawLang.isEmpty else {
             return
         }
-        I18n.shared.setLanguage(rawLang)
-        currentLanguage = I18n.shared.configuredLanguage
-        updateConfigValues(["language": currentLanguage])
-        lastDataSignature = ""
-        lastDisplayedResetKey = ""
-        rebuildUI()
-        applyUsageFooterState()
+        applySelectedLanguage(rawLang)
     }
 
     /// 响应「预测模型」下拉选择变更
@@ -1999,14 +1998,20 @@ extension OverlayController {
         startShortcutRecording(for: key)
     }
 
-    /// 进入快捷键录制模式：挂起正常热键并通过 CGEventTap 首层拦截（无权限时回退本地按键监听）
+    /// 进入快捷键录制模式：挂起正常热键并通过 CGEventTap 首层拦截（支持普通组合键与双击修饰键，无权限时回退本地按键监听）
     /// - Parameter key: 目标动作键
     private func startShortcutRecording(for key: ShortcutActionKey) {
         stopShortcutRecording()
         recordingShortcutKey = key
         hotkeyManager?.isSuspended = true
+        hotkeyManager?.resetDoubleTapState()
         hotkeyManager?.onRecordKeyDown = { [weak self] keyCode, rawFlags in
             self?.handleRecordedKeyDown(keyCode: keyCode, rawFlags: rawFlags)
+        }
+        if !key.isModifiersOnly {
+            hotkeyManager?.onRecordDoubleTap = { [weak self] modToken in
+                self?.handleRecordedDoubleTap(modifierToken: modToken)
+            }
         }
 
         // 若未授权辅助功能导致 CGEventTap 不可用，则兜底激活面板并使用本地按键监听器完成录制
@@ -2042,6 +2047,8 @@ extension OverlayController {
         shortcutRecordTimeoutTimer?.invalidate()
         shortcutRecordTimeoutTimer = nil
         hotkeyManager?.onRecordKeyDown = nil
+        hotkeyManager?.onRecordDoubleTap = nil
+        hotkeyManager?.resetDoubleTapState()
         hotkeyManager?.isSuspended = false
         if let monitor = shortcutRecordMonitor {
             NSEvent.removeMonitor(monitor)
@@ -2050,6 +2057,20 @@ extension OverlayController {
         if wasRecording {
             refreshShortcutSettingsUI()
         }
+    }
+
+    /// 处理录制期间捕获到的单修饰键双击事件（如快速连按两下右 ⌘ 录为 rcmd+rcmd）
+    /// - Parameter modifierToken: 纯净双击的规范修饰键 token
+    private func handleRecordedDoubleTap(modifierToken: String) {
+        guard let targetKey = recordingShortcutKey, !targetKey.isModifiersOnly else { return }
+        guard let parsed = ShortcutBinding.doubleTap(modifierToken) else { return }
+        let canonical = parsed.canonicalString
+        if let conflictKey = overlayShortcuts.findConflict(for: targetKey, candidate: canonical) {
+            showSettingsInlineToast(L("overlay.settings.recordConflict", ["action": conflictKey.title]), isWarning: true)
+            return
+        }
+        stopShortcutRecording()
+        applyShortcutChange(for: targetKey, canonical: canonical)
     }
 
     /// 处理录制期间捕获到的单次按键事件（Esc 取消、无修饰 ⌫ 禁用、合法组合键冲突校验后生效落盘）

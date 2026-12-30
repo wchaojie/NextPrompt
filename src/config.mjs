@@ -62,7 +62,7 @@ export const DEFAULT_OVERLAY_SHORTCUTS = Object.freeze({
   cycleAppearanceMode: 'rcmd+d',
   toggleAlwaysVisible: 'rcmd+t',
   toggleCollapsed: 'rcmd+h',
-  optimizePrompt: 'rcmd+e',
+  optimizePrompt: 'rcmd+rcmd',
   toggleOptimizePrompt: 'rcmd+o',
   toggleSettings: 'rcmd+comma',
 });
@@ -125,7 +125,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxContextChars: 12000,
   modelTimeoutSeconds: 45,
   maxParallelWorkers: 2,
-  quotaRefreshMinutes: 5,
+  quotaRefreshMinutes: 3,
   overlayOpacity: 0.78,
   overlayScale: 1.0,
   overlayGlassEnabled: true,
@@ -356,6 +356,14 @@ export function normalizeShortcutValue(value, actionKey, modifiersOnly = false) 
   );
   if (rawTokens.some((token) => !token)) {
     throw new Error(t('backend.config.shortcutFormat', { actionKey, value }));
+  }
+
+  // 支持同类单修饰键连按两次（如 rcmd+rcmd、lopt+lopt、cmd+cmd）；仅用于普通动作，不用于 1/2/3 修饰键前缀
+  if (rawTokens.length === 2 && rawTokens[0] === rawTokens[1] && ALLOWED_SHORTCUT_MODIFIERS.has(rawTokens[0])) {
+    if (modifiersOnly) {
+      throw new Error(t('backend.config.shortcutFormat', { actionKey, value }));
+    }
+    return `${rawTokens[0]}+${rawTokens[0]}`;
   }
 
   let hasCtrl = false;
@@ -994,7 +1002,7 @@ export function buildSettingsPayload(config, options = {}) {
     defaultTitleModel: DEFAULT_TITLE_MODEL,
     model: String(config.model),
     suggestionCount: Number(config.suggestionCount),
-    quotaRefreshMinutes: Number(config.quotaRefreshMinutes ?? 5),
+    quotaRefreshMinutes: Number(config.quotaRefreshMinutes ?? 3),
     overlayShortcuts: {
       ...DEFAULT_OVERLAY_SHORTCUTS,
       ...(config.overlayShortcuts && typeof config.overlayShortcuts === 'object' ? config.overlayShortcuts : {}),

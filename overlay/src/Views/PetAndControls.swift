@@ -147,12 +147,11 @@ private final class ClientTabItemView: NSView {
         }
         let clearBtnSize = OverlayScale.s(15.5)
         self.clearBtn = HoverIconButton(
-            symbolName: "trash",
+            image: HoverIconButton.makeTrashIconImage(size: OverlayScale.s(10.0)),
             tooltip: clearTip,
             tint: .white,
             width: clearBtnSize,
-            height: clearBtnSize,
-            symbolPointSize: OverlayScale.f(8.5)
+            height: clearBtnSize
         )
         super.init(frame: .zero)
         self.translatesAutoresizingMaskIntoConstraints = false
@@ -347,7 +346,7 @@ private final class ClientTabItemView: NSView {
                 updateDot.layer?.borderWidth = 1.0
                 updateDot.layer?.borderColor = NSColor.white.withAlphaComponent(0.92).cgColor
                 clearBtn.normalBackgroundColor = nil
-                clearBtn.hoverBackgroundColor = NSColor(srgbRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+                clearBtn.hoverBackgroundColor = HoverIconButton.destructiveHoverBackgroundColor
                 clearBtn.layer?.borderWidth = 0
                 clearBtn.normalTintColor = NSColor.white.withAlphaComponent(0.92)
                 clearBtn.hoverTintColor = .white
@@ -373,7 +372,7 @@ private final class ClientTabItemView: NSView {
                 }
                 updateDot.layer?.borderWidth = 0
                 clearBtn.normalBackgroundColor = nil
-                clearBtn.hoverBackgroundColor = NSColor(srgbRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+                clearBtn.hoverBackgroundColor = HoverIconButton.destructiveHoverBackgroundColor
                 clearBtn.layer?.borderWidth = 0
                 clearBtn.normalTintColor = secondary
                 clearBtn.hoverTintColor = .white
@@ -648,42 +647,134 @@ final class ClientTabBarView: NSView {
     }
 }
 
-/// 精致的圆角胶囊 Badge（用于「推荐」标签与标题前来源端标签）
+/// 精致的圆角胶囊 Badge（用于「推荐」标签、来源端标签与历史会话项目名标签）
 final class PillBadgeView: NSView {
+    /// 项目名胶囊的 10 色高区分度明暗双主题调色板（避开误导性纯红，兼顾暗底可读性与浅底对比度）
+    private static let projectPalette: [(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat))] = [
+        // 0. 晴空蓝 Sky
+        (dark: (96, 165, 250), light: (37, 99, 235)),
+        // 1. 翡翠绿 Emerald
+        (dark: (52, 211, 153), light: (5, 150, 105)),
+        // 2. 紫罗兰 Violet
+        (dark: (167, 139, 250), light: (124, 58, 237)),
+        // 3. 琥珀金 Amber
+        (dark: (251, 191, 36), light: (217, 119, 6)),
+        // 4. 青蓝 Cyan
+        (dark: (34, 211, 238), light: (8, 145, 178)),
+        // 5. 玫粉 Pink
+        (dark: (244, 114, 182), light: (219, 39, 119)),
+        // 6. 靛蓝 Indigo
+        (dark: (129, 140, 248), light: (79, 70, 229)),
+        // 7. 蓝绿 Teal
+        (dark: (45, 212, 191), light: (13, 148, 136)),
+        // 8. 暖橙 Orange
+        (dark: (251, 146, 60), light: (234, 88, 12)),
+        // 9. 品紫 Fuchsia
+        (dark: (232, 121, 249), light: (192, 38, 211)),
+    ]
+
+    /// 基于 FNV-1a 32-bit 确定性哈希，将项目名跨重启稳定映射到明暗自适应动态色
+    /// - Parameter projectName: 项目目录名
+    /// - Returns: 随系统亮暗外观自动解析的动态 NSColor
+    static func projectBadgeTint(for projectName: String) -> NSColor {
+        let normalized = projectName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var hash: UInt32 = 2166136261
+        for byte in normalized.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16777619
+        }
+        let pair = projectPalette[Int(hash % UInt32(projectPalette.count))]
+        return NSColor(name: nil) { appearance in
+            let rgb = OverviewTheme.isDark(appearance) ? pair.dark : pair.light
+            return NSColor(
+                srgbRed: rgb.0 / 255.0,
+                green: rgb.1 / 255.0,
+                blue: rgb.2 / 255.0,
+                alpha: 1.0
+            )
+        }
+    }
+
     private let label: NSTextField
     private let customTint: NSColor?
     private let isSolid: Bool
+    private let isNeutral: Bool
+    private let isOutline: Bool
 
     /// 初始化圆角胶囊标签
     /// - Parameters:
-    ///   - text: 标签文案（如 "推荐"、"桌面"、"IDE"、"CLI"）
+    ///   - text: 标签文案（如 "推荐"、"桌面"、"IDE"、"CLI" 或项目名）
     ///   - tint: 可选自定义强调色；为 nil 时使用默认 Overview 强调蓝
     ///   - solid: 是否使用实心填充白字无描边样式（默认 false，保持「推荐」标签原有描边风格）
-    init(text: String, tint: NSColor? = nil, solid: Bool = false) {
+    ///   - neutral: 是否使用低饱和中性微透样式（用于普通会话等无项目归属标签）
+    ///   - outline: 是否使用彩色淡底 + 清晰 1pt 同色系边框的 outline 样式（用于区分不同项目）
+    ///   - height: 可选自定义胶囊高度（已缩放，默认 OverlayScale.s(16)）
+    ///   - fontSize: 基准字号（未缩放，默认 9.5）
+    ///   - fontWeight: 字重（默认 .semibold）
+    ///   - paddingH: 基准水平内边距（未缩放，默认 6）
+    ///   - fixedWidth: 可选固定宽度（已缩放）；传入后严格锁定宽度并在超出时单行裁剪
+    ///   - maxWidth: 可选最大宽度（已缩放，未传 fixedWidth 时生效）；传入后启用单行裁剪防止撑宽容器
+    ///   - lineBreakMode: 启用宽度限制时的单行裁剪方式（默认尾部省略）
+    init(
+        text: String,
+        tint: NSColor? = nil,
+        solid: Bool = false,
+        neutral: Bool = false,
+        outline: Bool = false,
+        height: CGFloat? = nil,
+        fontSize: CGFloat = 9.5,
+        fontWeight: NSFont.Weight = .semibold,
+        paddingH: CGFloat = 6,
+        fixedWidth: CGFloat? = nil,
+        maxWidth: CGFloat? = nil,
+        lineBreakMode: NSLineBreakMode = .byTruncatingTail
+    ) {
         self.label = NSTextField(labelWithString: text)
         self.customTint = tint
         self.isSolid = solid
+        self.isNeutral = neutral
+        self.isOutline = outline
         super.init(frame: .zero)
         self.translatesAutoresizingMaskIntoConstraints = false
         self.wantsLayer = true
-        let badgeHeight: CGFloat = OverlayScale.s(16)
+        let badgeHeight: CGFloat = height ?? OverlayScale.s(16)
         self.layer?.cornerRadius = badgeHeight / 2
         self.layer?.cornerCurve = .circular
         self.layer?.borderWidth = solid ? 0 : 1
+        self.layer?.masksToBounds = true
 
-        label.font = OverlayScale.font(ofSize: 9.5, weight: .semibold)
+        label.font = OverlayScale.font(ofSize: fontSize, weight: fontWeight)
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        if fixedWidth != nil || maxWidth != nil {
+            label.usesSingleLineMode = true
+            label.maximumNumberOfLines = 1
+            label.lineBreakMode = lineBreakMode
+            label.cell?.wraps = false
+            label.cell?.isScrollable = false
+            label.cell?.truncatesLastVisibleLine = true
+            label.setContentHuggingPriority(fixedWidth != nil ? .defaultLow : .required, for: .horizontal)
+            label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        } else {
+            label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         addSubview(label)
 
-        let padH = OverlayScale.s(6)
-        NSLayoutConstraint.activate([
+        let scaledPadH = OverlayScale.s(paddingH)
+        var constraints: [NSLayoutConstraint] = [
             self.heightAnchor.constraint(equalToConstant: badgeHeight),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: padH),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -padH),
-        ])
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: scaledPadH),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -scaledPadH),
+        ]
+        if let fixedW = fixedWidth {
+            constraints.append(self.widthAnchor.constraint(equalToConstant: fixedW))
+            self.setContentHuggingPriority(.required, for: .horizontal)
+            self.setContentCompressionResistancePriority(.required, for: .horizontal)
+        } else if let maxW = maxWidth {
+            constraints.append(self.widthAnchor.constraint(lessThanOrEqualToConstant: maxW))
+        }
+        NSLayoutConstraint.activate(constraints)
         updateColors()
     }
 
@@ -698,15 +789,34 @@ final class PillBadgeView: NSView {
         updateColors()
     }
 
-    /// 应用胶囊配色：实心模式无描边白字，默认模式为柔和半透底色与细描边
+    /// 应用胶囊配色：实心模式无描边白字，中性模式为克制灰底细描边，outline 模式为柔和彩色淡底配清晰同色边框
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = OverviewTheme.isDark(effectiveAppearance)
+            if isNeutral {
+                layer?.backgroundColor = (dark
+                    ? NSColor.white.withAlphaComponent(0.08)
+                    : NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.065)
+                ).cgColor
+                layer?.borderColor = (dark
+                    ? NSColor.white.withAlphaComponent(0.20)
+                    : NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.18)
+                ).cgColor
+                layer?.borderWidth = 1
+                label.textColor = OverviewTheme.secondaryText(effectiveAppearance).withAlphaComponent(0.86)
+                return
+            }
             let accent = customTint ?? OverviewTheme.accent(effectiveAppearance)
             if isSolid {
                 layer?.backgroundColor = accent.cgColor
                 layer?.borderColor = NSColor.clear.cgColor
                 layer?.borderWidth = 0
                 label.textColor = NSColor.white
+            } else if isOutline {
+                layer?.backgroundColor = accent.withAlphaComponent(dark ? 0.16 : 0.11).cgColor
+                layer?.borderColor = accent.withAlphaComponent(dark ? 0.46 : 0.40).cgColor
+                layer?.borderWidth = 1
+                label.textColor = accent
             } else {
                 layer?.backgroundColor = accent.withAlphaComponent(0.14).cgColor
                 layer?.borderColor = accent.withAlphaComponent(0.28).cgColor
@@ -1177,7 +1287,95 @@ final class HoverIconButton: NSButton {
     /// 确保按钮真实 frame 严格等于约束宽高，避免在 NSStackView 中发生上下重叠或越界溢出
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
 
-    /// 创建图标按钮
+    /// 破坏性删除按钮悬停态使用的正红色圆底（#E7000B）
+    static let destructiveHoverBackgroundColor = NSColor(
+        srgbRed: 231.0 / 255.0,
+        green: 0.0 / 255.0,
+        blue: 11.0 / 255.0,
+        alpha: 1.0
+    )
+
+    /// 绘制圆角粗线条双竖线垃圾桶模板图标，支持随 contentTintColor 动态着色
+    /// - Parameter size: 图标正方形画布尺寸（pt）
+    /// - Returns: 可直接赋给 NSButton.image 的模板 NSImage
+    static func makeTrashIconImage(size: CGFloat) -> NSImage {
+        let clampedSize = max(1.0, size)
+        let img = NSImage(
+            size: NSSize(width: clampedSize, height: clampedSize),
+            flipped: true
+        ) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext,
+                  rect.width > 0,
+                  rect.height > 0 else {
+                return false
+            }
+
+            let scale = min(rect.width, rect.height) / 24.0
+            let drawSize = 24.0 * scale
+            let offsetX = rect.minX + (rect.width - drawSize) * 0.5
+            let offsetY = rect.minY + (rect.height - drawSize) * 0.5
+
+            ctx.saveGState()
+            ctx.translateBy(x: offsetX, y: offsetY + 0.1 * scale)
+            ctx.scaleBy(x: scale, y: scale)
+
+            let path = CGMutablePath()
+            // 1. 顶部横盖（左右略超出桶身，圆头端点）
+            path.move(to: CGPoint(x: 4.2, y: 6.6))
+            path.addLine(to: CGPoint(x: 19.8, y: 6.6))
+
+            // 2. 顶部圆角拱形提手
+            path.move(to: CGPoint(x: 8.9, y: 6.6))
+            path.addLine(to: CGPoint(x: 8.9, y: 4.6))
+            path.addQuadCurve(to: CGPoint(x: 10.5, y: 3.0), control: CGPoint(x: 8.9, y: 3.0))
+            path.addLine(to: CGPoint(x: 13.5, y: 3.0))
+            path.addQuadCurve(to: CGPoint(x: 15.1, y: 4.6), control: CGPoint(x: 15.1, y: 3.0))
+            path.addLine(to: CGPoint(x: 15.1, y: 6.6))
+
+            // 3. 桶身外框（直壁 + 底部圆角）
+            path.move(to: CGPoint(x: 6.0, y: 6.6))
+            path.addLine(to: CGPoint(x: 6.0, y: 18.2))
+            path.addQuadCurve(to: CGPoint(x: 8.5, y: 20.8), control: CGPoint(x: 6.0, y: 20.8))
+            path.addLine(to: CGPoint(x: 15.5, y: 20.8))
+            path.addQuadCurve(to: CGPoint(x: 18.0, y: 18.2), control: CGPoint(x: 18.0, y: 20.8))
+            path.addLine(to: CGPoint(x: 18.0, y: 6.6))
+
+            // 4. 桶内两条等距居中竖线
+            path.move(to: CGPoint(x: 10.0, y: 10.6))
+            path.addLine(to: CGPoint(x: 10.0, y: 16.8))
+            path.move(to: CGPoint(x: 14.0, y: 10.6))
+            path.addLine(to: CGPoint(x: 14.0, y: 16.8))
+
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setLineWidth(2.3)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    /// 隐藏时自动清除悬停态与悬浮提示，重新显示时重建追踪区避免首帧漏触发悬停
+    override var isHidden: Bool {
+        didSet {
+            guard oldValue != isHidden else { return }
+            if isHidden {
+                FloatingTooltipPresenter.shared.hide(for: self)
+                if isHovered {
+                    isHovered = false
+                    updateAppearance()
+                }
+            } else if !useExternalHover {
+                updateTrackingAreas()
+            }
+        }
+    }
+
+    /// 创建 SF Symbol 图标按钮
     /// - Parameters:
     ///   - symbolName: SF Symbol 名称
     ///   - tooltip: 悬停提示文案
@@ -1185,13 +1383,45 @@ final class HoverIconButton: NSButton {
     ///   - width: 按钮固定宽度（pt）
     ///   - height: 按钮固定高度（pt）
     ///   - symbolPointSize: SF Symbol 图标字号（pt），默认 11.5 保持顶部工具栏一致
-    init(
+    convenience init(
         symbolName: String,
         tooltip: String,
         tint: NSColor = NSColor.secondaryLabelColor,
         width: CGFloat = 30,
         height: CGFloat = 22,
         symbolPointSize: CGFloat = 11.5
+    ) {
+        let iconImage: NSImage?
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .medium)
+            let configured = img.withSymbolConfiguration(cfg) ?? img
+            configured.isTemplate = true
+            iconImage = configured
+        } else {
+            iconImage = nil
+        }
+        self.init(
+            image: iconImage,
+            tooltip: tooltip,
+            tint: tint,
+            width: width,
+            height: height
+        )
+    }
+
+    /// 创建自定义图标按钮（支持矢量模板图）
+    /// - Parameters:
+    ///   - image: 按钮图标（推荐设置 isTemplate = true 以响应着色）
+    ///   - tooltip: 悬停提示文案
+    ///   - tint: 图标颜色
+    ///   - width: 按钮固定宽度（pt）
+    ///   - height: 按钮固定高度（pt）
+    init(
+        image: NSImage?,
+        tooltip: String,
+        tint: NSColor = NSColor.secondaryLabelColor,
+        width: CGFloat = 30,
+        height: CGFloat = 22
     ) {
         self.hoverTooltipText = tooltip
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
@@ -1204,12 +1434,7 @@ final class HoverIconButton: NSButton {
         self.imagePosition = .imageOnly
         self.imageScaling = .scaleNone
         self.contentTintColor = tint
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
-            let cfg = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .medium)
-            let configured = img.withSymbolConfiguration(cfg) ?? img
-            configured.isTemplate = true
-            self.image = configured
-        }
+        self.image = image
         self.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             self.widthAnchor.constraint(equalToConstant: width),
@@ -1387,15 +1612,35 @@ final class HoverIconButton: NSButton {
         }
     }
 
-    /// 更新鼠标悬停追踪区域
+    /// 系统亮暗模式切换时刷新图标前景色与背景色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    /// 更新鼠标悬停追踪区域；并在按钮刚显示且指针已落入按钮范围内时同步初始悬停态
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let old = tracking {
             removeTrackingArea(old)
         }
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
+        if !useExternalHover && !isHidden && isInteractive,
+           let win = window,
+           win.isVisible {
+            let localPt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+            let pointerInside = bounds.contains(localPt)
+            if pointerInside {
+                options.insert(.assumeInside)
+            }
+            if isHovered != pointerInside {
+                isHovered = pointerInside
+                updateAppearance()
+            }
+        }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )

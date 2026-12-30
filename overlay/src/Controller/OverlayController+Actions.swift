@@ -850,43 +850,48 @@ extension OverlayController {
         }
     }
 
-    /// 构建桌面小怪兽右键菜单：包含「切换桌宠」子菜单、按当前物种过滤的全量姿态预览与退出入口
+    /// 构建桌面小怪兽右键菜单：关闭左侧默认勾选留白使左右边距严格对称，按需配置左侧图标，对勾徽章与快捷键键帽统一右对齐
     /// - Returns: 分组清晰的原生 NSMenu
     func buildPetContextMenu() -> NSMenu {
         let currentKind = MascotKind.from(windowState.mascotKind)
         let menu = NSMenu(title: L("overlay.menu.petTitle"))
+        menu.showsStateColumn = false
 
-        // 1. 切换桌宠子菜单（火蟹 / 小紫猫 / 小白龙 / 小蓝鲸）
+        // 1. 切换桌宠子菜单（主项使用通用线性矢量桌宠图标，子项使用加大且规格统一的 24×20 迷你像素头像）
         let switchItem = NSMenuItem(title: L("overlay.menu.switchPet", ["name": currentKind.shortName]), action: nil, keyEquivalent: "")
+        switchItem.image = PetMenuIconFactory.genericPetIcon()
         let switchSubmenu = NSMenu(title: L("overlay.menu.switchPetSub"))
+        switchSubmenu.showsStateColumn = false
+        let mascotIconSize = NSSize(width: 24.0, height: 20.0)
         for kind in MascotKind.allCases {
-            let item = NSMenuItem(
+            switchSubmenu.addItem(makePetMenuRowItem(
                 title: kind.displayName,
+                icon: PetMenuIconFactory.mascotIcon(for: kind, size: mascotIconSize),
+                isChecked: (kind == currentKind),
+                shortcutKey: nil,
                 action: #selector(handleSelectMascot(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = kind.rawValue
-            item.state = (kind == currentKind) ? .on : .off
-            switchSubmenu.addItem(item)
+                representedObject: kind.rawValue,
+                iconSize: mascotIconSize,
+                rowHeight: 28.0,
+                minWidth: 170.0
+            ))
         }
         switchItem.submenu = switchSubmenu
         menu.addItem(switchItem)
         menu.addItem(NSMenuItem.separator())
 
-        // 2. 跟随实时状态开关
-        let autoItem = NSMenuItem(
+        // 2. 跟随实时状态开关（无左侧图标，右侧绿色圆形对勾徽章右对齐）
+        menu.addItem(makePetMenuRowItem(
             title: L("overlay.menu.followRealtime"),
+            icon: nil,
+            isChecked: (manualPetPose == nil),
+            shortcutKey: nil,
             action: #selector(handleSelectPetPose(_:)),
-            keyEquivalent: ""
-        )
-        autoItem.target = self
-        autoItem.representedObject = nil
-        autoItem.state = (manualPetPose == nil) ? .on : .off
-        menu.addItem(autoItem)
+            representedObject: nil
+        ))
         menu.addItem(NSMenuItem.separator())
 
-        // 3. 按当前桌宠过滤后的全量姿态预览分组
+        // 3. 按当前桌宠过滤后的全量姿态预览分组（按需不加图标，子项绿色对勾徽章右对齐）
         var grouped: [String: [ClawdPoseEntry]] = [:]
         var groupOrder: [String] = []
         for entry in ClawdPoseCatalog.entries(for: currentKind) {
@@ -900,86 +905,166 @@ extension OverlayController {
         for group in groupOrder {
             let groupItem = NSMenuItem(title: group, action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: group)
+            submenu.showsStateColumn = false
             for entry in grouped[group] ?? [] {
-                let item = NSMenuItem(
+                submenu.addItem(makePetMenuRowItem(
                     title: entry.label,
+                    icon: nil,
+                    isChecked: (manualPetPose == entry.key),
+                    shortcutKey: nil,
                     action: #selector(handleSelectPetPose(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = entry.key
-                item.state = (manualPetPose == entry.key) ? .on : .off
-                submenu.addItem(item)
+                    representedObject: entry.key,
+                    minWidth: 136.0
+                ))
             }
             groupItem.submenu = submenu
             menu.addItem(groupItem)
         }
 
-        // 4. 外观模式子菜单（跟随系统 / 明亮 / 暗黑）
+        // 4. 外观模式子菜单（跟随系统 / 明亮 / 暗黑，使用固定 16×16 居中模板图标对齐左侧列）
         menu.addItem(NSMenuItem.separator())
         let currentAppearance = OverlayAppearanceMode.from(windowState.appearanceMode)
         let appearanceItem = NSMenuItem(title: L("overlay.appearance.menuTitle"), action: nil, keyEquivalent: "")
+        appearanceItem.image = PetMenuIconFactory.menuSymbolImage(currentAppearance.symbolName)
         let appearanceSubmenu = NSMenu(title: L("overlay.appearance.menuTitle"))
+        appearanceSubmenu.showsStateColumn = false
         for mode in OverlayAppearanceMode.allCases {
-            let item = NSMenuItem(
+            appearanceSubmenu.addItem(makePetMenuRowItem(
                 title: mode.displayName,
+                icon: PetMenuIconFactory.menuSymbolImage(mode.symbolName),
+                isChecked: (mode == currentAppearance),
+                shortcutKey: nil,
                 action: #selector(handleSelectAppearanceMode(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.state = (mode == currentAppearance) ? .on : .off
-            appearanceSubmenu.addItem(item)
+                representedObject: mode.rawValue,
+                minWidth: 146.0
+            ))
         }
         appearanceItem.submenu = appearanceSubmenu
         menu.addItem(appearanceItem)
 
-        // 5. 精简模式与横向布局快捷开关（避免在隐藏顶栏的精简态下无法用鼠标切换，动态同步快捷键文案）
-        let compactItem = NSMenuItem(
-            title: ShortcutBinding.tooltip(L("overlay.menu.compactMode"), shortcut: overlayShortcuts.display(for: .toggleCompactMode)),
-            action: #selector(handleToggleCompactMode),
-            keyEquivalent: ""
-        )
-        compactItem.target = self
-        compactItem.state = windowState.compactMode ? .on : .off
-        menu.addItem(compactItem)
+        // 4.5 界面语言子菜单（跟随系统 + 8 种母语选项，复用 I18n 词条与热切换逻辑）
+        let activeLangSetting = I18n.shared.configuredLanguage
+        let languageItem = NSMenuItem(title: L("overlay.settings.language"), action: nil, keyEquivalent: "")
+        languageItem.image = PetMenuIconFactory.menuSymbolImage("globe")
+        let languageSubmenu = NSMenu(title: L("overlay.settings.language"))
+        languageSubmenu.showsStateColumn = false
+        languageSubmenu.addItem(makePetMenuRowItem(
+            title: I18n.shared.formatAutoLanguageLabel(),
+            icon: nil,
+            isChecked: (activeLangSetting == "auto"),
+            shortcutKey: nil,
+            action: #selector(handleSelectLanguage(_:)),
+            representedObject: "auto",
+            minWidth: 168.0
+        ))
+        languageSubmenu.addItem(NSMenuItem.separator())
+        for code in I18n.supportedLocales {
+            let nativeName = I18n.nativeNames[code] ?? code
+            languageSubmenu.addItem(makePetMenuRowItem(
+                title: nativeName,
+                icon: nil,
+                isChecked: (activeLangSetting == code),
+                shortcutKey: nil,
+                action: #selector(handleSelectLanguage(_:)),
+                representedObject: code,
+                minWidth: 168.0
+            ))
+        }
+        languageItem.submenu = languageSubmenu
+        menu.addItem(languageItem)
 
-        let horizontalItem = NSMenuItem(
-            title: ShortcutBinding.tooltip(L("overlay.menu.horizontalLayout"), shortcut: overlayShortcuts.display(for: .toggleHorizontalLayout)),
-            action: #selector(handleToggleHorizontalLayout),
-            keyEquivalent: ""
+        // 5. 精简模式、横向布局与设置入口（左侧图标与右侧键帽左右对称 14pt，激活对勾右对齐）
+        let compactIcon = PetMenuIconFactory.menuSymbolImage(
+            windowState.compactMode ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
+            fallback: windowState.compactMode ? "list.bullet" : "1.circle"
         )
-        horizontalItem.target = self
-        horizontalItem.state = windowState.horizontalLayout ? .on : .off
-        menu.addItem(horizontalItem)
+        menu.addItem(makePetMenuRowItem(
+            title: L("overlay.menu.compactMode"),
+            icon: compactIcon,
+            isChecked: windowState.compactMode,
+            shortcutKey: .toggleCompactMode,
+            action: #selector(handleToggleCompactMode)
+        ))
 
-        let settingsItem = NSMenuItem(
-            title: ShortcutBinding.tooltip(L("overlay.menu.settings"), shortcut: overlayShortcuts.display(for: .toggleSettings)),
-            action: #selector(handleToggleSettings),
-            keyEquivalent: ""
+        let horizontalIcon = PetMenuIconFactory.menuSymbolImage(
+            windowState.horizontalLayout ? "rectangle.split.1x2" : "rectangle.split.3x1",
+            fallback: windowState.horizontalLayout ? "rectangle.stack" : "rectangle.split.2x1"
         )
-        settingsItem.target = self
-        settingsItem.state = showingSettings ? .on : .off
-        menu.addItem(settingsItem)
+        menu.addItem(makePetMenuRowItem(
+            title: L("overlay.menu.horizontalLayout"),
+            icon: horizontalIcon,
+            isChecked: windowState.horizontalLayout,
+            shortcutKey: .toggleHorizontalLayout,
+            action: #selector(handleToggleHorizontalLayout)
+        ))
 
-        // 6. 重启与退出悬浮窗及像素宠物（重启直接拉起新实例，退出保留确认气泡）
-        let restartItem = NSMenuItem(
+        let settingsIcon = PetMenuIconFactory.menuSymbolImage(showingSettings ? "gearshape.fill" : "gearshape")
+        menu.addItem(makePetMenuRowItem(
+            title: L("overlay.menu.settings"),
+            icon: settingsIcon,
+            isChecked: showingSettings,
+            shortcutKey: .toggleSettings,
+            action: #selector(handleToggleSettings)
+        ))
+
+        // 6. 重启与退出悬浮窗及像素宠物（复用自定义行视图以保证左侧图标与上方完全对齐）
+        menu.addItem(makePetMenuRowItem(
             title: L("overlay.menu.restart"),
-            action: #selector(handlePetRestartTap),
-            keyEquivalent: ""
-        )
-        restartItem.target = self
-        menu.addItem(restartItem)
+            icon: PetMenuIconFactory.menuSymbolImage("arrow.clockwise"),
+            isChecked: false,
+            shortcutKey: nil,
+            action: #selector(handlePetRestartTap)
+        ))
 
-        let quitItem = NSMenuItem(
+        menu.addItem(makePetMenuRowItem(
             title: L("overlay.menu.quit"),
-            action: #selector(handlePetQuitTap),
-            keyEquivalent: ""
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
+            icon: PetMenuIconFactory.menuSymbolImage("power"),
+            isChecked: false,
+            shortcutKey: nil,
+            action: #selector(handlePetQuitTap)
+        ))
 
         return menu
+    }
+
+    /// 构造统一的像素桌宠右键菜单行（左侧图标 14pt 左对齐，右侧绿色对勾徽章/键帽 14pt 右对齐）
+    /// - Parameters:
+    ///   - title: 菜单项标题
+    ///   - icon: 可选左侧图标（16×16 模板 SF Symbol 或迷你像素头像）
+    ///   - isChecked: 是否在右侧展示绿色圆形对勾徽章
+    ///   - shortcutKey: 可选关联全局快捷键动作键
+    ///   - action: 点击后触发的控制器动作
+    ///   - representedObject: 可选挂载到 NSMenuItem 的数据对象
+    ///   - iconSize: 左侧图标槽尺寸（默认 16×16）
+    ///   - rowHeight: 菜单行高度（默认 22pt）
+    ///   - minWidth: 菜单行最小宽度（pt）
+    /// - Returns: 配置好自定义视图的 NSMenuItem（统一保持 state = .off，防止触发 AppKit 左侧状态列留白）
+    private func makePetMenuRowItem(
+        title: String,
+        icon: NSImage?,
+        isChecked: Bool,
+        shortcutKey: ShortcutActionKey?,
+        action: Selector,
+        representedObject: Any? = nil,
+        iconSize: NSSize = NSSize(width: 16.0, height: 16.0),
+        rowHeight: CGFloat = PetShortcutMenuItemView.defaultRowHeight,
+        minWidth: CGFloat = 180.0
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = representedObject
+        // 勾选态完全由右侧绿色圆形对勾徽章呈现，此处保持 .off 避免 AppKit 强制为原生子菜单项留出左侧状态列
+        item.state = .off
+        item.view = PetShortcutMenuItemView(
+            title: title,
+            icon: icon,
+            isChecked: isChecked,
+            shortcutBinding: shortcutKey.flatMap { overlayShortcuts.binding(for: $0) },
+            iconSize: iconSize,
+            rowHeight: rowHeight,
+            minWidth: minWidth
+        )
+        return item
     }
 
     /// 响应像素宠物右键菜单「重启」：先保存未落盘状态，再以相同参数启动磁盘上的最新可执行文件并退出当前进程
@@ -1105,6 +1190,27 @@ extension OverlayController {
             manualPetPose = nil
         }
         rebuildPetUI()
+    }
+
+    /// 响应右键菜单切换界面语言（跟随系统或 8 种内置语种）
+    /// - Parameter sender: 被点击的语言菜单项
+    @objc func handleSelectLanguage(_ sender: NSMenuItem) {
+        guard let rawLang = sender.representedObject as? String, !rawLang.isEmpty else {
+            return
+        }
+        applySelectedLanguage(rawLang)
+    }
+
+    /// 统一应用用户选择的界面语言：热切换 I18n、落盘 config.json 并实时重绘悬浮窗、桌宠与用量栏
+    /// - Parameter rawLang: "auto" 或 8 种标准语言代码
+    func applySelectedLanguage(_ rawLang: String) {
+        I18n.shared.setLanguage(rawLang)
+        currentLanguage = I18n.shared.configuredLanguage
+        updateConfigValues(["language": currentLanguage])
+        lastDataSignature = ""
+        lastDisplayedResetKey = ""
+        rebuildUI()
+        applyUsageFooterState()
     }
 
     /// 在顶部常驻状态提示栏展示临时反馈文案，超时后恢复常驻状态提示（行本身始终常驻不消失）

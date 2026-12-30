@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG, saveConfigPatch } from '../src/config.mjs';
-import { predictSuggestions } from '../src/predictor.mjs';
+import { predictionCommand, predictSuggestions } from '../src/predictor.mjs';
 import { listExistingTitles } from '../src/title-sync.mjs';
 import {
   DEFAULT_SLOT_TTL_MS,
@@ -144,6 +144,21 @@ function createFakeAgyBinary(dir, opts = {}) {
     '  process.exit(0);',
     '}',
     'const cid = crypto.randomUUID();',
+    'if (process.env.NP_TEST_PLUGIN_ROOT) {',
+    '  const dir = process.env.NP_TEST_PLUGIN_ROOT;',
+    '  if (args.includes("stream-json")) {',
+    '    /** 模拟推理进程收到终止信号后仍需短时间回收内存。 */',
+    '    process.once("SIGTERM", () => {',
+    '      /** 在进程真正退出前写入事件，供测试检查清理顺序。 */',
+    '      setTimeout(() => { appendLog({ kind: "warm_exit", cid }); process.exit(0); }, 250);',
+    '    });',
+    '  }',
+    '  let blocked = false;',
+    '  try { fs.readFileSync(dir + "/mcp_config.json"); }',
+    '  catch (err) { blocked = err.code === "EPERM" || err.code === "EACCES"; }',
+    '  appendLog({ kind: "policy", blocked, sandbox: args.includes("--sandbox"), limit: process.env.GOMEMLIMIT,',
+    '    hooks: fs.readFileSync(dir + "/hooks.json", "utf8"), global: fs.readFileSync(dir + "/../../mcp_config.json", "utf8") });',
+    '}',
     'if (args.includes("stream-json")) {',
     '  let turnCount = 0;',
     '  appendLog({ kind: "warm_spawn", model, agent, hasBareConfig: bareAgentContent.includes("excludeDefaultComponents: true") && bareAgentContent.includes("tools: []"), cid });',
@@ -219,6 +234,113 @@ function readFakeEvents(logPath) {
       (line) => JSON.parse(line),
     );
 }
+
+test('精简推理可关闭，保留更低的内存目标、参数边界与宿主环境',
+  /** 同时检查平台降级和环境变量隔离。 */
+  () => {
+    const args = ['-p', '含空格与 "引号" 的输入', '--sandbox'];
+    const env = { HOME: '/tmp/test home', GOMEMLIMIT: '80MiB', ANTIGRAVITY_CONVERSATION_ID: 'host' };
+    const binary = '/tmp/test home/bin/agy';
+    const cmd = predictionCommand(binary, args, env);
+    assert.equal(cmd.env.GOMEMLIMIT, '80MiB');
+    for (const value of ['2GiB', '536870912', '536870912B', 'off', '65536KiB', '128MB']) {
+      const limited = predictionCommand(binary, args, { GOMEMLIMIT: value });
+      const shrink = process.platform === 'darwin' && ['2GiB', '536870912', '536870912B'].includes(value);
+      assert.equal(limited.env.GOMEMLIMIT, shrink ? '112MiB' : value);
+    }
+    assert.equal(cmd.env.HOME, env.HOME);
+    assert.equal(cmd.env.ANTIGRAVITY_CONVERSATION_ID, undefined);
+    assert.equal(env.ANTIGRAVITY_CONVERSATION_ID, 'host');
+    assert.deepEqual([cmd.binary, ...cmd.args].slice(-4), [binary, ...args]);
+    if (process.platform !== 'darwin') assert.equal(cmd.binary, binary);
+    const plain = predictionCommand(binary, args, { AGY_NEXT_PROMPT_DISABLE_LEAN_AGY: '1' });
+    assert.equal(plain.binary, binary);
+    assert.deepEqual(plain.args, args);
+    assert.equal(plain.env.GOMEMLIMIT, undefined);
+    assert.equal(plain.env.AGY_NEXT_PROMPT_WORKER, '1');
+  },
+);
+
+test('macOS 附加沙盒不可用时直接沿用原始推理命令',
+  { skip: process.platform !== 'darwin' },
+  /** 独立导入以隔离能力探测缓存，不对系统文件做任何更改。 */
+  async (t) => {
+    const { predictionCommand: prepare } = await import('../src/predictor.mjs?no-sandbox');
+    const stat = fs.statSync;
+    t.mock.method(fs, 'statSync',
+      /** 只模拟系统工具缺失，其他路径的判断沿用真实文件系统。 */
+      (file, ...options) => {
+        if (file === '/usr/bin/sandbox-exec') throw new Error('ENOENT');
+        return stat(file, ...options);
+      },
+    );
+    const args = ['--sandbox', '--input-format', 'stream-json'];
+    const command = prepare('/bin/agy', args, {});
+    assert.equal(command.binary, '/bin/agy');
+    assert.deepEqual(command.args, args);
+    assert.equal(command.env.AGY_NEXT_PROMPT_WORKER, '1');
+  },
+);
+
+test('macOS 冷启动与预热均跳过插件 MCP 清单，保留 Hook、全局配置与原有沙盒',
+  { skip: process.platform !== 'darwin' },
+  /** 用实际文件读取验证沙盒边界，避免只检查启动参数。 */
+  async (t) => {
+    if (predictionCommand('/bin/agy', [], {}).binary !== '/usr/bin/sandbox-exec') {
+      t.skip('当前环境无法创建附加沙盒，已单独验证降级路径');
+      return;
+    }
+    const root = createTempDir(t);
+    const dataDir = path.join(root, 'data');
+    const plugin = path.join(root, '.gemini', 'config', 'plugins', 'test plugin');
+    fs.mkdirSync(plugin, { recursive: true });
+    fs.writeFileSync(path.join(plugin, 'mcp_config.json'), 'plugin');
+    fs.writeFileSync(path.join(plugin, 'hooks.json'), 'hooks');
+    fs.writeFileSync(path.join(plugin, '../../mcp_config.json'), 'global');
+    const { binPath, logPath } = createFakeAgyBinary(root);
+    const env = { ...process.env, NP_TEST_PLUGIN_ROOT: plugin, AGY_NEXT_PROMPT_DISABLE_WARMUP: '0' };
+    delete env.GOMEMLIMIT;
+    delete env.AGY_NEXT_PROMPT_DISABLE_LEAN_AGY;
+    const options = { dataDir, binary: binPath, env, model: 'gemini-helium-low' };
+    const daemon = await startWarmupDaemonServer(options);
+    try {
+      for (const useWarmup of [true, false]) {
+        const res = await predictSuggestions({
+          ...options, useWarmup, conversationId: '11111111-2222-4333-8444-555555555555',
+          context: { suggestion_count: 1 }, config: DEFAULT_CONFIG, pluginRoot: PLUGIN_ROOT,
+        });
+        assert.equal(res.suggestions[0].tag, useWarmup ? '热锅' : '冷启');
+      }
+      const checks = readFakeEvents(logPath).filter(
+        /** 只检查模型进程的沙盒状态。 */
+        (event) => event.kind === 'policy',
+      );
+      assert.equal(checks.length, 2);
+      for (const check of checks) {
+        assert.equal(check.blocked, true);
+        assert.equal(check.sandbox, true);
+        assert.equal(check.limit, '112MiB');
+        assert.equal(check.hooks, 'hooks');
+        assert.equal(check.global, 'global');
+      }
+      assert.equal(fs.readFileSync(path.join(plugin, 'mcp_config.json'), 'utf8'), 'plugin');
+      assert.ok(await waitUntil(
+        /** 两次清理仍由真实的原始命令入口执行。 */
+        () => readFakeEvents(logPath).filter(/** 统计已完成的会话清理。 */ (e) => e.kind === 'clean').length === 2,
+      ));
+      const events = readFakeEvents(logPath);
+      const exit = events.findIndex(/** 取预热进程退出事件。 */ (e) => e.kind === 'warm_exit');
+      assert.ok(exit >= 0);
+      const clean = events.findIndex(
+        /** 同一会话的清理进程必须排在推理进程退出之后。 */
+        (e) => e.kind === 'clean' && e.cids.includes(events[exit].cid),
+      );
+      assert.ok(clean > exit);
+    } finally {
+      await daemon.close();
+    }
+  },
+);
 
 test('预热守护进程：Token 鉴权、0600 状态文件、单次消费不串味、并发与切模型无感回退及异步清理', async (t) => {
   const root = createTempDir(t);

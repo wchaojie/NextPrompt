@@ -1768,7 +1768,7 @@ extension OverlayController {
     ///   - summaryTitle: 索引摘要中的标题
     ///   - summaryUpdatedAt: 索引摘要中的更新时间（毫秒时间戳）
     ///   - summaryStatus: 索引摘要中的会话状态（用于识别生成中与失败历史行）
-    ///   - projectName: 可选的项目目录名（竖向列表弱化显示在标题后、时间前）
+    ///   - projectName: 可选的项目目录名（竖向列表以固定宽度胶囊显示在行首标题左侧，超宽时尾部裁剪）
     ///   - isSelected: 是否为当前选中会话
     ///   - isGenerating: 当前选中会话是否正在推理
     ///   - clientKind: 当前会话客户端标识
@@ -1814,10 +1814,28 @@ extension OverlayController {
         let cleanProjectName = projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fullTooltip = (cleanProjectName.flatMap { $0.isEmpty ? nil : $0 }).map { "\(rawTitle) · \($0)" } ?? rawTitle
         var tooltipText = fullTooltip
-        var showProjectLabel = false
         /// 选中行处于加载中时，将转圈图标放入行尾原删除槽位并隐藏删除按钮
         var trailingSpinnerColor: NSColor? = nil
         var hideTimeLabel = false
+
+        /// 在标题最左侧插入固定宽度的项目名 outline 胶囊（不同项目按名称稳定映射不同配色，普通会话保持中性灰，超宽尾部裁剪）
+        let appendLeadingProjectBadge: () -> Void = {
+            guard let project = cleanProjectName, !project.isEmpty else { return }
+            let isGeneralSession = (project == L("overlay.generalSession"))
+            let projectBadge = PillBadgeView(
+                text: project,
+                tint: isGeneralSession ? nil : PillBadgeView.projectBadgeTint(for: project),
+                neutral: isGeneralSession,
+                outline: !isGeneralSession,
+                height: OverlayScale.s(15),
+                fontSize: 9.0,
+                fontWeight: .medium,
+                paddingH: 3.5,
+                fixedWidth: OverlayScale.s(48),
+                lineBreakMode: .byTruncatingTail
+            )
+            rowStack.addArrangedSubview(projectBadge)
+        }
 
         if isSelected {
             let bannerInfo = resolveStatusBannerContent(
@@ -1825,6 +1843,9 @@ extension OverlayController {
                 hasSuggestions: !(currentThread?.suggestions ?? []).isEmpty,
                 fallbackTitle: summaryTitle
             )
+            if !bannerInfo.showAuthButton && toastMessage == nil {
+                appendLeadingProjectBadge()
+            }
             if toastMessage != nil,
                let toastItemId = toastTargetItemId,
                let itemIdx = currentThread?.suggestions?.firstIndex(where: { $0.id == toastItemId }) {
@@ -1859,11 +1880,8 @@ extension OverlayController {
                 rowStack.addArrangedSubview(authBtn)
             } else if toastMessage != nil {
                 hideTimeLabel = true
-            } else {
-                showProjectLabel = true
-                if isGenerating {
-                    trailingSpinnerColor = bannerInfo.color
-                }
+            } else if isGenerating {
+                trailingSpinnerColor = bannerInfo.color
             }
 
             let cliTerminalBid = currentThread?.sourceAppBundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1877,6 +1895,7 @@ extension OverlayController {
                 tooltipText = ""
             }
         } else {
+            appendLeadingProjectBadge()
             let isRowGenerating = (summaryStatus == "generating")
             let label = NSTextField(labelWithString: rawTitle)
             label.font = OverlayScale.font(ofSize: 11.5, weight: isRowGenerating ? .medium : .regular)
@@ -1887,25 +1906,9 @@ extension OverlayController {
             label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
             label.setContentCompressionResistancePriority(.init(240), for: .horizontal)
             rowStack.addArrangedSubview(label)
-            showProjectLabel = true
             if isRowGenerating {
                 trailingSpinnerColor = OverviewTheme.statusGenerating()
             }
-        }
-
-        // 方案 2：项目名弱化显示在标题后、时间前（单行截断并限制最大宽度，防止挤占标题与时间或撑宽滚动容器）
-        if showProjectLabel, let project = cleanProjectName, !project.isEmpty {
-            let projectLabel = NSTextField(labelWithString: "· \(project)")
-            projectLabel.font = OverlayScale.font(ofSize: 10.0, weight: .regular)
-            projectLabel.textColor = OverviewTheme.secondaryText().withAlphaComponent(0.55)
-            projectLabel.usesSingleLineMode = true
-            projectLabel.maximumNumberOfLines = 1
-            projectLabel.lineBreakMode = .byTruncatingMiddle
-            projectLabel.translatesAutoresizingMaskIntoConstraints = false
-            projectLabel.widthAnchor.constraint(lessThanOrEqualToConstant: OverlayScale.s(96)).isActive = true
-            projectLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-            projectLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            rowStack.addArrangedSubview(projectLabel)
         }
 
         // 右侧弹性留白 + 时间与行尾槽位（加载中时间位于转圈左侧；常态时间与删除按钮原地切换避免文字跳动）
@@ -1976,14 +1979,22 @@ extension OverlayController {
                 rowStack.addArrangedSubview(retryBtn)
             }
 
+            let deleteBtnNormalTint = NSColor(name: nil) { appearance in
+                OverviewTheme.secondaryText(appearance).withAlphaComponent(0.72)
+            }
             let deleteBtn = HoverIconButton(
-                symbolName: "trash",
+                image: HoverIconButton.makeTrashIconImage(size: OverlayScale.s(10.4)),
                 tooltip: L("overlay.tip.deleteHistory"),
-                tint: OverviewTheme.secondaryText().withAlphaComponent(0.72),
+                tint: deleteBtnNormalTint,
                 width: deleteBtnSize,
-                height: deleteBtnSize,
-                symbolPointSize: OverlayScale.f(9.5)
+                height: deleteBtnSize
             )
+            deleteBtn.layer?.cornerRadius = deleteBtnSize / 2.0
+            deleteBtn.layer?.cornerCurve = .circular
+            deleteBtn.normalBackgroundColor = nil
+            deleteBtn.hoverBackgroundColor = HoverIconButton.destructiveHoverBackgroundColor
+            deleteBtn.normalTintColor = deleteBtnNormalTint
+            deleteBtn.hoverTintColor = .white
             deleteBtn.identifier = NSUserInterfaceItemIdentifier(conversationId)
             deleteBtn.target = self
             deleteBtn.action = #selector(handleDeleteSingleHistoryTap(_:))
