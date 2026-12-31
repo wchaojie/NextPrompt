@@ -1,7 +1,7 @@
 {
   "name": "next-prompt",
   "displayName": "Next Prompt",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "每轮对话结束后，用独立轻量模型自动预测下一步提示词并维护「emoji 对象｜目标」会话标题，提供右侧辅助栏 MCP App、macOS 双独立悬浮窗与会话标题管理 Skill。",
   "logo": "assets/logo.png",
   "suggestedPrompts": [

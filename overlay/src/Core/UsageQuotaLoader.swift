@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 底部用量栏重置倒计时的展示数据（短文本 + 悬停完整说明 + 是否周额度用尽）
 struct QuotaResetDisplay: Equatable {
@@ -209,7 +210,7 @@ struct UsageQuotaSnapshot: Equatable {
     }
 }
 
-/// 异步调用已安装 usage-monitor 插件的只读 cli-usage.mjs，零配额消耗获取 Gemini 剩余额度
+/// 异步读取用量插件的本地配额快照，不兼容时回退到只读 CLI。
 final class UsageQuotaLoader {
     /// usage-monitor 只读 CLI 脚本路径
     static var scriptURL: URL {
@@ -228,6 +229,101 @@ final class UsageQuotaLoader {
         FileManager.default.fileExists(atPath: scriptURL.path)
     }
 
+    /// 标准安装直接读取与用量插件相同的快照；自定义桥接目录由其 CLI 解析。
+    static func cachedQuota(environment: [String: String] = ProcessInfo.processInfo.environment,
+                            now: Date = Date()) -> UsageQuotaSnapshot? {
+        var dirs: [String]
+        if let explicit = environment["USAGE_MONITOR_DATA_DIR"], !explicit.isEmpty {
+            guard explicit.hasPrefix("/") else { return nil }
+            dirs = [explicit]
+        } else {
+            guard environment["USAGE_MONITOR_BRIDGE_LEASE_FILE"] == nil,
+                  environment["ANTIGRAVITY_EXECUTABLE_DATA_DIR"] == nil,
+                  environment["ANTIGRAVITY_LS_ADDRESS"] != "test.invalid" else { return nil }
+            let base = environment["ANTIGRAVITY_GEMINI_DIR"] ?? NSHomeDirectory() + "/.gemini"
+            guard base.hasPrefix("/") else { return nil }
+            dirs = [
+                base + "/antigravity/sidecar_data/usage-monitor/panel/data",
+                base + "/antigravity/sidecar_data/usage-monitor/data",
+                base + "/antigravity-ide/sidecar_data/usage-monitor/panel/data",
+                base + "/antigravity-cli/sidecar_data/usage-monitor/panel/data",
+            ]
+            // 跟随用量插件的共享目录优先级。租约指向非标准位置时让官方 CLI 处理，避免展示另一端的旧值。
+            let scope = URL(fileURLWithPath: base).path
+            var suffix = ""
+            for byte in SHA256.hash(data: Data(scope.utf8)).prefix(6) {
+                suffix += String(format: "%02x", byte)
+            }
+            let lease = FileManager.default.temporaryDirectory
+                .appendingPathComponent("antigravity-usage-monitor-lease-\(suffix).json")
+            if FileManager.default.fileExists(atPath: lease.path) {
+                guard let info = readSmallJSON(lease) else { return nil }
+                let sidecar = info["sidecarDataDir"] as? String
+                    ?? (info["role"] as? String == "sidecar" ? info["dataDir"] as? String : nil)
+                if let sidecar, !sidecar.isEmpty {
+                    guard let index = dirs.firstIndex(of: sidecar) else { return nil }
+                    dirs.insert(dirs.remove(at: index), at: 0)
+                }
+            }
+        }
+        // 只读小型普通文件，不在窗口进程中载入历史账本或异常膨胀的快照。
+        var newest: (stamp: Double, quotas: [String: Any])?
+        for dir in dirs {
+            let file = URL(fileURLWithPath: dir).appendingPathComponent("cli-status-snapshot.json")
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            guard let json = readSmallJSON(file),
+                  let stamp = json["updatedAtMs"] as? Double, stamp > 0,
+                  let quotas = json["quotas"] as? [String: Any] else { return nil }
+            if stamp > (newest?.stamp ?? 0) { newest = (stamp, quotas) }
+        }
+        guard let newest, let pools = newest.quotas["pools"] as? [[String: Any]] else { return nil }
+        let meta = newest.quotas["meta"] as? [String: Any]
+        let fetched = parseTimestampMs(meta?["fetchedAtMs"]) ?? Date(timeIntervalSince1970: newest.stamp / 1000)
+        let stale = meta?["isStale"] as? Bool == true || meta?["refreshFailed"] as? Bool == true
+            || now.timeIntervalSince(fetched) > 6 * 3600
+        let iso = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions.insert(.withFractionalSeconds)
+        var normalized: [[String: Any]] = []
+        for pool in pools {
+            let family = pool["family"] as? String ?? ""
+            let key = pool["poolKey"] as? String ?? pool["poolLabel"] as? String ?? family
+            var row: [String: Any] = ["family": family, "poolKey": key]
+            for (dest, field, alias) in [("remaining5hPct", "remainingPct", "remainingPct"),
+                                          ("remainingWeeklyPct", "weeklyRemainingPct", "remainingWeeklyPct")] {
+                let value = pool[field] is NSNull ? pool[alias] : pool[field] ?? pool[alias]
+                if let value, !(value is NSNull) {
+                    guard let n = value as? Double, n.isFinite else { return nil }
+                    row[dest] = min(100, max(0, n)).rounded()
+                }
+            }
+            guard !key.isEmpty, row["remaining5hPct"] != nil || row["remainingWeeklyPct"] != nil else { continue }
+            for (dest, field, alias) in [("reset5hMs", "resetTime", "reset5h"),
+                                          ("resetWeeklyMs", "weeklyResetTime", "resetWeekly")] {
+                if let raw = pool[field] as? String ?? pool[alias] as? String, !raw.isEmpty {
+                    guard let date = iso.date(from: raw) ?? fractional.date(from: raw) else { return nil }
+                    row[dest] = date.timeIntervalSince1970 * 1000
+                }
+            }
+            normalized.append(row)
+        }
+        return parsePools(normalized, isStale: stale)
+    }
+
+    /// 限制实际读取长度，快照被并发替换时交回兼容路径。
+    private static func readSmallJSON(_ url: URL) -> [String: Any]? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= 262144,
+              let data = try? handle.read(upToCount: Int(info.st_size) + 1),
+              data.count == info.st_size else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
     /// 在后台队列异步抓取配额 JSON 并回到主线程回调（带 10 秒超时保护）
     /// - Parameters:
     ///   - nodeBin: 稳定 Node 可执行路径
@@ -240,6 +336,11 @@ final class UsageQuotaLoader {
         }
 
         DispatchQueue.global(qos: .utility).async {
+            if let cached = cachedQuota() {
+                // 与 CLI 分支保持同样的主线程回调约定。
+                DispatchQueue.main.async { completion(cached) }
+                return
+            }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: nodeBin)
             proc.arguments = [script.path, "quota", "--json"]
@@ -282,7 +383,11 @@ final class UsageQuotaLoader {
             return nil
         }
 
-        let isStale = (quotas["isStale"] as? Bool) ?? false
+        return parsePools(pools, isStale: quotas["isStale"] as? Bool ?? false)
+    }
+
+    /// 两种读取方式共用配额池匹配、倒计时与百分比映射。
+    private static func parsePools(_ pools: [[String: Any]], isStale: Bool) -> UsageQuotaSnapshot? {
         let geminiPool = pools.first(where: { pool in
             let family = (pool["family"] as? String ?? "").lowercased()
             let key = (pool["poolKey"] as? String ?? "").lowercased()

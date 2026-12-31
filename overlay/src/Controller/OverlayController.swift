@@ -389,6 +389,25 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         let height = CGFloat(visibleRows) * rowH + CGFloat(max(0, visibleRows - 1)) * rowGap
         return height + dividerSpan
     }
+    /// 与竖向内容区共用逐项取整后的顶部留白，分隔线恒为 1 点。
+    var verticalBodyTopInset: CGFloat {
+        let header = OverlayScale.s(12) + OverlayScale.s(24) + 2 * OverlayScale.s(8) + 1
+        let section = overlayShowSectionHeaders ? OverlayScale.s(14) + OverlayScale.s(4) : 0
+        let tabs = shouldShowClientTabBar ? OverlayScale.s(24) + OverlayScale.s(8) : 0
+        return header + section + tabs
+    }
+
+    /// 始终为三张完整卡片预留空间。逐项缩放会产生半点误差，低估高度会让系统反复撑开窗口并重建图形缓冲。
+    var verticalPanelHeight: CGFloat {
+        let section = overlayShowSectionHeaders ? OverlayScale.s(14) + OverlayScale.s(4) : 0
+        let cards = 3 * SuggestionCardView.fixedHeight + 4 * OverlayScale.s(3) + 2
+        let minimum = verticalBodyTopInset + section + cards + OverlayScale.s(9)
+        let nominal = OverlayScale.s(324) + (overlayShowSectionHeaders ? OverlayScale.s(36) : 0)
+            - (shouldShowClientTabBar ? 0 : OverlayScale.s(32))
+        let footer = UsageQuotaLoader.isAvailable ? usageFooterHeight : 0
+        return ceil(max(minimum, nominal) + verticalTitleAreaHeight + footer)
+    }
+
     /// 当前展开态窗口视觉高度（设置页统一使用竖向高度；提示词优化视图按内容自适应；竖向隐藏 Tab 栏时同步收紧 32pt，横向保持等高）
     var activeExpandedHeight: CGFloat {
         if showingOptimize && !showingSettings {
@@ -399,11 +418,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
                 ? (horizontalExpandedHeight + horizontalUsageFooterHeight)
                 : horizontalExpandedHeight
         }
-        // 基准 324pt；开启竖向分区标题时增加「会话列表」与「预测建议」两处各 18pt（14pt 高 + 4pt 间距）共 36pt；隐藏 Tab 栏再扣减 32pt
-        let sectionHeaderBonus: CGFloat = overlayShowSectionHeaders ? OverlayScale.s(36) : 0
-        let tabBarDeduction: CGFloat = shouldShowClientTabBar ? 0 : OverlayScale.s(32)
-        let baseBody = OverlayScale.s(324) + sectionHeaderBonus - tabBarDeduction + verticalTitleAreaHeight
-        return UsageQuotaLoader.isAvailable ? (baseBody + usageFooterHeight) : baseBody
+        return verticalPanelHeight
     }
     var compactExpandedHeight: CGFloat {
         let base = SuggestionCardView.fixedHeight + OverlayScale.s(16)

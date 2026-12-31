@@ -53,6 +53,17 @@ final class ClawdSpriteView: NSView {
 
     private var frameTimer: Timer?
     private var cachedLayers: [ClawdFrame] = []
+    /// 空闲姿态只依赖微动作与三拍摆尾。其他姿态仍按各自的动画配方逐帧求值。
+    private struct IdleFrame: Equatable {
+        let kind: MascotKind
+        let blink: String?
+        let breath: Bool
+        let claw: String?
+        let ear: String?
+        let gaze: Int
+        let tail: Bool
+    }
+    private var lastIdleFrame: IdleFrame?
 
     /// 初始化像素精灵视图
     /// - Parameter frameRect: 视图矩形（推荐 72×64pt 容纳全部道具与头顶符号）
@@ -373,6 +384,15 @@ final class ClawdSpriteView: NSView {
     /// 按当前物种、时钟与状态重新合成像素图层数组
     private func rebuildCurrentLayers() {
         let activePose = resolveActivePoseKey()
+        if activePose == "idle" {
+            let frame = IdleFrame(kind: mascotKind, blink: blinkQueue.first, breath: breathActive,
+                                  claw: clawSnapSide, ear: earTwitchSide, gaze: eyeScanDir,
+                                  tail: mascotKind.isFelineRig && (tickIdx / 3) % 2 == 1)
+            if lastIdleFrame == frame { return }
+            lastIdleFrame = frame
+        } else {
+            lastIdleFrame = nil
+        }
         var extraSym: String? = nil
         if activePose == "sleep" || activePose == "loaf" {
             // 睡觉打盹循环叠加漂浮 Zzz 或呼吸泡泡符号

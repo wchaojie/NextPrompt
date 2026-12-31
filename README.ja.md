@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | **日本語** | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-Antigravity デスクトップ版、IDE、`agy` CLI 向けの統合アシスタントプラグイン（プラグイン ID：`next-prompt`、`v0.6.2`）です。**次の一手プロンプト予測**と**バックグラウンド会話タイトル自動命名エンジン**（使用量台帳および内蔵 `agy-title` Skill を含む）を単一の Node.js プラグインに統合しています。各会話ターンの終了時に単一の `Stop` Hook が主従トグルに応じて**統合モード（予測 + タイトル）／予測のみモード／タイトルのみモード**を自動ルーティングし、サイドバー MCP App パネル、macOS ネイティブ独立フローティングウィンドウ（`NextPrompt.app`）、ターミナル向け `tmux` コンパニオン TUI を提供します。
+Antigravity デスクトップ版、IDE、`agy` CLI 向けの統合アシスタントプラグイン（プラグイン ID：`next-prompt`、`v0.6.3`）です。**次の一手プロンプト予測**と**バックグラウンド会話タイトル自動命名エンジン**（使用量台帳および内蔵 `agy-title` Skill を含む）を単一の Node.js プラグインに統合しています。各会話ターンの終了時に単一の `Stop` Hook が主従トグルに応じて**統合モード（予測 + タイトル）／予測のみモード／タイトルのみモード**を自動ルーティングし、サイドバー MCP App パネル、macOS ネイティブ独立フローティングウィンドウ（`NextPrompt.app`）、ターミナル向け `tmux` コンパニオン TUI を提供します。
 
 ## 主な機能
 
@@ -70,7 +70,7 @@ Quartz `CGEvent.tapCreate` により左右のハードウェア `Command` キー
 [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases) から該当パッケージをダウンロードします：
 
 - **macOS（Apple Silicon & Intel Universal）**：
-  1. `NextPrompt-v0.6.2-macos-universal.dmg`（または `.zip`）をダウンロードし、`NextPrompt.app` を `/Applications` へドラッグします。
+  1. `NextPrompt-v0.6.3-macos-universal.dmg`（または `.zip`）をダウンロードし、`NextPrompt.app` を `/Applications` へドラッグします。
   2. オープンソース版は Apple 公証（Notarization）未取得のため、初回起動時に Gatekeeper でブロックされた場合は検疫属性を削除してから起動してください：
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Quartz `CGEvent.tapCreate` により左右のハードウェア `Command` キー
 - **Linux / Debian（`tmux`）または手動オフライン配置**：
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.6.2.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.6.3.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

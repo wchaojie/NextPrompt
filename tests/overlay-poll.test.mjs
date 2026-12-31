@@ -109,3 +109,97 @@ Probe().verify()
     assert.equal(result.status, 0, result.error?.message || result.stderr);
   },
 );
+
+test('配额快照按更新时间选取，兼容旧字段并在异常时回退', { skip: process.platform !== 'darwin' },
+  /** 在隔离目录验证生产读取逻辑，不启动外部用量服务。 */
+  () => {
+    const source = fs.readFileSync(new URL('../overlay/src/Core/UsageQuotaLoader.swift', import.meta.url), 'utf8');
+    const program = `
+import Foundation
+/// 测试仅验证数据读取，无需加载界面词条。
+func L(_ key: String, _ params: [String: String] = [:]) -> String { key }
+let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+let env = ["ANTIGRAVITY_GEMINI_DIR": base.path]
+let now = Date(timeIntervalSince1970: 100000)
+/// 写入一个宿主的独立配额文件，返回测试文件位置。
+func fixture(_ client: String, _ stamp: Int, _ value: Double) throws -> URL {
+    let dir = base.appendingPathComponent(client + "/sidecar_data/usage-monitor/panel/data")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("cli-status-snapshot.json")
+    let pools: [[String: Any]] = [
+        ["family": "gemini", "remainingPct": value, "remainingWeeklyPct": -1, "resetTime": "2026-12-31T00:00:00.123Z"],
+        ["poolKey": "claude", "remainingPct": 105, "weeklyRemainingPct": 65, "resetWeekly": "2027-01-01T00:00:00Z"],
+    ]
+    let root: [String: Any] = ["updatedAtMs": stamp, "quotas": ["pools": pools]]
+    try JSONSerialization.data(withJSONObject: root).write(to: url)
+    return url
+}
+precondition(UsageQuotaLoader.cachedQuota(environment: env) == nil)
+let old = try fixture("antigravity", 1000, 10)
+let recent = try fixture("antigravity-cli", 100000000, 74.6)
+let quota = UsageQuotaLoader.cachedQuota(environment: env, now: now)!
+precondition(!quota.isStale && quota.gemini5hPct == 75 && quota.geminiWeeklyPct == 0)
+precondition(quota.claude5hPct == 100 && quota.claudeWeeklyPct == 65)
+precondition(quota.geminiReset5hAt != nil && quota.claudeResetWeeklyAt != nil)
+let explicit = ["USAGE_MONITOR_DATA_DIR": old.deletingLastPathComponent().path]
+precondition(UsageQuotaLoader.cachedQuota(environment: explicit, now: now)?.isStale == true)
+try Data("{}".utf8).write(to: recent)
+precondition(UsageQuotaLoader.cachedQuota(environment: env) == nil)
+try Data(repeating: 32, count: 262145).write(to: recent)
+precondition(UsageQuotaLoader.cachedQuota(environment: env) == nil)
+`;
+    const result = spawnSync('/usr/bin/swift', ['-'], {
+      input: source + '\n' + program, encoding: 'utf8', timeout: 60000,
+    });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+  },
+);
+
+test('竖向面板五档缩放均容纳三条建议，生成前后不反复改变窗口高度', { skip: process.platform !== 'darwin' },
+  /** 运行实际高度计算，独立按视图约束相加，覆盖分区、来源栏与配额栏组合。 */
+  () => {
+    const controller = fs.readFileSync(new URL('../overlay/src/Controller/OverlayController.swift', import.meta.url), 'utf8');
+    const theme = fs.readFileSync(new URL('../overlay/src/Core/ThemeAndStatus.swift', import.meta.url), 'utf8');
+    const scale = theme.match(/enum OverlayScale \{[\s\S]*?\n\}/)?.[0];
+    const metrics = controller.match(/    var verticalBodyTopInset:[\s\S]*?var verticalPanelHeight:[\s\S]*?\n    \}/)?.[0];
+    assert.ok(scale && metrics);
+    const program = `
+import Cocoa
+${scale}
+enum UsageQuotaLoader { static var isAvailable = false }
+enum SuggestionCardView { static var fixedHeight: CGFloat { OverlayScale.s(72) } }
+struct Panel {
+    let overlayShowSectionHeaders: Bool
+    let shouldShowClientTabBar: Bool
+    let verticalTitleAreaHeight: CGFloat
+    var usageFooterHeight: CGFloat { OverlayScale.s(overlayShowSectionHeaders ? 66 : 48) }
+${metrics}
+}
+for scale in [0.8, 0.9, 1.0, 1.1, 1.2] {
+    OverlayScale.current = CGFloat(scale)
+    for mask in 0..<8 {
+        let headers = mask & 1 != 0, tabs = mask & 2 != 0
+        UsageQuotaLoader.isAvailable = mask & 4 != 0
+        for rows in [1, 3, 5] {
+            let s = OverlayScale.s
+            let title = CGFloat(rows) * s(20, CGFloat(scale)) + CGFloat(rows - 1) * s(2, CGFloat(scale))
+            let panel = Panel(overlayShowSectionHeaders: headers, shouldShowClientTabBar: tabs,
+                              verticalTitleAreaHeight: title + 2 * OverlayScale.s(6) + 1)
+            var height: CGFloat = 3 + panel.verticalTitleAreaHeight
+            var parts: [CGFloat] = [12,24,8,8,72,3,3,72,3,3,72,9]
+            if headers { parts += [14,4,14,4] }
+            if tabs { parts += [24,8] }
+            if UsageQuotaLoader.isAvailable { parts.append(headers ? 66 : 48) }
+            for part in parts { height += OverlayScale.s(part) }
+            precondition(panel.verticalPanelHeight >= height)
+            precondition(panel.verticalPanelHeight == ceil(panel.verticalPanelHeight))
+        }
+    }
+}
+`;
+    const result = spawnSync('/usr/bin/swift', ['-'], {
+      input: program, encoding: 'utf8', timeout: 60000,
+    });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+  },
+);

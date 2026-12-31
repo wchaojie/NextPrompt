@@ -32,9 +32,15 @@ extension OverlayController {
         }
 
         let clamped = clampFrameToVisibleScreen(candidateFrame, topClearance: dockedPetTopClearance)
-        panel.setFrame(clamped, display: true, animate: false)
-        shadowCardView.needsLayout = true
-        borderOverlayView.needsDisplay = true
+        // 同尺寸的预测状态切换只更新内容，避免强制提交整窗和圆角渐变。
+        if panel.frame != clamped {
+            let resized = panel.frame.size != clamped.size
+            panel.setFrame(clamped, display: true, animate: false)
+            if resized {
+                shadowCardView.needsLayout = true
+                borderOverlayView.needsDisplay = true
+            }
+        }
         if petPanel != nil, windowState.petDockedToTop, !windowState.collapsed {
             syncDockedPetPosition(animated: false, persist: false)
         }

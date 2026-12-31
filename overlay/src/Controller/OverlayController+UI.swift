@@ -976,11 +976,8 @@ extension OverlayController {
         lastRenderedClientTab = activeClientTab
 
         let hasUsageFooter = UsageQuotaLoader.isAvailable
-        let tabBarHeight = OverlayScale.s(24)
         let showSectionHeaders = !isHorizontal && overlayShowSectionHeaders
-        let sectionHeaderHeight = OverlayScale.s(14)
         let sectionHeaderGap = OverlayScale.s(4)
-        let sectionHeaderSpan = showSectionHeaders ? (sectionHeaderHeight + sectionHeaderGap) : 0
         // 竖向模式下且开启「显示区域标题」时，在顶栏分隔线下方放置「会话列表」分区标题
         if showSectionHeaders {
             let sessionsTitleLabel = makeMainSectionLabel(L("overlay.section.sessions"))
@@ -991,10 +988,8 @@ extension OverlayController {
         let bodyTopInset: CGFloat
         if isHorizontal {
             bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing
-        } else if showTabBar {
-            bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing + sectionHeaderSpan + tabBarHeight + mainSpacing
         } else {
-            bodyTopInset = topPadding + headerHeight + mainSpacing + 1 + mainSpacing + sectionHeaderSpan
+            bodyTopInset = verticalBodyTopInset
         }
         let bodyBottomInset: CGFloat = isHorizontal
             ? (hasUsageFooter ? -(horizontalUsageFooterHeight + OverlayScale.s(9)) : -OverlayScale.s(8))

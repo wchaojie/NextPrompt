@@ -164,29 +164,148 @@ final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// 轻量透明滚动容器：滚动条平时隐藏，仅在内容可滚动且鼠标移入或滚动时淡入，离开/静止后自动隐藏
+/// 自绘细胶囊覆盖式滚动指示条（穿透命中测试，避免遮挡或抢占行尾删除按钮点击）
+private final class SlimScrollIndicatorView: NSView {
+    /// 指示条显示与隐藏动画键名（用于取消或无缝衔接进行中的透明度动画）
+    private static let opacityAnimationKey = "slimScrollIndicatorOpacity"
+    /// 指示条目标可见状态（用于去重，避免重复启动动画打断淡入淡出）
+    private var targetVisible: Bool = false
+
+    /// 初始化细胶囊指示条视图
+    /// - Parameter frameRect: 初始区域
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        self.wantsLayer = true
+        self.layer?.cornerCurve = .circular
+        self.layer?.masksToBounds = true
+        self.alphaValue = 1.0
+        self.layer?.opacity = 0.0
+        updateColor()
+    }
+
+    /// 禁止从 storyboard 解码
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 忽略所有鼠标命中测试，确保不阻挡下方行尾删除按钮等交互控件
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 系统亮暗外观变化时同步更新指示条填充色
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColor()
+    }
+
+    /// 按淡入淡出方式更新指示条透明度，从当前渲染层实际透明度无缝过渡，避免跳变或闪断
+    /// - Parameters:
+    ///   - visible: 目标是否可见
+    ///   - animated: 是否启用透明度渐变动画
+    func setVisible(_ visible: Bool, animated: Bool) {
+        guard let targetLayer = self.layer else {
+            self.isHidden = !visible
+            self.targetVisible = visible
+            return
+        }
+        let targetOpacity: Float = visible ? 1.0 : 0.0
+        let hasActiveAnimation = targetLayer.animation(forKey: Self.opacityAnimationKey) != nil
+        if self.targetVisible == visible && !hasActiveAnimation && abs(targetLayer.opacity - targetOpacity) < 0.01 {
+            return
+        }
+        if self.targetVisible == visible && hasActiveAnimation {
+            return
+        }
+        self.targetVisible = visible
+
+        // 先读取当前屏幕上实际呈现的透明度，确保动画中途折返也能平滑衔接
+        let currentOpacity = targetLayer.presentation()?.opacity ?? targetLayer.opacity
+        targetLayer.removeAnimation(forKey: Self.opacityAnimationKey)
+
+        if visible {
+            self.isHidden = false
+        }
+
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = currentOpacity
+            fade.toValue = targetOpacity
+            fade.duration = visible ? 0.20 : 0.32
+            fade.timingFunction = CAMediaTimingFunction(name: visible ? .easeOut : .easeInEaseOut)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetLayer.opacity = targetOpacity
+            targetLayer.add(fade, forKey: Self.opacityAnimationKey)
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetLayer.opacity = targetOpacity
+            CATransaction.commit()
+        }
+    }
+
+    /// 立即重置为隐藏状态并取消未完成的透明度动画（用于视图销毁或内容不可滚动时）
+    func resetHiddenImmediately() {
+        self.targetVisible = false
+        if let targetLayer = self.layer {
+            targetLayer.removeAnimation(forKey: Self.opacityAnimationKey)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetLayer.opacity = 0.0
+            CATransaction.commit()
+        }
+        self.isHidden = true
+    }
+
+    /// 按当前亮暗外观刷新低对比度半透明滑块颜色
+    private func updateColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let color: NSColor = OverviewTheme.isDark(effectiveAppearance)
+                ? NSColor(white: 1.0, alpha: 0.30)
+                : NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.24)
+            self.layer?.backgroundColor = color.cgColor
+        }
+    }
+}
+
+/// 轻量透明滚动容器：禁用系统宽滚动条，改用 3pt 自绘细胶囊指示条；平时隐藏，仅在内容可滚动且鼠标移入或滚动时淡入，离开/静止后自动隐藏
 final class HoverScrollView: NSScrollView {
     /// 纵向滚动偏移变化回调（供调用方在界面重建后恢复滚动位置）
     var onScrollOffsetChanged: ((CGFloat) -> Void)?
     /// 是否锁定横向滚动（用于竖向会话列表，强制文档宽度贴合可视区并忽略横向滚轮偏移）
     var locksHorizontalScroll: Bool = false
+    /// 滚动指示条宽度（pt）
+    var indicatorWidth: CGFloat = 3.0 {
+        didSet { updateScrollIndicatorFrame() }
+    }
+    /// 滚动指示条距右边缘的留白（pt）
+    var indicatorTrailingInset: CGFloat = 1.0 {
+        didSet { updateScrollIndicatorFrame() }
+    }
+    /// 滚动指示条上下两端的安全留白（pt）
+    var indicatorVerticalInset: CGFloat = 2.0 {
+        didSet { updateScrollIndicatorFrame() }
+    }
 
+    private let scrollIndicator = SlimScrollIndicatorView(frame: .zero)
     private var hoverTrackingArea: NSTrackingArea?
     private var isPointerInside: Bool = false
     private var isRecentlyScrolling: Bool = false
     private var hideAfterScrollTimer: Timer?
 
-    /// 初始化透明无边框覆盖式滚动视图，默认隐藏纵向滚动条
+    /// 初始化透明无边框覆盖式滚动视图，关闭系统 NSScroller 并挂载自绘细胶囊指示条
     /// - Parameter frameRect: 初始区域
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         self.drawsBackground = false
         self.borderType = .noBorder
-        self.hasVerticalScroller = true
+        // 禁用系统滚动条，避免 macOS 15 叠加态 NSScrollerImp 在悬停或闪显时绘制宽灰条遮挡行尾内容
+        self.hasVerticalScroller = false
         self.hasHorizontalScroller = false
         self.autohidesScrollers = true
         self.scrollerStyle = .overlay
-        self.verticalScroller?.alphaValue = 0.0
+        self.scrollIndicator.autoresizingMask = []
+        self.addSubview(self.scrollIndicator, positioned: .above, relativeTo: nil)
     }
 
     /// 禁止从 storyboard 解码
@@ -208,6 +327,7 @@ final class HoverScrollView: NSScrollView {
             hideAfterScrollTimer = nil
             isPointerInside = false
             isRecentlyScrolling = false
+            scrollIndicator.resetHiddenImmediately()
         }
     }
 
@@ -227,22 +347,30 @@ final class HoverScrollView: NSScrollView {
         hoverTrackingArea = area
     }
 
-    /// 布局或滚动内容变化后同步滚动条可见态，并在锁定横向滚动时强制文档宽度对齐可视区
+    /// 布局或滚动内容变化后同步指示条位置与可见态，并在锁定横向滚动时强制文档宽度对齐可视区
     override func layout() {
         super.layout()
         enforceHorizontalLockIfNeeded()
-        syncScrollerVisibility(animated: false)
+        updateScrollIndicatorFrame()
+        if !canScrollVertically {
+            scrollIndicator.resetHiddenImmediately()
+        } else {
+            syncScrollerVisibility(animated: true)
+        }
     }
 
-    /// 滚动裁剪视图刷新时维持当前显隐策略、锁住横向原点为 0，并上报当前纵向偏移量
+    /// 滚动裁剪视图刷新时维持当前显隐策略、刷新细指示条位置、锁住横向原点为 0，并上报当前纵向偏移量
     /// - Parameter clipView: 内部裁剪视图
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         if locksHorizontalScroll && abs(clipView.bounds.origin.x) > 0.01 {
             clipView.scroll(to: NSPoint(x: 0, y: max(0, clipView.bounds.origin.y)))
         }
         super.reflectScrolledClipView(clipView)
-        if !canScrollVertically || (!isPointerInside && !isRecentlyScrolling) {
-            verticalScroller?.alphaValue = 0.0
+        updateScrollIndicatorFrame()
+        if !canScrollVertically {
+            scrollIndicator.resetHiddenImmediately()
+        } else {
+            syncScrollerVisibility(animated: true)
         }
         onScrollOffsetChanged?(max(0, clipView.bounds.origin.y))
     }
@@ -265,6 +393,7 @@ final class HoverScrollView: NSScrollView {
     /// 鼠标移入列表区域时淡入显示滚动条
     override func mouseEntered(with event: NSEvent) {
         isPointerInside = true
+        updateScrollIndicatorFrame()
         syncScrollerVisibility(animated: true)
     }
 
@@ -292,6 +421,7 @@ final class HoverScrollView: NSScrollView {
         }
         guard canScrollVertically else { return }
         isRecentlyScrolling = true
+        updateScrollIndicatorFrame()
         syncScrollerVisibility(animated: true)
         hideAfterScrollTimer?.invalidate()
         hideAfterScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
@@ -304,29 +434,75 @@ final class HoverScrollView: NSScrollView {
     /// 判断当前文档高度是否超过可视区域（不可滚动时不显示滚动条）
     private var canScrollVertically: Bool {
         guard let doc = documentView else { return false }
-        return doc.frame.height > contentView.bounds.height + 1.0
+        let docHeight = doc.frame.height
+        let viewHeight = contentView.bounds.height
+        return docHeight.isFinite && viewHeight.isFinite && viewHeight > 0 && docHeight > viewHeight + 1.0
     }
 
-    /// 按悬停与滚动状态更新纵向滚动条透明度
-    /// - Parameter animated: 是否使用短促淡入淡出动画
-    private func syncScrollerVisibility(animated: Bool) {
-        guard let scroller = verticalScroller else { return }
-        let shouldShow = canScrollVertically && (isPointerInside || isRecentlyScrolling)
-        let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
-        if shouldShow && scroller.alphaValue < 0.05 {
-            scroller.isHidden = false
-            flashScrollers()
+    /// 按当前文档高度与滚动偏移实时计算细胶囊指示条的位置和长度（兼容顶部/底部弹性回弹缩放）
+    private func updateScrollIndicatorFrame() {
+        guard let doc = documentView,
+              bounds.width > 0,
+              bounds.height > 0 else {
+            return
         }
-        guard abs(scroller.alphaValue - targetAlpha) > 0.01 else { return }
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = shouldShow ? 0.14 : 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                scroller.animator().alphaValue = targetAlpha
-            }
+        let docHeight = doc.frame.height
+        let viewHeight = contentView.bounds.height
+        let scrollable = docHeight - viewHeight
+        guard docHeight.isFinite, viewHeight.isFinite, viewHeight > 0, scrollable > 1.0 else {
+            scrollIndicator.resetHiddenImmediately()
+            return
+        }
+
+        let barWidth = max(2.0, indicatorWidth)
+        let vInset = max(0.0, indicatorVerticalInset)
+        let trackHeight = max(0.0, bounds.height - vInset * 2.0)
+        guard trackHeight > 2.0 else {
+            scrollIndicator.resetHiddenImmediately()
+            return
+        }
+
+        let visibleRatio = min(1.0, max(0.0, viewHeight / docHeight))
+        let minThumbHeight = min(trackHeight, 20.0)
+        let baseThumbHeight = max(minThumbHeight, trackHeight * visibleRatio)
+
+        let rawOffset = contentView.bounds.origin.y
+        let thumbHeight: CGFloat
+        let thumbTop: CGFloat
+        if rawOffset < 0 {
+            let squeeze = min(baseThumbHeight * 0.4, -rawOffset * 0.5)
+            thumbHeight = max(min(minThumbHeight, 8.0), baseThumbHeight - squeeze)
+            thumbTop = vInset
+        } else if rawOffset > scrollable {
+            let overscroll = rawOffset - scrollable
+            let squeeze = min(baseThumbHeight * 0.4, overscroll * 0.5)
+            thumbHeight = max(min(minThumbHeight, 8.0), baseThumbHeight - squeeze)
+            thumbTop = vInset + (trackHeight - thumbHeight)
         } else {
-            scroller.alphaValue = targetAlpha
+            thumbHeight = baseThumbHeight
+            let progress = rawOffset / scrollable
+            thumbTop = vInset + progress * (trackHeight - thumbHeight)
         }
+
+        let x = max(0.0, bounds.width - barWidth - max(0.0, indicatorTrailingInset))
+        let y = isFlipped ? thumbTop : (bounds.height - thumbTop - thumbHeight)
+
+        if subviews.last !== scrollIndicator {
+            addSubview(scrollIndicator, positioned: .above, relativeTo: nil)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scrollIndicator.isHidden = false
+        scrollIndicator.frame = NSRect(x: x, y: y, width: barWidth, height: thumbHeight)
+        scrollIndicator.layer?.cornerRadius = barWidth / 2.0
+        CATransaction.commit()
+    }
+
+    /// 按悬停与滚动状态以淡入淡出动画更新纵向细胶囊指示条可见态
+    /// - Parameter animated: 是否使用淡入淡出动画
+    private func syncScrollerVisibility(animated: Bool) {
+        let shouldShow = canScrollVertically && (isPointerInside || isRecentlyScrolling)
+        scrollIndicator.setVisible(shouldShow, animated: animated)
     }
 }
 
@@ -338,7 +514,7 @@ final class RoundedBorderOverlayView: NSView {
     }
     /// 可选自定义状态描边色（为 nil 时使用默认 Overview 边框色）
     var customStrokeColor: NSColor? = nil {
-        didSet { needsDisplay = true }
+        didSet { if oldValue != customStrokeColor { needsDisplay = true } }
     }
 
     /// 忽略所有鼠标命中测试，确保不阻挡下方按钮与拖拽事件

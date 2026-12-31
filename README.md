@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md) | [Français](./README.fr.md) | [Deutsch](./README.de.md)
 
-A unified assistant plugin for Antigravity Desktop, IDE, and `agy` CLI (Plugin ID: `next-prompt`, `v0.6.2`). It combines **next-prompt suggestion prediction** and **background conversation auto-naming** (including usage ledger and the built-in `agy-title` skill) into a single Node.js plugin. After each conversation turn, a single `Stop` hook routes dynamically between **combined mode (suggestions + title)**, **suggestions-only mode**, and **title-only mode**, paired with a sidebar MCP App panel, a native macOS dual floating overlay (`NextPrompt.app`), and a terminal `tmux` companion TUI.
+A unified assistant plugin for Antigravity Desktop, IDE, and `agy` CLI (Plugin ID: `next-prompt`, `v0.6.3`). It combines **next-prompt suggestion prediction** and **background conversation auto-naming** (including usage ledger and the built-in `agy-title` skill) into a single Node.js plugin. After each conversation turn, a single `Stop` hook routes dynamically between **combined mode (suggestions + title)**, **suggestions-only mode**, and **title-only mode**, paired with a sidebar MCP App panel, a native macOS dual floating overlay (`NextPrompt.app`), and a terminal `tmux` companion TUI.
 
 ## Key Features
 
@@ -70,7 +70,7 @@ Requirements:
 Download from [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases):
 
 - **macOS (Apple Silicon & Intel Universal)**:
-  1. Download `NextPrompt-v0.6.2-macos-universal.dmg` (or `.zip`) and drag `NextPrompt.app` into `/Applications`.
+  1. Download `NextPrompt-v0.6.3-macos-universal.dmg` (or `.zip`) and drag `NextPrompt.app` into `/Applications`.
   2. Since the open-source build is not Apple-notarized, remove the quarantine attribute on first launch if Gatekeeper blocks it:
      ```bash
      xattr -dr com.apple.quarantine /Applications/NextPrompt.app
@@ -81,7 +81,7 @@ Download from [GitHub Releases](https://github.com/wchaojie/NextPrompt/releases)
 - **Linux / Debian (`tmux`) or Manual Offline Deployment**:
   ```bash
   mkdir -p ~/.gemini/config/plugins
-  tar -xzf NextPrompt-plugin-v0.6.2.tar.gz -C ~/.gemini/config/plugins
+  tar -xzf NextPrompt-plugin-v0.6.3.tar.gz -C ~/.gemini/config/plugins
   node ~/.gemini/config/plugins/next-prompt/src/cli.mjs doctor
   ```
 

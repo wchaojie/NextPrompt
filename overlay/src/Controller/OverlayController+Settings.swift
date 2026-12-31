@@ -695,8 +695,9 @@ extension OverlayController {
             headerDivider.heightAnchor.constraint(equalToConstant: 1),
         ])
 
-        // 2. 可滚动设置内容区（顶栏固定，滚动条平时隐藏、悬停或滚动时淡入显示）
+        // 2. 可滚动设置内容区（顶栏固定，细胶囊滚动条平时隐藏、悬停或滚动时淡入显示）
         let scrollView = HoverScrollView()
+        scrollView.indicatorTrailingInset = OverlayScale.s(3)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         rootContainer.addSubview(scrollView)
 
